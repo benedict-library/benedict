@@ -13,6 +13,8 @@ distributed under their respective licenses, not this repository's MIT license.
 | regex 1.13.1 (Rust crate, courier only) | MIT OR Apache-2.0 | Matches the optional deny list in `courier/`. |
 | serde_json 1.0.151 (Rust crate, courier only) | MIT OR Apache-2.0 | Writes the courier ledger lines. |
 | Git | GPL-2.0 | Used for skill provenance and wiki backups; installed from Debian in the Docker image. |
+| llama.cpp server image (`ghcr.io/ggml-org/llama.cpp:server-b12464`, pinned by digest) | MIT | Optional `embedder` service of the `semantic` compose profile; serves `/v1/embeddings`. Not part of the library image. |
+| EmbeddingGemma 2 GGUF (`ggml-org/embeddinggemma-2-GGUF`, BF16, pinned revision and SHA-256) | Apache-2.0 (model card) | Embedding model the installer downloads into the `library_models` volume when semantic search is on. Not redistributed by this repository. |
 
 The Rust CLI links bundled SQLite through rusqlite. Its direct dependencies and pinned dependency tree are in [core/Cargo.toml](core/Cargo.toml) and [core/Cargo.lock](core/Cargo.lock).
 
