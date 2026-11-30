@@ -382,11 +382,16 @@ const EMBED_MODEL: &str = "embeddinggemma-2-BF16@6ea3e3a";
 const EXTERNAL_MODEL: &str = "embeddinggemma-2";
 
 const COMMON_SKILL: &[u8] = include_bytes!("../../docs/skills/benedict-library/SKILL.md");
+// SHA-256 of the bundled skill page. A test fails when the page changes, so the old value
+// moves to PREVIOUS_SKILLS in the same change.
+#[cfg(test)]
+const CURRENT_SKILL: &str = "43bdb14fbf9159d152fb230c8e3a5db45c2dbad75c8ea874e993988b95d0d5cb";
 // SHA-256 of the bundled skill page as earlier releases wrote it. An upgrade replaces
 // an untouched earlier page; a page someone edited is left alone.
 const PREVIOUS_SKILLS: &[&str] = &[
     "8bdb125594bb8ab8dd90381824ce5b6e96d02d4f3f84087bb84ecdc6dc3dacd9",
     "48d763b1b48362b3b706ee865dd3c73eb7bcfe1e8490e73fddf0d47590a619ce",
+    "456407ac70b2a7402f62fc2b6185b2a2e993c567d0b453949672238d63819b99",
 ];
 const EDITED_SKILL: &str = "entities/skill_benedict-library.md was edited after installation; \
     move your version to another name (for example entities/skill_benedict-library.local.md) \
@@ -592,6 +597,244 @@ fn recommend(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The services that open the wiki and the shelf.
+const SHELF_SERVICES: [&str; 3] = ["library", "librarian", "room"];
+
+fn shelf_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && name != "unnamed";
+    if ok { Ok(()) } else { Err(format!("a shelf name is made of a-z, 0-9, - and _, starts with a letter or digit, and is not unnamed: {name}")) }
+}
+
+/// Named shelves of an installed project, added and removed in its profile. Each is read-only at
+/// `/shelf/NAME`, under the empty shelf of a project installed without one, so `shelf:NAME/PATH`
+/// names an original and the wiki, the index of other documents and the vectors stay as they are.
+/// A project that reads one unnamed shelf at `/shelf` gives it up first (`--remove unnamed`):
+/// a mount inside a user's folder would need a new folder in it. A refused change leaves the profile as it was.
+pub(crate) fn change_shelves(profile: &mut Value, changes: &[(&str, &str)]) -> Result<Value, String> {
+    let mut next = profile.clone();
+    let (mut added, mut removed) = (vec![], vec![]);
+    let mounts_of = |p: &Value, service: &str| -> Result<Vec<Value>, String> {
+        p["services"][service]["volumes"].as_array().cloned().ok_or_else(|| format!("the profile has no {service} service"))
+    };
+    for (option, value) in changes {
+        let room = mounts_of(&next, "room")?;
+        let base = room.iter().find(|m| m["target"] == "/shelf").cloned();
+        let named = |name: &str| room.iter().any(|m| m["target"] == format!("/shelf/{name}").as_str());
+        let mount = match *option {
+            "--remove" if *value == "unnamed" => {
+                match &base {
+                    Some(m) if m["source"] != "empty_shelf" => (),
+                    _ => return Err("this project has no unnamed shelf".into()),
+                }
+                for service in SHELF_SERVICES {
+                    let mut mounts = mounts_of(&next, service)?;
+                    for m in mounts.iter_mut().filter(|m| m["target"] == "/shelf") {
+                        *m = json!({"type":"volume","source":"empty_shelf","target":"/shelf","read_only":true,"volume":{"nocopy":true}});
+                    }
+                    next["services"][service]["volumes"] = json!(mounts);
+                }
+                if let Some(volumes) = next["volumes"].as_object_mut() {
+                    volumes.remove("library_shelf");
+                }
+                next["volumes"]["empty_shelf"] = json!({});
+                removed.push(value.to_string());
+                continue;
+            }
+            "--remove" => {
+                shelf_name(value)?;
+                if !named(value) {
+                    return Err(format!("this project has no shelf named {value}"));
+                }
+                let target = format!("/shelf/{value}");
+                for service in SHELF_SERVICES {
+                    let mounts: Vec<Value> = mounts_of(&next, service)?.into_iter().filter(|m| m["target"] != target.as_str()).collect();
+                    next["services"][service]["volumes"] = json!(mounts);
+                }
+                if let Some(volumes) = next["volumes"].as_object_mut() {
+                    volumes.remove(&format!("shelf_{value}"));
+                }
+                removed.push(value.to_string());
+                continue;
+            }
+            "--add" | "--add-volume" => {
+                let (name, source) = value.split_once('=').ok_or_else(|| format!("{option} takes NAME=SOURCE: {value}"))?;
+                shelf_name(name)?;
+                match &base {
+                    None => return Err("this library keeps its bundled example shelf; named shelves need a library started from your own wiki or empty".into()),
+                    Some(m) if m["source"] != "empty_shelf" => {
+                        return Err("this project reads one unnamed shelf at /shelf; give it up with --shelf-remove unnamed and add it again by name, since a named shelf is mounted inside the empty one".into());
+                    }
+                    Some(_) => (),
+                }
+                if named(name) {
+                    return Err(format!("this project already has a shelf named {name}; remove it first"));
+                }
+                let target = format!("/shelf/{name}");
+                if *option == "--add" {
+                    let host = host_path(source)?;
+                    let wiki = room.iter().find(|m| m["target"] == "/data/wiki" && m["type"] == "bind").and_then(|m| m["source"].as_str().map(|s| s.replace("$$", "$")));
+                    if wiki.as_deref().map(Path::new).is_some_and(|w| w.starts_with(host) || host.starts_with(w)) {
+                        return Err("the writable wiki and read-only shelf paths must not overlap".into());
+                    }
+                    json!({"type":"bind","source":host.to_string_lossy().replace('$', "$$"),"target":target,
+                        "read_only":true,"bind":{"create_host_path":false}})
+                } else {
+                    let (volume, subpath) = match source.split_once(':') {
+                        Some((v, s)) => (v, Some(s)),
+                        None => (source, None),
+                    };
+                    if volume.is_empty() || !volume.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+                        return Err("--shelf-add-volume names an existing Docker volume: NAME=VOLUME[:SUBPATH]".into());
+                    }
+                    let mut options = json!({"nocopy":true});
+                    if let Some(s) = subpath {
+                        if s.is_empty() || !Path::new(s).components().all(|c| matches!(c, Component::Normal(_))) {
+                            return Err("the subpath must be a relative folder inside the volume".into());
+                        }
+                        options["subpath"] = json!(s.replace('$', "$$"));
+                    }
+                    // External: the installation reads the volume and never creates or removes it.
+                    next["volumes"][format!("shelf_{name}")] = json!({"external":true,"name":volume});
+                    json!({"type":"volume","source":format!("shelf_{name}"),"target":target,"read_only":true,"volume":options})
+                }
+            }
+            _ => return Err(format!("unknown shelf change {option}")),
+        };
+        for service in SHELF_SERVICES {
+            let mut mounts = mounts_of(&next, service)?;
+            mounts.push(mount.clone());
+            next["services"][service]["volumes"] = json!(mounts);
+        }
+        added.push(value.split_once('=').map_or(*value, |(n, _)| n).to_string());
+    }
+    let shelves: Vec<Value> = mounts_of(&next, "room")?
+        .iter()
+        .filter_map(|m| {
+            let name = m["target"].as_str()?.strip_prefix("/shelf/")?;
+            let source = match m["type"].as_str()? {
+                "bind" => m["source"].as_str()?.replace("$$", "$"),
+                _ => next["volumes"][m["source"].as_str()?]["name"].as_str()?.to_owned(),
+            };
+            Some(json!({"name":name,"kind":if m["type"] == "bind" { "folder" } else { "volume" },"source":source}))
+        })
+        .collect();
+    *profile = next;
+    Ok(json!({"shelves":shelves,"added":added,"removed":removed}))
+}
+
+/// `setup --shelves PROFILE [--add NAME=DIR] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME]...`
+fn shelves(args: &[String]) -> Result<(), String> {
+    let (file, rest) = args.split_first().ok_or("setup --shelves needs the profile file")?;
+    if rest.len() % 2 != 0 {
+        return Err("each shelf change is an option and a value".into());
+    }
+    let path = Path::new(file);
+    let mut profile: Value = serde_json::from_slice(&fs::read(path).map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))?;
+    let changes: Vec<(&str, &str)> = rest.chunks(2).map(|pair| (pair[0].as_str(), pair[1].as_str())).collect();
+    let report = change_shelves(&mut profile, &changes)?;
+    if !changes.is_empty() {
+        let text = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())? + "\n";
+        crate::files::atomic(path, text.as_bytes(), false)?;
+    }
+    println!("{report}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod shelf_tests {
+    use super::*;
+    fn installed(shelf: &[&str]) -> Value {
+        let mut all: Vec<String> = ["--project", "a", "--output", "x", "--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--autostart", "on"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        all.extend(shelf.iter().map(|s| s.to_string()));
+        overlay(&all).unwrap().1
+    }
+    fn targets(profile: &Value, service: &str) -> Vec<String> {
+        profile["services"][service]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["target"].as_str().unwrap().to_owned())
+            .filter(|t| t.starts_with("/shelf"))
+            .collect()
+    }
+    #[test]
+    fn shelves_are_added_and_removed_by_name_without_a_new_project() {
+        let mut profile = installed(&["--shelf", "none"]);
+        let report = change_shelves(&mut profile, &[("--add", "team=/srv/team docs"), ("--add-volume", "mirror=originals:6.Company/docs")]).unwrap();
+        assert_eq!(report["added"], json!(["team", "mirror"]));
+        for service in ["library", "librarian", "room"] {
+            assert_eq!(targets(&profile, service), ["/shelf", "/shelf/team", "/shelf/mirror"], "{service}");
+        }
+        let mounts = profile["services"]["room"]["volumes"].as_array().unwrap();
+        let team = mounts.iter().find(|m| m["target"] == "/shelf/team").unwrap();
+        assert_eq!(team["type"], "bind");
+        assert_eq!(team["source"], "/srv/team docs");
+        assert_eq!(team["read_only"], true);
+        assert_eq!(team["bind"]["create_host_path"], false);
+        let mirror = mounts.iter().find(|m| m["target"] == "/shelf/mirror").unwrap();
+        assert_eq!(mirror["type"], "volume");
+        assert_eq!(mirror["source"], "shelf_mirror");
+        assert_eq!(mirror["read_only"], true);
+        assert_eq!(mirror["volume"], json!({"nocopy":true,"subpath":"6.Company/docs"}));
+        assert_eq!(profile["volumes"]["shelf_mirror"], json!({"external":true,"name":"originals"}));
+        assert!(profile["volumes"].get("empty_shelf").is_some(), "the empty shelf under them stays");
+        assert_eq!(report["shelves"].as_array().unwrap().len(), 2);
+
+        let report = change_shelves(&mut profile, &[("--remove", "mirror")]).unwrap();
+        assert_eq!(report["removed"], json!(["mirror"]));
+        assert_eq!(targets(&profile, "room"), ["/shelf", "/shelf/team"]);
+        assert!(profile["volumes"].get("shelf_mirror").is_none());
+        // Nothing else in the profile moved.
+        assert_eq!(profile["services"]["room"]["mem_limit"], installed(&["--shelf", "none"])["services"]["room"]["mem_limit"]);
+    }
+    #[test]
+    fn a_wrong_name_a_second_shelf_of_the_same_name_and_an_unknown_shelf_are_refused() {
+        let mut profile = installed(&["--shelf", "none"]);
+        let before = profile.clone();
+        for (option, value) in [
+            ("--add", "Team=/srv/team"),
+            ("--add", "unnamed=/srv/team"),
+            ("--add", "a/b=/srv/team"),
+            ("--add", "team=relative"),
+            ("--add", "team=/srv/wiki/originals"),
+            ("--add", "team"),
+            ("--add-volume", "team=bad name"),
+            ("--add-volume", "team=originals:../up"),
+            ("--remove", "team"),
+        ] {
+            assert!(change_shelves(&mut profile, &[(option, value)]).is_err(), "{option} {value}");
+            assert_eq!(profile, before, "a refused change leaves the profile as it was: {option} {value}");
+        }
+        change_shelves(&mut profile, &[("--add", "team=/srv/team")]).unwrap();
+        assert!(change_shelves(&mut profile, &[("--add", "team=/srv/other")]).unwrap_err().contains("team"));
+    }
+    #[test]
+    fn one_unnamed_shelf_is_removed_before_named_shelves_are_added() {
+        let mut folder = installed(&["--shelf", "/srv/originals"]);
+        let error = change_shelves(&mut folder, &[("--add", "team=/srv/team")]).unwrap_err();
+        assert!(error.contains("--shelf-remove unnamed"), "{error}");
+        let report = change_shelves(&mut folder, &[("--remove", "unnamed"), ("--add", "old=/srv/originals"), ("--add", "team=/srv/team")]).unwrap();
+        assert_eq!(report["removed"], json!(["unnamed"]));
+        assert_eq!(targets(&folder, "librarian"), ["/shelf", "/shelf/old", "/shelf/team"]);
+        let base = folder["services"]["room"]["volumes"].as_array().unwrap().iter().find(|m| m["target"] == "/shelf").unwrap().clone();
+        assert_eq!(base["source"], "empty_shelf");
+        assert_eq!(base["read_only"], true);
+        let mut volume = installed(&["--shelf-volume", "originals"]);
+        change_shelves(&mut volume, &[("--remove", "unnamed")]).unwrap();
+        assert!(volume["volumes"].get("library_shelf").is_none());
+        assert!(volume["volumes"].get("empty_shelf").is_some());
+        // The bundled example has no shelf mount of its own to build on.
+        let mut example = overlay(&["--project", "a", "--output", "x", "--start", "example"].map(String::from)).unwrap().1;
+        assert!(change_shelves(&mut example, &[("--add", "team=/srv/team")]).is_err());
+    }
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     if args == ["--activate"] {
         return activate(Path::new("/data"));
@@ -599,9 +842,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("--recommend-memory") {
         return recommend(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("--shelves") {
+        return shelves(&args[1..]);
+    }
     if args == ["--help"] || args.is_empty() {
         println!(
-            "setup --project NAME --output FILE [--memory 1g] [--database sqlite|postgres] [--database-secret-file /host/secret] [--answers INTERVIEW.json] [--start empty|example] [--wiki /host/wiki] [--shelf /host/shelf | --shelf-volume NAME [--shelf-subpath DIR]] [--autostart on|off] [--semantic on|off] [--embed-url http://HOST:PORT [--embed-model NAME]]\nsetup --activate\nsetup --recommend-memory --pages N --bytes N --docker-memory N"
+            "setup --project NAME --output FILE [--memory 1g] [--database sqlite|postgres] [--database-secret-file /host/secret] [--answers INTERVIEW.json] [--start empty|example] [--wiki /host/wiki] [--shelf /host/shelf | --shelf-volume NAME [--shelf-subpath DIR]] [--autostart on|off] [--semantic on|off] [--embed-url http://HOST:PORT [--embed-model NAME]]\nsetup --activate\nsetup --recommend-memory --pages N --bytes N --docker-memory N\nsetup --shelves PROFILE [--add NAME=/host/dir] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME|unnamed]"
         );
         return Ok(());
     }
@@ -631,6 +877,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_bundled_skill_page_is_the_recorded_one() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            format!("{:x}", Sha256::digest(COMMON_SKILL)),
+            CURRENT_SKILL,
+            "the skill page changed: move CURRENT_SKILL into PREVIOUS_SKILLS and record the new SHA-256"
+        );
+        assert!(!PREVIOUS_SKILLS.contains(&CURRENT_SKILL));
+    }
+    #[test]
+    fn a_page_an_earlier_release_wrote_is_replaced() {
+        // The page as written by commit 713661f, the release before the current page.
+        assert!(PREVIOUS_SKILLS.contains(&"456407ac70b2a7402f62fc2b6185b2a2e993c567d0b453949672238d63819b99"));
+    }
     fn args(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
     }

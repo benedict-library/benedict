@@ -494,6 +494,8 @@ pub(crate) fn recall(library: &str, field: &str, lookup: &str) -> Result<Value, 
         }
     };
     let records: Vec<Value> = match backend()? {
+        // A library without a database yet has no earlier work to list.
+        Database::Sqlite(path) if !path.exists() => Vec::new(),
         Database::Sqlite(path) => {
             // An existing database gains the 0.3 columns before it is read.
             let db = sqlite(&path, path.exists())?;

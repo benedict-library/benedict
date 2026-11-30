@@ -8,7 +8,9 @@ mod import;
 mod index_store;
 mod install_journal;
 mod librarian;
+mod links;
 mod local;
+mod passage;
 mod mask;
 mod promote;
 mod records;
@@ -16,8 +18,12 @@ mod redact;
 mod rooms;
 mod setup;
 mod search_room;
+mod sections;
 mod shelf;
+mod shelf_text;
 mod vectors;
+mod web;
+mod web_fetch;
 mod web_source;
 mod wizard;
 mod work;
@@ -49,7 +55,10 @@ const HELP: &str = "Benedict — a library for agents and personas
   room         share tasks, replies and live room observations
   gate         let agents in other containers search and read (--listen HOST:PORT)
   method       read the library operating guide
-  import | web-source   import a skill, wiki page or public source
+  web          search the web for one question, keep the originals on the shelf, file the answer
+               (what LIBRARY_WEB_CMD runs for search --web)
+  import | web-source   import a skill, wiki page or public source; import vectors keeps vectors
+               another system already computed (docs/embedding.md)
   version      print the installed Benedict version (see CHANGELOG.md)
 
 See docs/docker-setup.md for installation.";
@@ -62,7 +71,7 @@ fn usage(cmd: &str) -> Option<&'static str> {
         "method" => "method [--lang en|ko]",
         "mask" => "mask [--jsonl] [FILE]  (masked text on stdout, counts on stderr)",
         "search" => {
-            "search [--config PATH] [--library KEY] [--top N] [--question ORIGINAL] [--web] QUERY"
+            "search [--config PATH] [--library KEY] [--top N] [--question ORIGINAL] [--web] [--session ID] [--all] QUERY"
         }
         "read" => {
             "read [--config PATH] [--library KEY] [--question ORIGINAL] [--pages 3-5] WIKI_PAGE.md|shelf:RELATIVE_PATH"
@@ -76,7 +85,7 @@ fn usage(cmd: &str) -> Option<&'static str> {
             "record --room ROOM [--library KEY] [--question ORIGINAL] [--query SEARCH_TERMS] [--answer TEXT] [--source SOURCE]"
         }
         "work" => {
-            "work open QUESTION INITIAL | work note ID JUDGMENT [SOURCE] | work show ID (optional --library KEY)"
+            "work open QUESTION INITIAL | work note ID JUDGMENT [SOURCE] | work show ID | work list (optional --library KEY)"
         }
         "room" => {
             "room (serve | ping | memory --room ROOM | task --question ORIGINAL --source SOURCE | open --id ID | reply --id ID --answer TEXT [--source SOURCE] | dispatch --room ROOM --question ORIGINAL | responses --id ID)"
@@ -85,17 +94,18 @@ fn usage(cmd: &str) -> Option<&'static str> {
             "backup snapshot --out ARCHIVE [--config PATH] [--library KEY] | backup restore --archive ARCHIVE --target NEW_DIRECTORY"
         }
         "librarian" => {
-            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR]"
+            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR] | librarian --request"
         }
         "evaluate" => {
             "evaluate --golden FILE [--config PATH] [--library KEY] [--k N] [--answers FILE] [--out FILE]"
         }
         "import" => {
-            "import --library KEY [--config PATH] [--approve CONFIRMATION] (wiki | skill) SOURCE"
+            "import --library KEY [--config PATH] [--approve CONFIRMATION] [--to WIKI_PAGE.md] [--replace] (wiki | skill) SOURCE | import vectors [--library KEY] --model NAME FILE|-"
         }
         "web-source" => {
             "web-source [--config PATH] [--library KEY] [--question ORIGINAL] PUBLIC_QUERY SOURCE_URL"
         }
+        "web" => "web [--config PATH] (--library KEY QUESTION | KEY QUESTION)  (exit 0 filed, 2 refused, 3 means failed, 4 not filed)",
         _ => return None,
     })
 }
@@ -229,7 +239,7 @@ fn run() -> Result<i32, String> {
     }
     if matches!(
         cmd.as_str(),
-        "file" | "save" | "add" | "init" | "import" | "evaluate" | "web-source" | "librarian"
+        "file" | "save" | "add" | "init" | "import" | "evaluate" | "web-source" | "web" | "librarian"
     ) {
         let mut positional = args.clone();
         let config = option(&mut positional, "--config")?.unwrap_or(default_config);
@@ -243,8 +253,19 @@ fn run() -> Result<i32, String> {
                 None
             }
             "web-source" => Some((web_source::run(config, key, &positional)?, 0)),
+            "web" => {
+                // LIBRARY_WEB_CMD appends the key and the terms, so both `web KEY Q` and `web --library KEY Q` work.
+                let mut rest = positional.clone();
+                if let Some(k) = key {
+                    rest.insert(0, k.to_string());
+                }
+                return web::run(config, &rest);
+            }
             "evaluate" => evaluation::run(config, key, &positional)?,
             "file" => Some((promote::run(config, key, &positional)?, 0)),
+            "import" if positional.first().is_some_and(|kind| kind == "vectors") => {
+                Some((vectors::import(config, key, &positional[1..])?, 0))
+            }
             "import" => import::run(config, key.ok_or("import requires --library")?, &positional)?
                 .map(|v| (v, 0)),
             _ => catalog::run(&cmd, config, key, &positional)?.map(|v| (v, 0)),

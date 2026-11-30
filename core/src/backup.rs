@@ -38,6 +38,9 @@ fn git(root: &Path) -> Command {
     git.args(["30", "git", "-C"])
         .arg(root)
         .args([
+            // A wiki mounted from the host is often owned by another account than the one in the container.
+            "-c",
+            "safe.directory=*",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
@@ -96,6 +99,10 @@ fn documents(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) -> R
         let path = entry.path();
         let kind = entry.file_type().map_err(error)?;
         if kind.is_dir() {
+            // A folder that is its own Git repository is versioned there, not in this snapshot.
+            if path.join(".git").exists() {
+                continue;
+            }
             documents(root, &path, files)?;
         } else if path.extension().is_some_and(|ext| ext == "md") {
             if !kind.is_file() {

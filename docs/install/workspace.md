@@ -3,8 +3,11 @@
 For a project task, make your first command from the project root
 `./.benedict/library work open "the user's task" "my first hypothesis or the condition I need to check"`.
 This records the starting judgment in the project's reading room. Keep the returned work ID.
-If continuing earlier work, find its title in `recent_work` and run
-`./.benedict/library work show ID` before deciding. For older tasks use
+When the same task was worked on before, `earlier_work` lists those attempts with the
+corrections, sources and observations noted on them; read them before deciding, and mark what
+they left unconfirmed as still unconfirmed. For other earlier work, find its title in
+`recent_work` (`./.benedict/library work list` shows the latest ten) and run
+`./.benedict/library work show ID`. For older tasks use
 `./.benedict/library recall --query work/open` to find the ID.
 Use `./.benedict/library search "terms"` and `./.benedict/library read "path"` for sources.
 As evidence changes your judgment, append it to the same work ID with

@@ -1,12 +1,11 @@
 //! Commit a verified, agent-selected original to the shelf and retain its receipt.
-//! The fetch adapter applies the same URL, redirect and privacy checks as other web clients.
-use crate::{catalog, files, local, option, records};
+//! The fetch (web_fetch) applies the outbound privacy rules, opens only public addresses and checks every redirect.
+use crate::{catalog, files, local, option, records, web_fetch};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 use tempfile::TempDir;
 
@@ -62,24 +61,13 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value> {
     files::no_link(&shelf)?;
     let stage = TempDir::new().map_err(|e| e.to_string())?;
     let stage_path = stage.path().canonicalize().map_err(|e| e.to_string())?;
-    let fetch = Command::new("python3")
-        .arg(crate::app().join("bin/web.py"))
-        .arg("--agent-fetch")
-        .arg(config)
-        .arg(&key)
-        .arg(&stage_path)
-        .arg(query)
-        .arg(url)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !fetch.status.success() {
-        let why = serde_json::from_slice::<Value>(&fetch.stderr)
-            .ok()
-            .and_then(|s| s["error"].as_str().map(str::to_string))
-            .unwrap_or_else(|| String::from_utf8_lossy(&fetch.stderr).trim().into());
-        return Err(why);
-    }
-    let r: Value = serde_json::from_slice(&fetch.stdout).map_err(|e| e.to_string())?;
+    let registry = local::Registry::open(config)?;
+    let row = registry
+        .rows
+        .get(&key)
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("unknown library: {key}"))?;
+    let r = web_fetch::agent_original(row, query, url, &stage_path, &*web_fetch::guard())?;
     let digest = field(&r, "sha256")?;
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid archived source digest".into());

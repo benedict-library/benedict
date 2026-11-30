@@ -141,6 +141,20 @@ fn vectors_find_a_page_that_shares_no_word_with_the_question() {
 }
 
 #[test]
+fn a_catalog_limited_to_cards_is_ranked_by_meaning_too() {
+    let url = embedder();
+    let library = Library::new();
+    let row = json!({"wiki_root":"wiki","central":true,"cards":["s"]});
+    fs::write(library.path().join("library.json"), json!({"version":1,"libraries":{"main":row}}).to_string()).unwrap();
+    library.librarian(Some(&url), "fake-1");
+    let _room = common::Room::start(|| library.cmd(Some(&url), "fake-1"));
+    // No card holds the word; the one about animals is nearest in meaning.
+    let result = json_of(&library.run(Some(&url), &["search", "zebra"]));
+    let rows: Vec<&str> = result["catalog"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(rows, ["stripes.md", "shipping.md"]);
+}
+
+#[test]
 fn without_an_embedding_server_search_uses_words_and_says_so() {
     let library = Library::new();
     library.run(None, &["index"]);
@@ -193,4 +207,67 @@ fn only_changed_pages_are_embedded_again_and_a_new_model_embeds_all() {
     assert_eq!(row["steps"]["vectors"]["documents"], 1, "{row}");
     assert_eq!(row["steps"]["vectors"]["removed"], 1, "{row}");
     assert_eq!(library.librarian(Some(&url), "fake-2")["steps"]["vectors"]["documents"], 2);
+}
+
+/// An embedding server like `embedder` that never answers a request about refunds.
+fn stalls_on_refunds() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                if request.to_string().to_lowercase().contains("refunds") {
+                    // Wait for the client to close when its deadline expires.
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                    return;
+                }
+                let data: Vec<Value> = (0..request["input"].as_array().unwrap().len())
+                    .map(|i| json!({"index": i, "embedding": [0.0, 1.0, 0.1]}))
+                    .collect();
+                let reply = json!({"data": data}).to_string();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+            });
+        }
+    });
+    url
+}
+
+#[test]
+fn a_document_the_server_does_not_answer_is_left_with_its_reason_and_the_next_is_embedded() {
+    let library = Library::new();
+    library.librarian(Some(&embedder()), "fake-1");
+    // Simulate a warmed-up local embedder so retry deadlines are short and independent of host speed.
+    rusqlite::Connection::open(library.path().join("library.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM benedict_embed_pace;
+             INSERT INTO benedict_embed_pace
+             SELECT 'semantic', 'main', seq, '', 0.01, 0
+             FROM (SELECT 1 AS seq UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5);",
+        )
+        .unwrap();
+    let wiki = library.path().join("wiki");
+    fs::write(wiki.join("refunds.md"), "# Refunds\n\nRefunds take seven days.\n").unwrap();
+    fs::write(wiki.join("tracking.md"), "# Tracking\n\nTracking numbers come by mail.\n").unwrap();
+    let row = library.librarian(Some(&stalls_on_refunds()), "fake-1");
+    let vectors = &row["steps"]["vectors"];
+    assert_eq!(vectors["status"], "partial", "{row}");
+    assert_eq!(vectors["documents"], 1, "the page after the one cut was embedded: {row}");
+    assert_eq!(vectors["left"]["cut"], 1, "{row}");
+    assert_eq!(vectors["left"]["first"][0], json!({"path":"refunds.md","reason":"cut"}));
 }

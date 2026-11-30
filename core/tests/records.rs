@@ -154,3 +154,60 @@ fn fresh_session_finds_prior_work_and_only_its_reading_notes() {
             .success()
     );
 }
+
+#[test]
+fn reopening_a_task_brings_back_its_earlier_corrections_and_observations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("project.sqlite3");
+    value(call(&db, "demo", &["record", "--room", "search", "--query", "start"]));
+    let first = value(call(
+        &db,
+        "demo",
+        &["work", "open", "Order markers for the field survey", "Check the colour decision"],
+    ));
+    let id = first["work_id"].to_string();
+    let correction = value(call(
+        &db,
+        "demo",
+        &["work", "note", &id, "Correction: violet, not orange", "shelf:decision.md"],
+    ));
+    let observed = value(call(
+        &db,
+        "demo",
+        &["work", "note", &id, "Delegated tab list not visible here; order page unconfirmed"],
+    ));
+    // Eleven later tasks push the first one out of the recent-work titles.
+    for n in 0..11 {
+        value(call(&db, "demo", &["work", "open", &format!("Unrelated chore {n}"), "start"]));
+    }
+    let again = value(call(
+        &db,
+        "demo",
+        &["work", "open", "order markers for the  field survey", "Second attempt"],
+    ));
+    let earlier = again["earlier_work"].as_array().expect("earlier_work list");
+    assert_eq!(earlier.len(), 1, "{again}");
+    assert_eq!(earlier[0]["id"], first["work_id"]);
+    assert_eq!(earlier[0]["initial"], "Check the colour decision");
+    assert_eq!(earlier[0]["same"], true);
+    let notes = earlier[0]["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["id"], correction["id"]);
+    assert_eq!(notes[0]["answer"], "Correction: violet, not orange");
+    assert_eq!(notes[0]["source"], "shelf:decision.md");
+    assert_eq!(notes[1]["id"], observed["id"]);
+    assert!(again["recent_work"].as_array().unwrap().iter().all(|w| w["id"] != first["work_id"]));
+    let related = value(call(&db, "demo", &["work", "open", "Survey markers reorder", "x"]));
+    assert_eq!(related["earlier_work"][0]["same"], false, "{related}");
+}
+
+
+
+#[test]
+fn the_first_command_on_an_empty_library_can_open_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("project.sqlite3");
+    let opened = value(call(&db, "demo", &["work", "open", "first task ever", "start"]));
+    assert_eq!(opened["work_id"], 1, "{opened}");
+    assert!(db.exists());
+}

@@ -129,7 +129,7 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Unit length, so a dot product is the cosine.
-fn normalized(mut v: Vec<f32>) -> Vec<f32> {
+pub(crate) fn normalized(mut v: Vec<f32>) -> Vec<f32> {
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 0.0 {
         v.iter_mut().for_each(|x| *x /= norm);

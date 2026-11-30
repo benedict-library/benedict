@@ -34,15 +34,45 @@ pub(crate) struct Index {
     postings: BTreeMap<String, Vec<(u32, u32)>>,
     title_words: Vec<Vec<String>>,
     summary_words: Vec<BTreeMap<String, u32>>,
+    /// The documents with each file name, so a source a filed answer names by file name alone is found.
+    names: HashMap<String, Vec<u32>>,
     korean: bool,
     /// Unit-length vectors of document parts, when the librarian has embedded them.
     vectors: Vec<(u32, Vec<f32>)>,
 }
 
-/// Reciprocal rank fusion constant, as in the original RRF paper and common hybrid search.
-const RRF_K: f64 = 60.0;
+/// Reciprocal rank fusion constant. With a small constant the document one ranking puts first stays above documents
+/// both rankings put in the middle. Measured on a 33-question answer set over 19,570 documents: answers in the top
+/// three 28 with k = 60 and 30 with k = 3, mean reciprocal rank 0.833 and 0.889; k = 1 and k = 10 gave 30 and 30,
+/// 0.884 and 0.864.
+const RRF_K: f64 = 3.0;
 /// Each ranking contributes this many candidates before fusion.
 const CANDIDATES: usize = 50;
+/// The lines a search shows from inside its hits.
+const LINES: usize = 5;
+/// A document that a filed answer among the ranked names as a source scores at least this share of the answer's
+/// score, so the original an answer was made from ranks near the answer instead of out of sight. Simulated on the
+/// 33-question crew answer set over 21,010 documents: answers in the top three 30 without it, 30 with 0.5 and 0.6,
+/// 32 with 0.7, 31 with 0.8 and 0.9, 28 with 1.0 (sources then push other hits down).
+const CITED: f64 = 0.7;
+
+/// The answer that corrects it scores at least what the corrected answer scored, so the correction shows where the
+/// wrong answer was; the corrected answer's sources are raised from its lowered score.
+/// A filed answer that a later answer corrected (`corrected_by` in its front matter) keeps this share of its score,
+/// so it stays findable, below the answer that corrects it. Not measured on an answer set: no page carried the key
+/// when this was written.
+const CORRECTED: f64 = 0.5;
+
+/// The fused score of every document in either ranking, in no particular order.
+fn fuse(by_words: &[u32], by_meaning: &[u32]) -> Vec<(f64, u32)> {
+    let mut fused: HashMap<u32, f64> = HashMap::new();
+    for ranking in [by_words, by_meaning] {
+        for (rank, doc) in ranking.iter().enumerate() {
+            *fused.entry(*doc).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
+    fused.into_iter().map(|(doc, s)| (s, doc)).collect()
+}
 
 /// One query word: its stem, and the documents that hold it with the summed count.
 struct Found<'a> {
@@ -157,6 +187,10 @@ impl Index {
             })
             .collect();
         let korean = postings.keys().any(|w| w.chars().any(hangul));
+        let mut names: HashMap<String, Vec<u32>> = HashMap::new();
+        for (doc, path) in (0..).zip(&paths) {
+            names.entry(file_name(path).to_owned()).or_default().push(doc);
+        }
         Index {
             state,
             paths,
@@ -167,6 +201,7 @@ impl Index {
             postings,
             title_words,
             summary_words,
+            names,
             korean,
             vectors: Vec::new(),
         }
@@ -247,7 +282,10 @@ impl Index {
     }
 
     /// Up to three catalog rows: most query words in the title first, then BM25 over the summaries, then path.
-    fn catalog(&self, found: &[Found<'_>]) -> Vec<usize> {
+    /// With `cards`, only documents whose path starts with one of them, and when the library has vectors that word
+    /// order is fused with their order by meaning (`nearest`), as the hits are.
+    fn catalog(&self, found: &[Found<'_>], cards: &[&str], nearest: &[u32]) -> Vec<usize> {
+        let under = |doc: usize| cards.is_empty() || cards.iter().any(|p| self.paths[doc].starts_with(p));
         let matches =
             |f: &Found<'_>, word: &str| word == f.word || f.stem.is_some_and(|s| word.starts_with(s));
         let counts: Vec<Vec<u64>> = found
@@ -279,6 +317,9 @@ impl Index {
         let average = if total == 0.0 { 1.0 } else { total / n };
         let mut rows = Vec::new();
         for doc in 0..self.paths.len() {
+            if !under(doc) {
+                continue;
+            }
             let titled = found
                 .iter()
                 .filter(|f| self.title_words[doc].iter().any(|w| matches(f, w)))
@@ -300,46 +341,122 @@ impl Index {
                 .then(b.1.total_cmp(&a.1))
                 .then(self.paths[a.2].cmp(&self.paths[b.2]))
         });
-        rows.into_iter().take(3).map(|r| r.2).collect()
+        if cards.is_empty() || nearest.is_empty() {
+            return rows.into_iter().take(3).map(|r| r.2).collect();
+        }
+        let by_words: Vec<u32> = rows.iter().take(CANDIDATES).map(|r| r.2 as u32).collect();
+        let by_meaning: Vec<u32> =
+            nearest.iter().copied().filter(|&doc| under(doc as usize)).take(CANDIDATES).collect();
+        let mut fused = fuse(&by_words, &by_meaning);
+        fused.sort_by(|a, b| b.0.total_cmp(&a.0).then(self.paths[a.1 as usize].cmp(&self.paths[b.1 as usize])));
+        fused.into_iter().take(3).map(|r| r.1 as usize).collect()
     }
 
-    /// A document's text now. A shelf original that changed since the index is an error, as before;
-    /// a wiki page shows its current text.
-    fn original(&self, reg: &Registry, key: &str, shelf: Option<&Path>, doc: usize) -> Result<String> {
+    /// A document's text now, and whether it is a shelf original that changed since the index or cannot be read.
+    /// A wiki page shows its current text.
+    fn original(&self, reg: &Registry, key: &str, shelf: Option<&Path>, doc: usize) -> (String, bool) {
         let path = &self.paths[doc];
         if let (Some(root), Some(name)) = (shelf, path.strip_prefix("shelf:")) {
-            let changed = "shelf original changed or unavailable; rebuild index";
-            let text = crate::shelf::read(root, name).map_err(|_| changed)?.0;
-            if format!("{:x}", Sha256::digest(text.as_bytes())) != self.hashes[doc] {
-                return Err(changed.into());
-            }
-            return Ok(text);
+            let text = crate::shelf_text::text(root, key, name).unwrap_or_default();
+            let changed = format!("{:x}", Sha256::digest(text.as_bytes())) != self.hashes[doc];
+            return (text, changed);
         }
-        Ok(read(reg, key, path, None)
+        let text = read(reg, key, path, None)
             .ok()
             .and_then(|v| v["text"].as_str().map(str::to_owned))
-            .unwrap_or_default())
+            .unwrap_or_default();
+        (text, false)
+    }
+
+    /// The document a filed answer's source names: its path, its shelf path, or its file name when only one
+    /// document has that name.
+    fn named(&self, source: &str) -> Option<u32> {
+        for path in [source.to_owned(), format!("shelf:{source}")] {
+            if let Ok(at) = self.paths.binary_search(&path) {
+                return Some(at as u32);
+            }
+        }
+        match self.names.get(file_name(source)).map(Vec::as_slice) {
+            Some(&[doc]) => Some(doc),
+            _ => None,
+        }
+    }
+
+    /// The ranking with the sources of its filed answers: each document a filed answer names (`cited`) scores at
+    /// least CITED times the answer's score. Also, for each document whose score that raised, the answer citing it.
+    /// `cited` gives a filed answer's sources and the later answer that corrected it, when one did: a corrected
+    /// answer keeps CORRECTED times its score, and the answer that corrects it scores at least what it scored.
+    fn cite(
+        &self,
+        ranked: Vec<(f64, u32)>,
+        cited: &mut dyn FnMut(u32) -> (Vec<String>, Option<String>),
+    ) -> (Vec<(f64, u32)>, HashMap<u32, u32>) {
+        let mut best: HashMap<u32, f64> = ranked.iter().map(|&(score, doc)| (doc, score)).collect();
+        let mut by = HashMap::new();
+        let mut lowered = Vec::new();
+        for &(score, answer) in &ranked {
+            if !self.paths[answer as usize].starts_with("queries/") {
+                continue;
+            }
+            let (sources, correction) = cited(answer);
+            let mut score = score;
+            if let Some(correction) = correction {
+                lowered.push(answer);
+                if let Some(doc) = self.named(&correction).filter(|&doc| doc != answer) {
+                    let now = best.entry(doc).or_insert(0.0);
+                    if score > *now {
+                        *now = score;
+                    }
+                }
+                score *= CORRECTED;
+            }
+            for source in sources {
+                let Some(doc) = self.named(&source).filter(|&doc| doc != answer) else {
+                    continue;
+                };
+                let now = best.entry(doc).or_insert(0.0);
+                if score * CITED > *now {
+                    *now = score * CITED;
+                    by.insert(doc, answer);
+                }
+            }
+        }
+        for answer in lowered {
+            if let Some(score) = best.get_mut(&answer) {
+                *score *= CORRECTED;
+            }
+        }
+        let mut ranked: Vec<(f64, u32)> = best.into_iter().map(|(doc, score)| (score, doc)).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(self.paths[a.1 as usize].cmp(&self.paths[b.1 as usize])));
+        (ranked, by)
     }
 
     /// BM25 alone, or BM25 and the vector ranking fused with RRF when the library has vectors.
     /// No absolute similarity threshold: only the order of each ranking counts.
-    fn ranked(&self, query: &str, found: &[Found<'_>], top: usize) -> (Vec<(f64, u32)>, &'static str, Value) {
+    /// The last part is every document that has a vector, nearest in meaning first (empty without vectors).
+    fn ranked(
+        &self,
+        query: &str,
+        found: &[Found<'_>],
+        top: usize,
+    ) -> (Vec<(f64, u32)>, &'static str, Value, Vec<u32>, Option<Vec<f32>>) {
         use crate::embed;
         let Some(url) = embed::url() else {
-            return (self.rank(found, top), "lexical-bm25", json!({"status":"not_configured"}));
+            return (self.rank(found, top), "lexical-bm25", json!({"status":"not_configured"}), Vec::new(), None);
         };
         let covered: BTreeSet<u32> = self.vectors.iter().map(|(doc, _)| *doc).collect();
         if covered.is_empty() {
-            return (self.rank(found, top), "lexical-bm25", json!({"status":"partial","documents":0}));
+            return (self.rank(found, top), "lexical-bm25", json!({"status":"partial","documents":0}), Vec::new(), None);
         }
         let status = if covered.len() == self.paths.len() { "ok" } else { "partial" };
         let failed = |e: String| json!({"status":"failed","error":e,"documents":covered.len()});
         let question = match embed::embed(&url, &[embed::query_text(query)], embed::QUERY_WAIT) {
             Ok(mut v) => v.remove(0),
-            Err(e) => return (self.rank(found, top), "lexical-bm25", failed(e)),
+            Err(e) => return (self.rank(found, top), "lexical-bm25", failed(e), Vec::new(), None),
         };
         if question.len() != self.vectors[0].1.len() {
-            return (self.rank(found, top), "lexical-bm25", failed("query and document vectors differ in length".into()));
+            let failed = failed("query and document vectors differ in length".into());
+            return (self.rank(found, top), "lexical-bm25", failed, Vec::new(), None);
         }
         // SIMPLIFY: a linear scan; a vector index waits until a library is too large for it.
         let mut best: HashMap<u32, f32> = HashMap::new();
@@ -350,40 +467,159 @@ impl Index {
         }
         let mut by_vector: Vec<(f32, u32)> = best.into_iter().map(|(doc, s)| (s, doc)).collect();
         by_vector.sort_by(|a, b| b.0.total_cmp(&a.0).then(self.paths[a.1 as usize].cmp(&self.paths[b.1 as usize])));
-        by_vector.truncate(CANDIDATES);
-        let mut fused: HashMap<u32, f64> = HashMap::new();
-        for (rank, (_, doc)) in self.rank(found, CANDIDATES.max(top)).iter().enumerate() {
-            *fused.entry(*doc).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
-        }
-        for (rank, (_, doc)) in by_vector.iter().enumerate() {
-            *fused.entry(*doc).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
-        }
-        let mut ranked: Vec<(f64, u32)> = fused.into_iter().map(|(doc, s)| (s, doc)).collect();
+        let nearest: Vec<u32> = by_vector.iter().map(|(_, doc)| *doc).collect();
+        let by_words: Vec<u32> = self.rank(found, CANDIDATES.max(top)).iter().map(|(_, doc)| *doc).collect();
+        let mut ranked = fuse(&by_words, &nearest[..nearest.len().min(CANDIDATES)]);
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(self.paths[a.1 as usize].cmp(&self.paths[b.1 as usize])));
         ranked.truncate(top);
-        (ranked, "hybrid-rrf", json!({"status":status,"documents":covered.len()}))
+        (ranked, "hybrid-rrf", json!({"status":status,"documents":covered.len()}), nearest, Some(question))
     }
 
-    fn search(&self, reg: &Registry, key: &str, query: &str, words: &BTreeSet<String>, top: usize) -> Result<Value> {
+    /// With `vector` the result also holds the question's vector (`query_vector`) when one was made.
+    fn search(
+        &self,
+        reg: &Registry,
+        key: &str,
+        query: &str,
+        words: &BTreeSet<String>,
+        top: usize,
+        vector: bool,
+    ) -> Result<Value> {
         let found = self.found(words);
         let shelf = reg.shelf_root(key)?;
-        let (ranked, engine, semantic) = self.ranked(query, &found, top);
-        let mut hits = Vec::new();
-        for (score, doc) in ranked {
-            let doc = doc as usize;
-            let text = self.original(reg, key, shelf.as_deref(), doc)?;
-            hits.push(json!({"path":self.paths[doc],"title":self.titles[doc],
-                "score":(score * 1e6).round_ties_even() / 1e6,
-                "excerpt":text.chars().take(500).collect::<String>()}));
+        // Extra candidates, because the versions of one document fold into one hit.
+        let (ranked, engine, semantic, nearest, question) = self.ranked(query, &found, top.saturating_mul(3));
+        // A filed answer brings the documents it was made from; their text is read once.
+        let mut texts: HashMap<usize, (String, bool)> = HashMap::new();
+        let (ranked, cited_by) = self.cite(ranked, &mut |answer| {
+            let answer = answer as usize;
+            let (text, changed) = self.original(reg, key, shelf.as_deref(), answer);
+            let cited = sources(&self.paths[answer], &text);
+            let correction = front(&text, "corrected_by");
+            texts.insert(answer, (text, changed));
+            (cited, correction)
+        });
+        let mut hits: Vec<Value> = Vec::new();
+        // Shelf originals among the hits that changed since the index.
+        let mut stale: Vec<Value> = Vec::new();
+        let mut families: HashMap<String, usize> = HashMap::new();
+        // The text of each hit, for the lines nearest the question.
+        let mut kept: Vec<(usize, String)> = Vec::new();
+        // One original shows its two nearest passages at most.
+        let mut passages: HashMap<String, u8> = HashMap::new();
+        for (score, ranked_doc) in ranked {
+            let mut doc = ranked_doc as usize;
+            if let Some((original, _, _)) = crate::passage::parse(&self.paths[doc]) {
+                let shown = passages.entry(original.to_owned()).or_insert(0);
+                if *shown == 2 {
+                    continue;
+                }
+                *shown += 1;
+            }
+            let (mut text, mut changed) =
+                texts.remove(&doc).unwrap_or_else(|| self.original(reg, key, shelf.as_deref(), doc));
+            let version = family(&text);
+            if let Some((latest, _)) = &version
+                && let Some(&at) = families.get(latest)
+            {
+                if self.paths[doc] != *latest
+                    && let Some(list) = hits[at]["other_versions"].as_array_mut()
+                {
+                    list.push(json!(self.paths[doc]));
+                }
+                continue;
+            }
+            if hits.len() == top {
+                break;
+            }
+            let mut hit = json!({"path":self.paths[doc],"title":self.titles[doc],
+                "score":(score * 1e6).round_ties_even() / 1e6});
+            if let Some((latest, size)) = version {
+                let mut others = Vec::new();
+                if latest != self.paths[doc]
+                    && let Ok(at) = self.paths.binary_search(&latest)
+                {
+                    others.push(json!(self.paths[doc]));
+                    doc = at;
+                    (text, changed) = self.original(reg, key, shelf.as_deref(), doc);
+                    hit["path"] = json!(self.paths[doc]);
+                    hit["title"] = json!(self.titles[doc]);
+                }
+                hit["versions"] = json!(size);
+                hit["other_versions"] = json!(others);
+                families.insert(latest, hits.len());
+            }
+            hit["excerpt"] = json!(text.chars().take(500).collect::<String>());
+            if let Some((original, first, last)) = crate::passage::parse(&self.paths[doc]) {
+                hit["original"] = json!(original);
+                hit["lines"] = json!(format!("{first}-{last}"));
+            }
+            if changed {
+                hit["changed"] = json!(true);
+                stale.push(json!(self.paths[doc]));
+            }
+            let cited = sources(&self.paths[doc], &text);
+            if !cited.is_empty() {
+                hit["sources"] = json!(cited);
+            }
+            // A filed answer is what an agent wrote down, not an original: the hit says so.
+            // It may say what it is (a decision, a proposal, an experiment's result) and which later answer
+            // corrected it.
+            if self.paths[doc].starts_with("queries/") {
+                hit["filed"] = json!(true);
+                if let Some(status) = front(&text, "status") {
+                    hit["status"] = json!(status);
+                }
+                if let Some(by) = front(&text, "corrected_by") {
+                    hit["corrected_by"] = json!(by);
+                }
+                if let Some(old) = front(&text, "corrects") {
+                    hit["corrects"] = json!(old);
+                }
+            }
+            if let Some(&answer) = cited_by.get(&ranked_doc) {
+                hit["cited_by"] = json!(self.paths[answer as usize]);
+            }
+            hits.push(hit);
+            kept.push((doc, text));
+        }
+        // The place inside the hits: their lines nearest the question in words. A passage's line is its original's.
+        let texts: Vec<&str> = kept.iter().map(|(_, text)| text.as_str()).collect();
+        let mut placed: BTreeSet<(String, usize)> = BTreeSet::new();
+        let mut lines: Vec<Value> = Vec::new();
+        for (at, line) in crate::passage::lines(query, &texts, LINES * 2) {
+            let path = &self.paths[kept[at].0];
+            let (path, number) = match crate::passage::parse(path) {
+                Some((original, first, _)) if line > 2 => (original.to_owned(), first + line - 3),
+                Some(_) => continue,
+                None => (path.clone(), line),
+            };
+            if lines.len() < LINES && placed.insert((path.clone(), number)) {
+                let shown: String = texts[at].lines().nth(line - 1).unwrap_or("").trim().chars().take(200).collect();
+                lines.push(json!({"path":path,"line":number,"text":shown}));
+            }
         }
         let catalog: Vec<Value> = self
-            .catalog(&found)
+            .catalog(&found, &reg.cards(key), &nearest)
             .into_iter()
-            .map(|doc| json!({"path":self.paths[doc],"title":self.titles[doc],"summary":self.summaries[doc]}))
+            .map(|doc| {
+                let shown: String = self.summaries[doc].chars().take(crate::local::SHOWN).collect();
+                json!({"path":self.paths[doc],"title":self.titles[doc],"summary":shown})
+            })
             .collect();
         let empty = hits.is_empty();
         let mut result = json!({"library":key,"engine":engine,"semantic":semantic,
             "indexed_at":self.state.indexed_at,"catalog":catalog,"hits":hits});
+        if !lines.is_empty() {
+            result["lines"] = json!(lines);
+        }
+        if vector && let Some(question) = question {
+            result["query_vector"] = json!(question);
+        }
+        if !stale.is_empty() {
+            result["stale"] = json!(stale);
+            crate::librarian::request();
+        }
         if empty {
             let korean_query = words.iter().any(|w| w.chars().any(hangul));
             result["hint"] = json!(if korean_query && !self.korean {
@@ -464,6 +700,31 @@ struct Slot {
     loading: Option<(String, JoinHandle<Result<Option<Index>>>)>,
 }
 
+impl Slot {
+    /// True while the first index of this library is still loading: nothing can be searched yet.
+    fn first_load(&mut self) -> bool {
+        if self.loading.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
+            let (_, handle) = self.loading.take().unwrap();
+            // A failed load is reported by the next search, which loads again.
+            if let Ok(Ok(Some(index))) = handle.join() {
+                self.current = Some(Arc::new(index));
+            }
+        }
+        self.current.is_none() && self.loading.is_some()
+    }
+
+    /// Starts loading `wanted` unless that version is loaded or a load is running. A running load is kept even
+    /// when the index moved on since it started: on a slow disk a load started again at each new version never
+    /// ends while the librarian writes versions, and each load left behind goes on reading. One load at a time;
+    /// the next starts when it ends.
+    fn want(&mut self, wanted: &str, start: impl FnOnce() -> JoinHandle<Result<Option<Index>>>) {
+        let fresh = self.current.as_ref().is_some_and(|index| version(&index.state) == wanted);
+        if !fresh && self.loading.is_none() {
+            self.loading = Some((wanted.to_owned(), start()));
+        }
+    }
+}
+
 /// A loaded index is current while neither the index nor the library's vectors changed.
 fn version(state: &IndexState) -> String {
     format!("{}|{}", state.indexed_at, state.vectors_at)
@@ -496,7 +757,19 @@ impl SearchRoom {
         }
     }
 
-    pub(crate) fn search(&mut self, config: &Path, key: &str, query: &str, top: usize) -> Result<Value> {
+    /// The libraries whose first index is still loading. The room is not ready while there are any, so a
+    /// health check that passes means searches are answered.
+    pub(crate) fn loading(&mut self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .slots
+            .iter_mut()
+            .filter_map(|(key, slot)| slot.first_load().then(|| key.clone()))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub(crate) fn search(&mut self, config: &Path, key: &str, query: &str, top: usize, vector: bool) -> Result<Value> {
         let reg = Registry::open(config)?;
         if !reg.simple()? {
             return Err("registry requires the policy-aware search".into());
@@ -514,9 +787,7 @@ impl SearchRoom {
         let slot = self.slots.entry(key.to_owned()).or_default();
         let wanted = version(&state);
         let fresh = |slot: &Slot| slot.current.as_ref().is_some_and(|index| version(&index.state) == wanted);
-        if !fresh(slot) && slot.loading.as_ref().is_none_or(|(at, _)| *at != wanted) {
-            slot.loading = Some((wanted.clone(), start_load(key)));
-        }
+        slot.want(&wanted, || start_load(key));
         // Take a finished load; wait a little for one in progress, then answer from what is loaded.
         let deadline = Instant::now() + LOAD_WAIT;
         let mut failure = None;
@@ -524,7 +795,11 @@ impl SearchRoom {
             if slot.loading.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
                 let (_, handle) = slot.loading.take().unwrap();
                 match handle.join() {
-                    Ok(Ok(Some(index))) => slot.current = Some(Arc::new(index)),
+                    Ok(Ok(Some(index))) => {
+                        slot.current = Some(Arc::new(index));
+                        // A load that started before a newer version answers now; the newer one loads next.
+                        slot.want(&wanted, || start_load(key));
+                    }
                     Ok(Ok(None)) => failure = Some(MISSING.to_string()),
                     Ok(Err(e)) => failure = Some(e),
                     Err(_) => failure = Some("index load failed".to_string()),
@@ -545,7 +820,7 @@ impl SearchRoom {
         if !matching(&index.state) {
             return Err(MISMATCH.into());
         }
-        index.search(&reg, key, query, &words, top)
+        index.search(&reg, key, query, &words, top, vector)
     }
 }
 
@@ -847,9 +1122,181 @@ fn old_index(file: &Path) -> Result<Index> {
     ))
 }
 
+/// One version of a document names its family in its front matter: `family_latest` is the path of
+/// the family's latest version and `family_size` how many versions it has. Whoever groups the
+/// versions (by content and file name) writes these; a search shows each family once, as its latest.
+/// The documents a filed answer names as its sources, as `save --refs` wrote them under the page's sources heading.
+fn sources(path: &str, text: &str) -> Vec<String> {
+    if !path.starts_with("queries/") {
+        return Vec::new();
+    }
+    let Some((_, tail)) = text.split_once("\n## 검색 결과\n") else {
+        return Vec::new();
+    };
+    let section = tail.split("\n## ").next().unwrap_or_default();
+    section
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "근거 미기록")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A page's front matter value for `key`, when it has one. A filed answer says what it is with `status` and names
+/// the later answer that corrected it with `corrected_by`.
+fn front(text: &str, key: &str) -> Option<String> {
+    let rest = text.strip_prefix("---\n")?;
+    let head = &rest[..rest.find("\n---")?];
+    head.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+        .map(|v| v.trim().trim_matches(['"', '\'']).trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// A path's file name, without a shelf prefix or folders.
+fn file_name(path: &str) -> &str {
+    let path = path.strip_prefix("shelf:").unwrap_or(path);
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn family(text: &str) -> Option<(String, u64)> {
+    let rest = text.strip_prefix("---\n")?;
+    let head = &rest[..rest.find("\n---")?];
+    let (mut latest, mut size) = (None, 1);
+    for line in head.lines() {
+        if let Some(v) = line.strip_prefix("family_latest:") {
+            latest = Some(v.trim().trim_matches(['"', '\'']).to_owned());
+        } else if let Some(v) = line.strip_prefix("family_size:") {
+            size = v.trim().parse().unwrap_or(1);
+        }
+    }
+    latest.filter(|l| !l.is_empty()).map(|l| (l, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_of_one_ranking_stays_above_a_document_in_the_middle_of_both() {
+        // Document 1 is first by words and unknown to the vectors; document 9 is sixth in both rankings.
+        let by_words = [1, 2, 3, 4, 5, 9];
+        let by_meaning = [10, 11, 12, 13, 14, 9];
+        let score = |doc: u32| fuse(&by_words, &by_meaning).into_iter().find(|(_, d)| *d == doc).map(|(s, _)| s).unwrap();
+        assert!(score(1) > score(9), "first of one ranking: {} against sixth of both: {}", score(1), score(9));
+        assert!(score(9) > score(5), "a document in both rankings stays above its neighbour in one");
+    }
+
+    #[test]
+    fn the_room_names_a_library_whose_first_index_still_loads() {
+        let mut room = SearchRoom::default();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        room.slots.entry("main".into()).or_default().want("v1", move || {
+            std::thread::spawn(move || -> Result<Option<Index>> {
+                let _ = rx.recv();
+                Ok(None)
+            })
+        });
+        assert_eq!(room.loading(), ["main"]);
+        tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !room.loading().is_empty() {
+            assert!(Instant::now() < deadline, "the finished load was not taken");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_running_load_is_kept_when_the_index_moves_on() {
+        let slow = || std::thread::spawn(|| -> Result<Option<Index>> {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(None)
+        });
+        let mut slot = Slot::default();
+        slot.want("v1", slow);
+        // The librarian writes v2 while v1 still loads: v1 goes on and no second load starts.
+        slot.want("v2", || panic!("a second load started while one was running"));
+        assert_eq!(slot.loading.as_ref().map(|(at, _)| at.as_str()), Some("v1"));
+        let (_, handle) = slot.loading.take().unwrap();
+        handle.join().unwrap().unwrap();
+        slot.want("v2", slow);
+        assert_eq!(slot.loading.as_ref().map(|(at, _)| at.as_str()), Some("v2"), "the newer version loads next");
+    }
+
+    #[test]
+    fn a_filed_answer_names_its_sources() {
+        let page = "## 질문\n\nq\n\n## 답변\n\na\n\n## 검색 결과\n\none.md, two.md\nshelf:three.pdf\n";
+        assert_eq!(sources("queries/x.md", page), ["one.md", "two.md", "shelf:three.pdf"]);
+        assert!(sources("queries/x.md", "a\n\n## 검색 결과\n\n근거 미기록\n").is_empty());
+        assert!(sources("queries/x.md", "an answer without the section").is_empty());
+        assert!(sources("entities/x.md", page).is_empty(), "only a filed answer has sources");
+    }
+
+    #[test]
+    fn a_filed_answer_brings_the_original_it_names_right_after_it() {
+        let paths = ["entities/other.md", "queries/answer.md", "shelf:research/talk/original.md", "y/twin.md", "z/twin.md"];
+        let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+        let n = paths.len();
+        let parts = [vec![String::new(); n], vec![String::new(); n], vec![String::new(); n]];
+        let index = Index::from_parts(IndexState::default(), paths, parts, vec![1; n], BTreeMap::new());
+        // The answer is first, another page second; the original the answer names is not among the ranked at all.
+        let ranked = vec![(0.5, 1), (0.34, 0)];
+        let mut cited = |doc: u32| {
+            assert_eq!(doc, 1, "only a filed answer is asked for its sources");
+            (vec!["original.md".to_owned(), "twin.md".to_owned(), "not-in-the-library.md".to_owned()], None)
+        };
+        let (ranked, by) = index.cite(ranked, &mut cited);
+        let order: Vec<u32> = ranked.iter().map(|(_, doc)| *doc).collect();
+        assert_eq!(order, [1, 2, 0], "the original follows the answer that names it");
+        assert_eq!(by.get(&2), Some(&1));
+        assert!(by.get(&0).is_none(), "a document no answer raised names no answer");
+        // A file name two documents share names neither.
+        assert_eq!(index.named("twin.md"), None);
+        assert_eq!(index.named("z/twin.md"), Some(4));
+        assert_eq!(index.named("research/talk/original.md"), Some(2));
+    }
+
+    #[test]
+    fn a_filed_answer_says_what_it_is_and_what_corrected_it() {
+        let page = "---\ntitle: \"q\"\nstatus: decision\ncorrected_by: \"queries/new.md\"\n---\n\nbody\nstatus: not front matter";
+        assert_eq!(front(page, "status").as_deref(), Some("decision"));
+        assert_eq!(front(page, "corrected_by").as_deref(), Some("queries/new.md"));
+        assert_eq!(front("---\ntitle: x\n---\nstatus: in the body", "status"), None);
+        assert_eq!(front("---\nstatus: \n---\n", "status"), None);
+        assert_eq!(front("---\nstatus_note: x\n---\n", "status"), None);
+        assert_eq!(front("no front matter", "status"), None);
+    }
+
+    #[test]
+    fn a_corrected_answer_gives_its_place_to_the_answer_that_corrects_it() {
+        let paths: Vec<String> =
+            ["entities/source.md", "queries/new.md", "queries/old.md"].iter().map(|p| (*p).to_owned()).collect();
+        let n = paths.len();
+        let parts = [vec![String::new(); n], vec![String::new(); n], vec![String::new(); n]];
+        let index = Index::from_parts(IndexState::default(), paths, parts, vec![1; n], BTreeMap::new());
+        // Only the old answer matches the question; a later answer, not among the ranked, corrected it.
+        let ranked = vec![(0.5, 2)];
+        let mut cited = |doc: u32| {
+            assert_eq!(doc, 2);
+            (vec!["source.md".to_owned()], Some("queries/new.md".to_owned()))
+        };
+        let (ranked, by) = index.cite(ranked, &mut cited);
+        assert_eq!(ranked[0], (0.5, 1), "the correction shows where the corrected answer was");
+        assert_eq!(ranked[1], (0.25, 2), "the corrected answer stays, below it");
+        assert_eq!(ranked[2].1, 0);
+        assert!((ranked[2].0 - 0.25 * CITED).abs() < 1e-12, "its source is raised from the lowered score");
+        assert_eq!(by.get(&0), Some(&2));
+    }
+
+    #[test]
+    fn a_version_names_its_family_in_front_matter() {
+        let older = "---\ntitle: \"plan\"\nfamily_latest: \"entities/a/plan_final.md\"\nfamily_size: 3\n---\nbody";
+        assert_eq!(family(older), Some(("entities/a/plan_final.md".into(), 3)));
+        assert_eq!(family("---\ntitle: x\n---\nfamily_latest: not front matter"), None);
+        assert_eq!(family("no front matter"), None);
+        assert_eq!(family("---\nfamily_latest: \n---\n"), None);
+        assert_eq!(family("---\nfamily_latest: p.md\n---\n"), Some(("p.md".into(), 1)));
+    }
 
     #[test]
     fn the_json_reader_handles_escapes_nesting_and_null() {

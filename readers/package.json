@@ -1,11 +1,13 @@
 {
   "name": "benedict-readers",
   "private": true,
-  "description": "Converts non-text shelf originals (PDF, HWP, HWPX, DOCX, XLSX, images) to Markdown for read --pages.",
+  "description": "Converts non-text shelf originals (PDF, HWP, HWPX, DOCX, XLSX, PPTX, images) to Markdown for read --pages, with OCR for pages and pictures without a text layer.",
   "license": "MIT",
   "dependencies": {
     "@hyzyla/pdfium": "3.0.0",
+    "adm-zip": "0.6.1",
     "kordoc": "4.25.11",
-    "onnxruntime-node": "1.31.1"
+    "onnxruntime-node": "1.31.1",
+    "sharp": "0.35.6"
   }
 }

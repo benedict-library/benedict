@@ -33,6 +33,9 @@ services:
       interval: 2s
       timeout: 2s
       retries: 15
+      # The room is healthy once every index is loaded. A library of 21,294 documents took 223 s on a
+      # disk at 80% I/O wait; failures in this period do not count, and the librarian starts after it.
+      start_period: 15m
   librarian:
     profiles: [rooms]
     <<: *runtime

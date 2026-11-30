@@ -61,3 +61,21 @@ An agent that supports prompt hooks can be reminded on every request; for Codex,
 that prints the same line works. Hooks only remind; the instruction is what the agent follows.
 
 A library that runs without Docker can open the same gate with `benedict gate --listen HOST:PORT`.
+
+## 4. Let the central library read it
+
+A central library reads a library in another container through that library's gate. Give the other library a
+registry row that names its gate and has no `wiki_root`, and list it in the central library's `reads`:
+
+```json
+{"version":1,"libraries":{
+  "main":{"name":"Main library","wiki_root":"wiki","central":true,"reads":["harbor"]},
+  "harbor":{"name":"Harbor library","gate":"harbor-library:8740"}}}
+```
+
+A search of the central library then adds that library's top three hits under `near`, and `search --library harbor`
+and `read --library harbor PATH` go to its gate. The library behind the gate keeps its pages, index and records in its
+own container and does not read the central library. When a gate does not answer within ten seconds
+(`LIBRARY_GATE_TIMEOUT`, whole seconds), `near` says so for that library and the central hits come back as usual.
+The central library's container must reach the address: put both on one network (step 2), or publish the gate's port on
+a host address that only the central library's host can reach.

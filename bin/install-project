@@ -9,6 +9,7 @@ progress=
 librarian=on
 given_database= given_memory= given_shelf= given_shelf_volume= given_shelf_subpath= given_autostart= given_transcripts= given_semantic=
 given_embed_url= given_embed_model= given_image=
+shelf_changes=()
 while [[ ${1:-} == --* ]]; do
   [[ -n ${2:-} ]] || { echo "$1 needs a value" >&2; exit 2; }
   case $1 in
@@ -61,6 +62,17 @@ while [[ ${1:-} == --* ]]; do
       given_shelf_volume=$2 ;;
     --shelf-subpath)
       given_shelf_subpath=$2 ;;
+    --shelf-add)
+      # A named shelf, read-only at /shelf/NAME; it can be added to and removed from an installed project.
+      [[ $2 == *=* && -d ${2#*=} ]] || { echo '--shelf-add takes NAME=DIR with an existing folder' >&2; exit 2; }
+      shelf_changes+=(--add "${2%%=*}=$(cd -- "${2#*=}" && pwd -P)") ;;
+    --shelf-add-volume)
+      [[ $2 == *=* ]] || { echo '--shelf-add-volume takes NAME=VOLUME[:SUBPATH]' >&2; exit 2; }
+      shelf_volume=${2#*=}
+      docker volume inspect -- "${shelf_volume%%:*}" >/dev/null 2>&1 || { echo "create the Docker volume ${shelf_volume%%:*} first" >&2; exit 2; }
+      shelf_changes+=(--add-volume "$2") ;;
+    --shelf-remove)
+      shelf_changes+=(--remove "$2") ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift 2
@@ -72,7 +84,7 @@ if [[ -n $given_embed_url ]]; then
   given_semantic=on
 fi
 if (( $# < 1 || $# > 2 )); then
-  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--autostart on|off] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]' >&2
+  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--shelf-add NAME=DIR] [--shelf-add-volume NAME=VOLUME[:SUBPATH]] [--shelf-remove NAME|unnamed] [--autostart on|off] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]' >&2
   exit 2
 fi
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -326,6 +338,26 @@ if [[ -n $given_semantic && $existed == true ]]; then
   fi
   mv -- "$profile.next" "$profile"
 fi
+# Named shelves are added and removed in the profile; the wiki, the database and the other choices stay.
+shelf_report='{"shelves":[],"removed":[]}'
+if jq -e '.services.room.volumes' "$profile" >/dev/null 2>&1; then
+  if (( ${#shelf_changes[@]} )) && [[ $profile != "$state/profile.json" ]]; then
+    echo 'shelves change only in the profile the installer keeps in PROJECT/.benedict' >&2; exit 2
+  fi
+  cp -- "$profile" "$stage/profile.json"
+  shelf_report=$(docker run --rm --user "$(id -u):$(id -g)" -v "$stage:/settings" "$image" setup --shelves /settings/profile.json ${shelf_changes[@]+"${shelf_changes[@]}"} 2>>"$log") \
+    || { trap - ERR; stop 2 "$(reason)"; }
+  if (( ${#shelf_changes[@]} )); then mv -- "$stage/profile.json" "$profile"; fi
+fi
+shelf_base=${project}_empty_shelf
+shelf_names=()
+while IFS= read -r name; do shelf_names+=("$name"); done < <(jq -r '.shelves[].name' <<<"$shelf_report")
+if (( ${#shelf_names[@]} )); then
+  # A named shelf is mounted on a folder inside the empty shelf volume, which the containers cannot write.
+  docker volume inspect "$shelf_base" >/dev/null 2>&1 \
+    || quiet docker volume create --label "com.docker.compose.project=$project" --label com.docker.compose.volume=empty_shelf "$shelf_base"
+  quiet docker run --rm --user 0 --entrypoint sh -v "$shelf_base:/s" "$image" -c 'cd /s && mkdir -p -- "$@"' sh "${shelf_names[@]}"
+fi
 if [[ -z $semantic ]]; then
   semantic=off semantic_note='kept from the installation'
   if jq -e '.services.room.environment.LIBRARY_EMBED_URL' "$profile" >/dev/null; then semantic=on; fi
@@ -338,6 +370,8 @@ indexed_by=$state/indexed-image
 image_id=$(docker image inspect --format '{{.Id}}' "$image")
 keep_index=false
 if [[ -f $indexed_by && $(<"$indexed_by") == "$image_id" ]]; then keep_index=true; fi
+# A shelf that came or went changes what there is to index.
+if (( ${#shelf_changes[@]} )); then keep_index=false; fi
 
 begin room "Starting the room service"
 if [[ $semantic == on ]] && jq -e '.services.embedder' "$profile" >/dev/null; then
@@ -355,6 +389,12 @@ elif [[ -n $given_semantic ]]; then
   quiet "${compose[@]}" --profile semantic rm --stop --force embedder
 fi
 quiet "${compose[@]}" up -d --no-build --wait room
+# The folder a removed shelf was mounted on is empty; a name added again in the same run is kept.
+shelf_gone=()
+while IFS= read -r name; do shelf_gone+=("$name"); done < <(jq -r '(.removed - [.shelves[].name, "unnamed"])[]' <<<"$shelf_report")
+if (( ${#shelf_gone[@]} )) && docker volume inspect "$shelf_base" >/dev/null 2>&1; then
+  quiet docker run --rm --user 0 --entrypoint sh -v "$shelf_base:/s" "$image" -c 'cd /s && for n; do rmdir -- "$n" 2>/dev/null || true; done' sh "${shelf_gone[@]}" || true
+fi
 
 if [[ $keep_index == true ]]; then
   begin index "Keeping the index (indexed with this image)"
@@ -397,7 +437,10 @@ trap - ERR
 limit=$(jq -r '.services.library.mem_limit // 0' "$profile")
 database=SQLite
 if jq -e '.services.library.environment.LIBRARY_DB_URL_FILE' "$profile" >/dev/null; then database=PostgreSQL; fi
-restart=$(jq -r '.services.room.restart // "no"' "$profile")
+# The summary reads the policy the running room has; a profile without one gets compose's default.
+restart=$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$project-room-1" 2>/dev/null || true)
+[[ -n $restart ]] || restart=$(jq -r '.services.room.restart // empty' "$profile")
+[[ -n $restart ]] || restart=unless-stopped
 transcripts=$(jq -r '.services.librarian.environment.LIBRARY_TRANSCRIPT_DAYS // "keep"' "$profile")
 emit "$(jq -cn --argjson steps "$steps" --argjson elapsed "$(( $(date +%s) - started ))" \
   --arg workspace "$workspace" --arg project "$project" --argjson documents "${documents:-null}" \
@@ -417,6 +460,7 @@ if [[ $progress != json ]]; then
   Database          $database
   Librarian         $keeper
   Semantic search   $semantic ($semantic_note)
+  Shelves           $(jq -r 'if (.shelves | length) == 0 then "no named shelf" else [.shelves[] | "\(.name) (\(.kind) \(.source))"] | join(", ") end' <<<"$shelf_report")
   After a reboot    $reboot
   Conversations     $kept
   Log               $log
@@ -424,6 +468,8 @@ To change a choice, install into a new project folder with --memory SIZE, --data
 --database-secret-file FILE, --shelf DIR or --shelf-volume NAME, --autostart off, --librarian off or --transcript-days N.
 Turn semantic search on or off in this project with bin/install-project --semantic on|off PROJECT,
 or use an embedding server that already runs with --embed-url http://HOST:PORT (docs/embedding.md).
+Add or remove a shelf in this project with --shelf-add NAME=DIR, --shelf-add-volume NAME=VOLUME[:SUBPATH]
+or --shelf-remove NAME; originals are then read as shelf:NAME/PATH.
 SUMMARY
   if [[ $semantic == on && -z $given_embed_url && $(uname -s) == Darwin ]] && jq -e '.services.embedder' "$profile" >/dev/null; then
     say "Docker on macOS runs the embedder without the GPU; for thousands of pages a server on the host is much faster (docs/embedding.md)."

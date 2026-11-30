@@ -91,9 +91,21 @@ failures. `--backup-dir` explicitly enables a local backup step and requires Git
 
 The native Rust librarian reads `golden/LIBRARY.jsonl` next to `library.json` when `--golden` and `LIBRARY_GOLDEN`
 are not given. `benedict file --id` adds one line there for each filed question with wiki sources. A missing file
-is reported as `not_configured` and an unreadable line as `invalid` with its line number; neither stops the cycle.
+is reported as `not_configured` with a `hint` naming the file to put and its line form, and an unreadable line as
+`invalid` with its line number; neither stops the cycle. Without `--library` the native librarian keeps every
+active library of the registry whose pages are here (not a gate row), the central one first, one journal row each;
+`--golden` and `LIBRARY_GOLDEN` then score the central library only. In a library with `cards`, each golden
+row also gets `catalog_rank` (the place of the answer among the up to three catalog rows), the summary
+`catalog_hit`, and the cycle lists the questions whose answer is not among those rows under `catalog_misses`.
+A catalog row ranks every word of the title and whole description and shows the first 300 characters.
 Each cycle also counts saved records not yet filed (`records.unfiled`) and removes shelf transcript days older than
 `LIBRARY_TRANSCRIPT_DAYS` (unset or `keep` removes nothing).
+
+While it waits, the librarian looks at the wiki folders every `LIBRARY_WATCH_SECONDS` (default 30, `0` turns it
+off). A page that another tool adds, removes or renames starts a cycle then, so a page written outside Benedict is
+found within about half a minute. A tool that writes a page and needs it found at once runs `benedict librarian
+--request` in the room; the librarian starts within a second. Such a cycle updates the index and vectors only and
+its row has `"trigger":"watch"` or `"trigger":"request"`; the full cycle runs on the schedule.
 
 ```bash
 python3 bin/evaluate.py --config /tmp/example-library/library.json --library main --golden examples/golden.jsonl
