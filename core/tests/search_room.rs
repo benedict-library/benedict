@@ -132,6 +132,18 @@ fn indexing_writes_the_catalog_to_the_database_and_no_json_file() {
     assert_eq!(again["changed"], 0);
 }
 
+/// The hits without the marks the earlier index did not write (a filed answer, the answer citing a document).
+fn ranking(hits: &Value) -> Value {
+    let mut hits = hits.clone();
+    for hit in hits.as_array_mut().into_iter().flatten() {
+        if let Some(hit) = hit.as_object_mut() {
+            hit.remove("filed");
+            hit.remove("cited_by");
+        }
+    }
+    hits
+}
+
 #[test]
 fn the_room_ranks_as_the_earlier_json_index_did() {
     let expected = expected();
@@ -140,7 +152,7 @@ fn the_room_ranks_as_the_earlier_json_index_did() {
     let _room = library.room();
     for (query, want) in expected["synthetic"].as_object().unwrap() {
         let got = library.ok(&["search", "--top", "10", query]);
-        assert_eq!(got["hits"], want["hits"], "{query}");
+        assert_eq!(ranking(&got["hits"]), want["hits"], "{query}");
         assert_eq!(got.get("hint").unwrap_or(&Value::Null), &want["hint"], "{query}");
     }
     let demo = Library::new();
@@ -148,7 +160,7 @@ fn the_room_ranks_as_the_earlier_json_index_did() {
     let _demo_room = demo.room();
     for (query, want) in expected["demo"].as_object().unwrap() {
         let got = demo.ok(&["search", "--top", "10", query]);
-        assert_eq!(got["hits"], want["hits"], "{query}");
+        assert_eq!(ranking(&got["hits"]), want["hits"], "{query}");
         assert_eq!(got.get("hint").unwrap_or(&Value::Null), &want["hint"], "{query}");
     }
 }
@@ -170,6 +182,100 @@ fn the_catalog_lists_up_to_three_rows_apart_from_the_hits() {
     let titled = catalog[0]["title"].as_str().unwrap();
     assert!(titled.contains("반품"), "{titled}");
     assert_eq!(one["hits"][0], expected["synthetic"]["반품"]["hits"][0]);
+}
+
+#[test]
+fn a_filed_answer_brings_the_page_it_names_and_says_it_is_filed() {
+    let library = Library::new();
+    let wiki = library.path().join("wiki");
+    fs::create_dir_all(wiki.join("queries")).unwrap();
+    fs::create_dir_all(wiki.join("entities")).unwrap();
+    // The answer an agent filed holds the question's word; the page it was made from does not.
+    let answer = "# why zanzibar
+
+## 질문
+
+why zanzibar
+
+## 답변
+
+a guess
+
+## 검색 결과
+
+spoken.md
+";
+    fs::write(wiki.join("queries/why.md"), answer).unwrap();
+    fs::write(wiki.join("entities/spoken.md"), "# Spoken words
+
+what was said in the meeting
+").unwrap();
+    fs::write(wiki.join("entities/other.md"), "# Other
+
+zanzibar once
+").unwrap();
+    fs::write(
+        library.path().join("library.json"),
+        json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","central":true}}}).to_string(),
+    )
+    .unwrap();
+    library.ok(&["index"]);
+    let _room = library.room();
+    let found = library.ok(&["search", "zanzibar"]);
+    let hits = found["hits"].as_array().unwrap();
+    let at = |path: &str| hits.iter().position(|h| h["path"] == path);
+    let answer_at = at("queries/why.md").expect("the filed answer is a hit");
+    assert_eq!(at("entities/spoken.md"), Some(answer_at + 1), "the page the answer names follows it: {found}");
+    assert_eq!(hits[answer_at]["filed"], json!(true));
+    assert_eq!(hits[answer_at + 1]["cited_by"], json!("queries/why.md"));
+    assert!(hits[answer_at + 1].get("filed").is_none(), "a wiki page outside queries/ is not a filed answer");
+}
+
+#[test]
+fn every_word_of_a_long_description_ranks_the_catalog_and_the_row_shows_its_start() {
+    let library = Library::new();
+    let wiki = library.path().join("wiki/entities");
+    fs::create_dir_all(&wiki).unwrap();
+    // The word is past the first 300 characters of title and description.
+    let long = format!("{}zanzibar", "word ".repeat(80));
+    fs::write(wiki.join("skill.md"), format!("---\ntitle: Skill\ndescription: {long}\n---\n\n# Skill\n\nbody\n")).unwrap();
+    fs::write(wiki.join("other.md"), "# Other\n\nnothing here\n").unwrap();
+    fs::write(
+        library.path().join("library.json"),
+        json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","central":true}}}).to_string(),
+    )
+    .unwrap();
+    library.ok(&["index"]);
+    let _room = library.room();
+    let found = library.ok(&["search", "zanzibar"]);
+    let rows = found["catalog"].as_array().unwrap();
+    assert_eq!(rows.first().map(|r| &r["path"]), Some(&json!("entities/skill.md")), "{found}");
+    assert_eq!(rows[0]["summary"].as_str().unwrap().chars().count(), 300, "{found}");
+}
+
+#[test]
+fn cards_limit_the_catalog_to_pages_under_their_prefixes() {
+    let library = Library::fixture();
+    let config = |cards: Value| {
+        let row = json!({"wiki_root":"wiki","shelf_root":"shelf","central":true,"cards":cards});
+        fs::write(library.path().join("library.json"), json!({"version":1,"libraries":{"main":row}}).to_string()).unwrap();
+    };
+    config(json!("entities/policy-"));
+    let refused = library.call(&["index"]);
+    assert!(!refused.status.success());
+    let said = [refused.stdout, refused.stderr].concat();
+    assert!(String::from_utf8_lossy(&said).contains("cards must be a list of path prefixes"));
+    config(json!(["entities/policy-", "concepts/policy-"]));
+    library.ok(&["index"]);
+    let _room = library.room();
+    let one = library.ok(&["search", "--top", "1", "반품"]);
+    let rows: Vec<&str> = one["catalog"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect();
+    assert!(!rows.is_empty());
+    for path in &rows {
+        assert!(path.starts_with("entities/policy-") || path.starts_with("concepts/policy-"), "{rows:?}");
+    }
+    assert_eq!(rows[0], "entities/policy-00.md", "a title that holds the query word still comes first");
+    assert_eq!(one["hits"][0], expected()["synthetic"]["반품"]["hits"][0], "the hits are not limited");
 }
 
 #[test]
@@ -321,15 +427,57 @@ fn without_the_room_search_fails_and_reads_no_files() {
 }
 
 #[test]
-fn a_changed_shelf_original_asks_for_a_new_index() {
+fn a_changed_shelf_original_is_marked_and_the_librarian_indexes_it_without_waiting() {
+    use std::io::{BufRead, BufReader};
     let library = Library::fixture();
     library.ok(&["index"]);
     let _room = library.room();
     assert_eq!(paths(&library.ok(&["search", "coupon"]))[0], "shelf:notes.md");
+    // A librarian that would otherwise wait ten minutes for its second cycle.
+    struct Stop(std::process::Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut librarian = Stop(
+        library
+            .cmd()
+            .args(["librarian", "--iterations", "2", "--interval", "600"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut rows = BufReader::new(librarian.0.stdout.take().unwrap()).lines();
+    rows.next().expect("the first cycle").unwrap();
+
     fs::write(library.path().join("shelf/notes.md"), "# Notes\n\ncoupon changed\n").unwrap();
-    let out = library.call(&["search", "coupon"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("rebuild index"));
+    let found = library.ok(&["search", "coupon"]);
+    let hit = found["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["path"] == "shelf:notes.md")
+        .expect("the changed original stays in the results");
+    assert_eq!(hit["changed"], true);
+    assert!(hit["excerpt"].as_str().unwrap().contains("coupon changed"), "the excerpt is the text now");
+    assert_eq!(found["stale"], json!(["shelf:notes.md"]));
+
+    // The search left a request, so the next row comes at once and not after the interval.
+    let asked = Instant::now();
+    rows.next().expect("a cycle outside the schedule").unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(60), "the librarian waited for its interval");
+    drop(librarian);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = library.ok(&["search", "coupon"]);
+        if found.get("stale").is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the room still answers from the old index: {found}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[test]
@@ -427,4 +575,135 @@ fn librarian_row(library: &Library) -> Value {
     let out = library.call(&["librarian", "--iterations", "1", "--interval", "1"]);
     let rows = String::from_utf8(out.stdout).unwrap();
     serde_json::from_str::<Value>(rows.lines().last().unwrap()).unwrap()
+}
+
+#[test]
+fn the_librarian_reads_a_pdf_on_the_shelf_and_search_finds_its_text() {
+    let library = Library::fixture();
+    let reader = library.path().join("reader.sh");
+    fs::write(&reader, "#!/bin/sh\nprintf 'The harvest ledger, pages %s' \"$2\" > \"$3\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reader, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(library.path().join("shelf/report.pdf"), b"%PDF-1.7\0binary").unwrap();
+    fs::write(library.path().join("shelf/private-id.pdf"), b"%PDF-1.7\0binary").unwrap();
+    let out = library
+        .cmd()
+        .args(["librarian", "--iterations", "1", "--interval", "1"])
+        .env("BENEDICT_READER", &reader)
+        .env("LIBRARY_SHELF_READ", "pdf")
+        .env("LIBRARY_SHELF_PRIVATE", "private-")
+        .output()
+        .unwrap();
+    let row: serde_json::Value = serde_json::from_slice(
+        out.stdout.split(|b| *b == b'\n').find(|l: &&[u8]| !l.is_empty()).expect("a cycle row"),
+    )
+    .unwrap();
+    let step = &row["steps"]["shelf_text"];
+    assert_eq!(step["read"], 1, "{row}");
+    assert_eq!(step["private"], 1, "{row}");
+    assert_eq!(step["left"], 0, "{row}");
+    let _room = library.room();
+    let found = library.ok(&["search", "harvest ledger"]);
+    let hit = found["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["path"] == "shelf:report.pdf")
+        .unwrap_or_else(|| panic!("the read PDF is found: {found}"));
+    assert!(hit.get("changed").is_none_or(|c| c == false), "{hit}");
+    let named = library.ok(&["search", "private-id"]);
+    assert!(
+        named["hits"].as_array().unwrap().iter().any(|h| h["path"] == "shelf:private-id.pdf"),
+        "a personal paper is found by its name: {named}"
+    );
+}
+
+/// A librarian that would otherwise wait ten minutes for its second cycle, stopped when the test ends.
+struct Librarian(std::process::Child);
+impl Drop for Librarian {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn waiting_librarian(library: &Library, watch: &str) -> (Librarian, std::io::Lines<std::io::BufReader<std::process::ChildStdout>>) {
+    use std::io::BufRead;
+    let mut child = Librarian(
+        library
+            .cmd()
+            .env("LIBRARY_WATCH_SECONDS", watch)
+            .args(["librarian", "--iterations", "2", "--interval", "600"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut rows = std::io::BufReader::new(child.0.stdout.take().unwrap()).lines();
+    rows.next().expect("the first cycle").unwrap();
+    (child, rows)
+}
+
+#[test]
+fn a_page_written_outside_benedict_is_indexed_without_waiting_for_the_schedule() {
+    let library = Library::fixture();
+    library.ok(&["index"]);
+    let _room = library.room();
+    let (_librarian, mut rows) = waiting_librarian(&library, "1");
+    assert!(paths(&library.ok(&["search", "zebrafinch"])).is_empty());
+
+    // Another tool writes a new page straight into the wiki folder.
+    fs::create_dir_all(library.path().join("wiki/queries")).unwrap();
+    fs::write(library.path().join("wiki/queries/zebra.md"), "# Zebra\n\nzebrafinch song\n").unwrap();
+    let written = Instant::now();
+    let row: Value = serde_json::from_str(&rows.next().expect("a cycle outside the schedule").unwrap()).unwrap();
+    assert!(written.elapsed() < Duration::from_secs(60), "the librarian waited for its interval");
+    assert_eq!(row["trigger"], "watch", "{row}");
+    assert_eq!(row["steps"]["index"]["changed"], 1, "{row}");
+    assert!(row["steps"].get("golden").is_none(), "a cycle the wiki starts leaves the golden questions to the schedule: {row}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !paths(&library.ok(&["search", "zebrafinch"])).contains(&"queries/zebra.md".to_owned()) {
+        assert!(Instant::now() < deadline, "the room does not find the new page");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_request_from_the_command_line_starts_a_cycle_at_once() {
+    let library = Library::fixture();
+    library.ok(&["index"]);
+    let _room = library.room();
+    let (_librarian, mut rows) = waiting_librarian(&library, "0");
+    fs::write(library.path().join("wiki/kiwi.md"), "# Kiwi\n\nkiwi\n").unwrap();
+    assert_eq!(library.ok(&["librarian", "--request"]), json!({"requested":true}));
+    let asked = Instant::now();
+    let row: Value = serde_json::from_str(&rows.next().expect("a cycle outside the schedule").unwrap()).unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(60), "the librarian waited for its interval");
+    assert_eq!(row["trigger"], "request", "{row}");
+    assert_eq!(row["steps"]["index"]["changed"], 1, "{row}");
+    let out = library.call(&["librarian", "--request", "--golden", "x"]);
+    assert!(!out.status.success(), "--request takes no other options");
+}
+
+
+#[test]
+fn a_shelf_original_with_the_text_of_a_wiki_page_is_one_document() {
+    let library = Library::new();
+    for dir in ["wiki", "shelf"] {
+        fs::create_dir_all(library.path().join(dir)).unwrap();
+    }
+    fs::write(library.path().join("wiki/alpha.md"), "# Alpha\n\nquokka\n").unwrap();
+    fs::write(library.path().join("shelf/alpha.md"), "# Alpha\n\nquokka\n").unwrap();
+    fs::write(library.path().join("shelf/beta.md"), "# Beta\n\nquokka beta\n").unwrap();
+    fs::write(
+        library.path().join("library.json"),
+        json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","shelf_root":"shelf","central":true}}}).to_string(),
+    )
+    .unwrap();
+    library.ok(&["index"]);
+    let _room = library.room();
+    let mut found = paths(&library.ok(&["search", "quokka"]));
+    found.sort();
+    assert_eq!(found, ["alpha.md", "shelf:beta.md"]);
 }

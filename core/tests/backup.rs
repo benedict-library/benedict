@@ -122,3 +122,20 @@ fn archives_are_compatible_and_invalid_restore_never_creates_target() {
         fs::write(bad.join("manifest.json"), manifest).unwrap();
     }
 }
+
+#[test]
+fn a_folder_that_is_its_own_git_repository_is_left_to_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    success(library(root, &["init", "--demo"]));
+    let laws = root.join("wiki/laws");
+    fs::create_dir_all(&laws).unwrap();
+    fs::write(laws.join("vision.md"), "# vision\n").unwrap();
+    fs::write(root.join("wiki/.gitignore"), "/laws/\n").unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&laws).args(args).status().unwrap().success());
+    git(&["init", "-q"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "v"]);
+    let out = library(root, &["backup", "snapshot", "--out", "s.tar"]);
+    success(out);
+}

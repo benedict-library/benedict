@@ -119,8 +119,8 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
         .unwrap_or_else(|| "8".into())
         .parse()
         .map_err(|_| "invalid --k")?;
-    if !(1..=100).contains(&k) {
-        return Err("k must be between 1 and 100".into());
+    if k < 1 {
+        return Err("k must be at least 1".into());
     }
     let answers = option(&mut args, "--answers")?;
     let out = option(&mut args, "--out")?;
@@ -177,6 +177,9 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
     let mut hits = 0;
     let mut passed_keys = 0;
     let mut elapsed = 0.0;
+    // A library with cards is chosen from by its catalog rows, so the answer document is looked for there too.
+    let cards = corpus.has_cards();
+    let mut catalog_hits = 0;
     // The search room reports the engine of each search; semantic search can fall back to words alone.
     let mut engines = BTreeSet::new();
     let mut semantic = Value::Null;
@@ -208,6 +211,16 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
         hits += usize::from(rank.is_some_and(|r| r <= k));
         let mut row = json!({"ts":stamp,"q":q,"answer_doc":g["answer_doc"],"rank":rank,"secs":secs,"rc":0,"top":top,
             "engine":found["engine"]});
+        if cards {
+            let catalog_rank = found["catalog"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .position(|c| c["path"].as_str().is_some_and(|p| wanted.contains(p)))
+                .map(|r| r + 1);
+            catalog_hits += usize::from(catalog_rank.is_some());
+            row["catalog_rank"] = json!(catalog_rank);
+        }
         for field in ["src", "made_by"] {
             if let Some(value) = g.get(field) {
                 row[field] = value.clone()
@@ -231,6 +244,9 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
         "answer_metric":if graded{"key-coverage-not-semantic-correctness"}else{"not-evaluated"}});
     if graded {
         summary["key_coverage_pass"] = json!(passed_keys);
+    }
+    if cards {
+        summary["catalog_hit"] = json!(catalog_hits);
     }
     let engine = match engines.len() {
         0 => "lexical-bm25".to_owned(),

@@ -440,6 +440,38 @@ fn librarian_skips_or_flags_the_golden_file_without_stopping() {
 }
 
 #[test]
+fn with_cards_the_librarian_names_the_questions_the_catalog_rows_miss() {
+    let mut library = Library::new();
+    let config = library.path().join("library.json");
+    let mut registry: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    // The catalog rows come from concepts/ only, so the refund page is among the hits but not among the rows.
+    registry["libraries"]["main"]["cards"] = json!(["concepts/"]);
+    fs::write(&config, registry.to_string()).unwrap();
+    let golden = library.path().join("golden/main.jsonl");
+    fs::create_dir_all(golden.parent().unwrap()).unwrap();
+    fs::write(&golden, "{\"q\":\"refund\",\"answer_doc\":\"entities/refund.md\"}\n").unwrap();
+    library.start();
+    let (rows, code) = library.librarian(&mut library.with_room());
+    assert_eq!(code, Some(0), "{rows:?}");
+    let step = &rows[0]["steps"]["golden"];
+    assert_eq!(step["summary"]["hit"], 1, "{step}");
+    assert_eq!(step["summary"]["catalog_hit"], 0, "{step}");
+    assert_eq!(step["catalog_misses"][0]["q"], "refund", "{step}");
+}
+
+#[test]
+fn a_librarian_without_library_keeps_every_library_here_and_says_what_golden_file_to_put() {
+    let library = Library::new();
+    library.ok_without_room(&["add", "--key", "second"]);
+    let (rows, code) = library.librarian(&mut library.base());
+    assert_eq!(code, Some(1), "{rows:?}");
+    let kept: Vec<&str> = rows.iter().map(|r| r["library"].as_str().unwrap_or("")).collect();
+    assert_eq!(kept, ["main", "second", "main", "second"], "{rows:?}");
+    let hint = rows[1]["steps"]["golden"]["hint"].as_str().unwrap_or("");
+    assert!(hint.contains("golden/second.jsonl") && hint.contains("answer_doc"), "{hint}");
+}
+
+#[test]
 fn librarian_journal_counts_records_waiting_for_filing() {
     let library = Library::new();
     let first = library.ok_without_room(&[

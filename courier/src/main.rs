@@ -23,6 +23,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HEAD: usize = 20;
 const TAIL: usize = 40;
 const LINE_MAX: usize = 400;
+const DEFAULT_TIMEOUT: u64 = 300;
+/// No limit: a year, so the wait never ends first.
+const NO_LIMIT: u64 = 365 * 86_400;
 
 mod file;
 mod handoff;
@@ -38,7 +41,7 @@ pub struct Args {
 }
 
 pub fn parse(args: &[String]) -> Args {
-    let (mut why, mut timeout, mut i) = (String::new(), 300u64, 0);
+    let (mut why, mut timeout, mut i) = (String::new(), None, 0);
     let (mut write, mut edit, mut replace) = (None, None, false);
     while i < args.len() {
         match args[i].as_str() {
@@ -47,7 +50,7 @@ pub fn parse(args: &[String]) -> Args {
                 i += 2;
             }
             "--timeout" => {
-                timeout = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(300);
+                timeout = args.get(i + 1).and_then(|s| s.parse().ok());
                 i += 2;
             }
             "--write" => {
@@ -69,7 +72,23 @@ pub fn parse(args: &[String]) -> Args {
             _ => break,
         }
     }
-    Args { why: why.trim().to_string(), timeout, cmd: args[i.min(args.len())..].join(" "), write, edit, replace }
+    // One argument is a shell command as written. Several are one command's words: each is quoted, so a word with
+    // spaces or quotes reaches the program as it was given (joined bare, they were split again by the shell).
+    let rest = &args[i.min(args.len())..];
+    let cmd = if rest.len() > 1 { rest.iter().map(|w| sq(w)).collect::<Vec<_>>().join(" ") } else { rest.join(" ") };
+    Args { why: why.trim().to_string(), timeout: timeout.unwrap_or_else(default_timeout), cmd, write, edit, replace }
+}
+
+/// The limit when `--timeout` is not given: the limit of the `capped` that runs courier (`CAPPED_LIMIT_SECONDS`,
+/// 0 for none), else `COURIER_TIMEOUT`, else 300 seconds. A courier under capped stopped long work at its own
+/// 300 seconds although capped expected more.
+fn default_timeout() -> u64 {
+    let env = |name: &str| std::env::var(name).ok().and_then(|s| s.trim().parse::<u64>().ok());
+    match env("CAPPED_LIMIT_SECONDS") {
+        Some(0) => NO_LIMIT,
+        Some(s) => s,
+        None => env("COURIER_TIMEOUT").unwrap_or(DEFAULT_TIMEOUT),
+    }
 }
 
 /// `--write` / `--edit`: content or blocks from stdin; one short line back.
@@ -142,8 +161,14 @@ pub fn denied(rules: &[(String, String)], cmd: &str) -> Result<Option<String>, S
     Ok(None)
 }
 
+/// A long line in a long output is cut and says how much was left out; the whole line is in the run file.
 fn clip_line(l: &str) -> String {
-    if l.chars().count() <= LINE_MAX { l.to_string() } else { l.chars().take(LINE_MAX).collect::<String>() + "…" }
+    let n = l.chars().count();
+    if n <= LINE_MAX {
+        l.to_string()
+    } else {
+        format!("{}… [+{} chars of {n}]", l.chars().take(LINE_MAX).collect::<String>(), n - LINE_MAX)
+    }
 }
 
 /// What the agent sees: everything when short, otherwise head and tail with the hidden range named.
@@ -306,11 +331,12 @@ fn main() {
     std::thread::spawn(move || {
         let _ = tx.send(child.wait().map(|st| st.code().unwrap_or(1)).unwrap_or(1));
     });
-    let code = match rx.recv_timeout(Duration::from_secs(a.timeout)) {
-        Ok(c) => c,
+    // Only a stop at the limit is reported as one: a command that itself ends with 124 is not.
+    let (code, stopped) = match rx.recv_timeout(Duration::from_secs(a.timeout)) {
+        Ok(c) => (c, false),
         Err(_) => {
             let _ = Command::new("kill").args(["-9", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
-            124
+            (124, true)
         }
     };
     let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
@@ -330,7 +356,12 @@ fn main() {
     if !show.is_empty() && !show.ends_with('\n') {
         println!();
     }
-    let timeout_note = if code == 124 { format!(" · stopped at {}s limit", a.timeout) } else { String::new() };
+    let given = argv.iter().any(|v| v == "--timeout") || std::env::var_os("CAPPED_LIMIT_SECONDS").is_some();
+    let timeout_note = match (stopped, given) {
+        (true, false) => format!(" · stopped at {}s, no --timeout given (give --timeout SECONDS, or run under capped)", a.timeout),
+        (true, true) => format!(" · stopped at {}s limit", a.timeout),
+        _ => String::new(),
+    };
     let sandbox_note = if sandbox.is_some() { "sandbox on" } else { "sandbox not set" };
     println!("[courier] exit {code} · {:.1}s · shown {n_show} of {n_out} chars · {sandbox_note}{timeout_note}", ms as f64 / 1000.0);
     exit(code)
@@ -346,8 +377,11 @@ mod tests {
 
     #[test]
     fn parse_reason_timeout_command() {
-        let a = parse(&v(&["--why", " build ", "--timeout", "9", "--", "cargo", "build"]));
+        let a = parse(&v(&["--why", " build ", "--timeout", "9", "--", "cargo build"]));
         assert_eq!(a, Args { why: "build".into(), timeout: 9, cmd: "cargo build".into(), ..Default::default() });
+        // Several words after --: each is quoted, so a word with spaces stays one argument.
+        let w = parse(&v(&["--why", "w", "--timeout", "9", "--", "echo", "a b", "it's"]));
+        assert_eq!(w.cmd, "'echo' 'a b' 'it'\\''s'");
         let w = parse(&v(&["--why", "w", "--write", "/tmp/f", "--replace"]));
         assert_eq!((w.write.as_deref(), w.replace, w.cmd.as_str()), (Some("/tmp/f"), true, ""));
     }
@@ -388,6 +422,12 @@ mod tests {
     fn sandbox_prefix_wraps_and_quotes() {
         assert_eq!(script("echo hi", None), "{ echo hi\n} 2>&1");
         assert_eq!(script("echo 'a'", Some("env -i")), "{ env -i bash -c '{ echo '\\''a'\\''\n} 2>&1'\n} 2>&1");
+    }
+
+    #[test]
+    fn a_long_line_says_how_much_was_cut() {
+        let line = "x".repeat(LINE_MAX + 50);
+        assert_eq!(clip_line(&line), format!("{}… [+50 chars of {}]", "x".repeat(LINE_MAX), LINE_MAX + 50));
     }
 
     #[test]

@@ -349,6 +349,11 @@ fn classify(plus: bool, lens: &[usize], d: &str, total: usize, ctx: &str) -> Opt
     if mobile(d) && (total == 10 || total == 11) && (lens.len() == 1 || lens.len() == 3) {
         return Some("[휴대폰]");
     }
+    // After an account word an account number may be one run of digits or start with 0;
+    // a business number (3-2-5) keeps its own rule below.
+    if lens != [3, 2, 5] && lens.len() <= 4 && (10..=15).contains(&total) && has_any(ctx, &ACCOUNT_WORDS) {
+        return Some("[계좌번호]");
+    }
     if d.starts_with('0') && (9..=11).contains(&total) && lens.len() <= 3 {
         return None; // landline: company public number
     }
@@ -366,9 +371,6 @@ fn classify(plus: bool, lens: &[usize], d: &str, total: usize, ctx: &str) -> Opt
         } else {
             Some("[개인사업자]")
         };
-    }
-    if (2..=4).contains(&lens.len()) && (10..=14).contains(&total) && has_any(ctx, &ACCOUNT_WORDS) {
-        return Some("[계좌번호]");
     }
     None
 }
@@ -544,7 +546,7 @@ pub fn value(output: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const MASKED: [(&str, &str); 39] = [
+    const MASKED: [(&str, &str); 42] = [
         ("Mobile +82 010-1234-5678 로", "Mobile +82 010-****-5678 로"),
         (
             "연락처 010-1234-5678 9시 통화",
@@ -594,6 +596,9 @@ mod tests {
         ("계좌 110-123-456789 (신한)", "계좌 [계좌번호] (신한)"),
         ("국민은행 123456-01-234567", "국민은행 [계좌번호]"),
         ("입금 계좌 1002-123-456789", "입금 계좌 [계좌번호]"),
+        ("입금 계좌번호 | 12345678901234 |", "입금 계좌번호 | [계좌번호] |"),
+        ("계좌 01234567890 (기업)", "계좌 [계좌번호] (기업)"),
+        ("은행 계좌 012-345-678901", "은행 계좌 [계좌번호]"),
         ("메일 hong.gildong@example.co.kr", "메일 [이메일]"),
         ("e-mail: a_b+c@test.com", "e-mail: [이메일]"),
         ("여권번호 M12345678", "여권번호 [여권번호]"),
@@ -607,7 +612,10 @@ mod tests {
         ("홍길동님 안녕하세요", "홍*동님 안녕하세요"),
     ];
 
-    const KEPT: [&str; 27] = [
+    const KEPT: [&str; 30] = [
+        "발급번호 1234-5678-123456",
+        "승인번호 12345678-12345678-1234",
+        "문서번호 12345678901234",
         "차장님께 보고드립니다",
         "부장님 확인 부탁",
         "사장님 말씀 이사 선임",

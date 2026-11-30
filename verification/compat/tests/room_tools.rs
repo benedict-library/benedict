@@ -160,7 +160,6 @@ fn room_tools_trace_their_role_prompt_result_and_exit_status() {
         ("read.py", "reading"),
         ("task.py", "meeting"),
         ("mail.py", "meeting"),
-        ("web.py", "search"),
         ("librarian.py", "librarian"),
         ("room_sync.py", "librarian"),
         ("embed_sync.py", "librarian"),

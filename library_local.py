@@ -357,6 +357,9 @@ class Library:
                 raise ValueError(f"sections must map today(dirs)/meeting_vars/decisions(sql) to settings: {key}")
             if "terms" in row and (not isinstance(row["terms"], str) or not row["terms"]):
                 raise ValueError(f"terms must be a JSON file path: {key}")
+            # tools: a JSON file of what the library already has for a kind of work (benedict search shows matches).
+            if "tools" in row and (not isinstance(row["tools"], str) or not row["tools"]):
+                raise ValueError(f"tools must be a JSON file path: {key}")
             clean = row.get("clean", False)
             if not isinstance(clean, bool) and not (isinstance(clean, dict) and all(
                     k in ("reading", "meeting", "librarian") and isinstance(v, dict)
@@ -478,8 +481,8 @@ class Library:
         return result
 
     def search_one(self, query, key=None, top=5):
-        if top < 1 or top > 100:
-            raise ValueError("top must be between 1 and 100")
+        if top < 1:
+            raise ValueError("top must be at least 1")
         words = set(re.findall(r"\w+", query.casefold()))
         if not words:
             raise ValueError("query must contain a word")

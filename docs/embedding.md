@@ -13,7 +13,7 @@ Semantic search lets a search find pages that say the same thing in other words.
 | Work | Nothing more | Every new or changed document is embedded once, in 1,000-character parts |
 | Data | Stays on the machine | Stays on the machine, unless you point it at a server elsewhere |
 
-The model is EmbeddingGemma 2 (768 dimensions). Vectors from one model name are not mixed with another's: changing the model name embeds every document again.
+The default model is EmbeddingGemma 2 (768 dimensions). Another model, and vectors another system already computed, can be used instead: see [Another model, and vectors you already have](#another-model-and-vectors-you-already-have). Vectors from one model name are not mixed with another's: changing the model name embeds every document again.
 
 ## The four choices
 
@@ -128,6 +128,22 @@ WantedBy=multi-user.target
 ## An embedding server elsewhere
 
 `--embed-url` takes any server that answers `POST /v1/embeddings` over plain HTTP. The text of every document and question is sent to it, so keep it on a network you trust. Name its model with `--embed-model`; libraries that share a server and a model name can share vectors computed the same way.
+
+## Another model, and vectors you already have
+
+One library keeps one model. The default is EmbeddingGemma 2; nothing forces it.
+
+**Another model.** Give the server and the model's name: `--embed-url http://HOST:PORT --embed-model NAME`. What the server must do: answer `POST /v1/embeddings` over plain HTTP, without a key, to a body that carries only `input` (a list of texts), and return one vector for each. Benedict puts EmbeddingGemma's prefixes before each text (`title: … | text: …` for a page, `task: search result | query: …` for a question); a model trained with other prefixes still works but may rank less well. A server that asks for a key or a `model` field does not fit yet.
+
+**Vectors you already have.** If another system already embedded these pages and the server that embeds questions with that model still runs, keep the vectors instead of computing them again:
+
+1. Install with that server and model name (`--embed-url`, `--embed-model`).
+2. Write a JSON Lines file, one page a line: `{"path": "WIKI_PATH.md", "hash": "…", "vector": [...]}`. `hash` is the SHA-256 of the file the vector was computed from. If the other system keeps another kind of hash, write the SHA-256 of the current file only for pages whose own hash still matches.
+3. Import it: `PROJECT/.benedict/library import vectors --model NAME - < vectors.jsonl`.
+
+A vector is kept only when its hash is the current file's; it is stored at unit length as the page's vector. The librarian embeds the pages that are left and any page that changes later, so no page is embedded twice. The command prints how many lines it read and kept and why it skipped the others (`not_indexed`, `changed`, `already`, `invalid`). It refuses vectors whose model name differs from the library's, and stops without keeping anything when a vector has another number of dimensions. On a wiki of about 20,000 pages, importing 19,568 document vectors took 3.3 seconds.
+
+A vector imported for a whole page and vectors Benedict computes for 1,000-character parts are searched together. They come from the same model but not the same text, so check your own questions with `benedict evaluate` after an import.
 
 ## When something fails
 

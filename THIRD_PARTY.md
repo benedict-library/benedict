@@ -14,6 +14,10 @@ distributed under their respective licenses, not this repository's MIT license.
 | serde_json 1.0.151 (Rust crate, courier only) | MIT OR Apache-2.0 | Writes the courier ledger lines. |
 | axum 0.8.9 and tokio 1.54.1 | MIT | Plaza HTTP server, async runtime and network transport. |
 | reqwest 0.13.5, serde 1.0.229 and serde_json 1.0.154 | MIT OR Apache-2.0 | Plaza HTTPS client, JSON API and event storage. |
+| Node.js 24 (readers build stage) | MIT and bundled third-party terms | Installs pinned reader dependencies and validates OCR model downloads. |
+| [kordoc](https://www.npmjs.com/package/kordoc/v/4.25.11), [@hyzyla/pdfium](https://www.npmjs.com/package/@hyzyla/pdfium/v/3.0.0), [adm-zip](https://www.npmjs.com/package/adm-zip/v/0.6.1), [onnxruntime-node](https://www.npmjs.com/package/onnxruntime-node/v/1.31.1) | MIT, with bundled upstream notices where applicable | Extracts text from documents and archives and runs OCR inference. |
+| [sharp](https://www.npmjs.com/package/sharp/v/0.35.6) and its [libvips package](https://www.npmjs.com/package/@img/sharp-libvips-linux-x64/v/1.3.5) | Apache-2.0 and LGPL-3.0-or-later respectively | Converts and resizes images for OCR. |
+| PaddlePaddle [PP-OCRv5 mobile detection](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx) and [Korean recognition](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx) | Apache-2.0 (model cards) | The Docker build downloads the models and recognition dictionary and checks their SHA-256 hashes for offline OCR. |
 | Git | GPL-2.0 | Used for skill provenance and wiki backups; installed from Debian in the Docker image. |
 | llama.cpp server image (`ghcr.io/ggml-org/llama.cpp:server-b12464`, pinned by digest) | MIT | Optional `embedder` service of the `semantic` compose profile; serves `/v1/embeddings`. Not part of the library image. |
 | EmbeddingGemma 2 GGUF (`ggml-org/embeddinggemma-2-GGUF`, BF16, pinned revision and SHA-256) | Apache-2.0 (model card) | Embedding model the installer downloads into the `library_models` volume when semantic search is on. Not redistributed by this repository. |

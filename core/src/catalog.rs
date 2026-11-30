@@ -449,10 +449,7 @@ pub fn run(cmd: &str, config: &Path, key: Option<&str>, args: &[String]) -> Resu
     }
     let mut args = args.to_owned();
     if cmd == "save" {
-        let root = local::selection(config, key)?.1;
-        if root.join(".wiki-pending").is_dir() || env::var_os("LIBRARY_EMBED_URL").is_some() {
-            return Ok(None);
-        }
+        // The same layers with semantic search or rank learning on: a record now, a page when filed.
         return save(config, key, &mut args).map(Some);
     }
     change_registry(cmd, config, &mut args).map(Some)

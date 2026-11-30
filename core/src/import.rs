@@ -152,9 +152,61 @@ fn execute(command: &mut Command) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn wiki(config: &Path, key: &str, root: &Path, name: &Path, staged: &Path) -> Result<Value> {
-    let relative = Path::new("imports").join(name);
-    if name.to_string_lossy().starts_with('.') {
+// Where an imported page lands: imports/<name> unless --to names a page inside the wiki.
+fn destination(name: &Path, to: Option<&str>) -> Result<PathBuf> {
+    let relative = match to {
+        None => Path::new("imports").join(name),
+        Some(to) => PathBuf::from(to),
+    };
+    let plain = relative
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(s) if !s.to_string_lossy().starts_with('.')));
+    if !plain || relative.extension().is_none_or(|x| x != "md") {
+        return Err("--to must be a relative Markdown path inside the wiki without hidden or parent parts".into());
+    }
+    Ok(relative)
+}
+
+fn digest(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(format!("{:x}", Sha256::digest(&bytes)))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
+// A folder lands under --to as one batch: every page is written first and the index is rebuilt once.
+fn place(to: &Path, name: &Path) -> Result<PathBuf> {
+    let joined: PathBuf = to.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect::<PathBuf>().join(name);
+    destination(name, Some(&joined.to_string_lossy()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wiki(
+    config: &Path,
+    key: &str,
+    root: &Path,
+    relative: &Path,
+    staged: &Path,
+    replace: Option<&str>,
+    state: &Path,
+) -> Result<Value> {
+    let out = write_page(config, key, root, relative, staged, replace, state)?;
+    local::refresh(config, key, Some(&root.join(relative)))?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_page(
+    config: &Path,
+    key: &str,
+    root: &Path,
+    relative: &Path,
+    staged: &Path,
+    replace: Option<&str>,
+    state: &Path,
+) -> Result<Value> {
+    if relative.to_string_lossy().starts_with('.') {
         return Err("hidden wiki documents cannot be indexed".into());
     }
     let registry: Value = serde_json::from_reader(File::open(config).map_err(err)?).map_err(err)?;
@@ -172,20 +224,41 @@ fn wiki(config: &Path, key: &str, root: &Path, name: &Path, staged: &Path) -> Re
     }
     let data = fs::read(staged).map_err(err)?;
     std::str::from_utf8(&data).map_err(err)?;
-    let dir = root.join("imports");
-    files::no_link(&dir)?;
-    fs::create_dir_all(&dir).map_err(err)?;
-    let target = root.join(&relative);
+    let target = root.join(relative);
+    let dir = target.parent().unwrap();
+    files::no_link(dir)?;
+    fs::create_dir_all(dir).map_err(err)?;
     files::no_link(&target)?;
+    let mut replaced = None;
     if target.exists() {
-        if fs::read(&target).map_err(err)? != data {
-            return Err("existing document differs; preserved".into());
+        let old = fs::read(&target).map_err(err)?;
+        if old != data {
+            // Replace only the exact version shown in the approved preview, and keep it.
+            let Some(expected) = replace else {
+                return Err("existing document differs; preserved".into());
+            };
+            if format!("{:x}", Sha256::digest(&old)) != expected {
+                return Err("destination changed since the preview; preview again".into());
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(err)?
+                .as_nanos();
+            let keep = state.join("replaced").join(stamp.to_string()).join(relative);
+            fs::create_dir_all(keep.parent().unwrap()).map_err(err)?;
+            files::atomic(&keep, &old, true)?;
+            files::atomic(&target, &data, false)?;
+            replaced = Some(keep);
         }
     } else {
         files::atomic(&target, &data, true)?;
     }
-    local::refresh(config, key, Some(&target))?;
-    Ok(json!({"status":"imported","library":key,"path":relative}))
+    let mut out = json!({"status":"imported","library":key,"path":relative});
+    if let Some(keep) = replaced {
+        out["status"] = json!("replaced");
+        out["previous"] = json!(keep);
+    }
+    Ok(out)
 }
 
 // Read the two scalar fields used by the catalog; preserve the original skill bytes.
@@ -410,6 +483,14 @@ pub fn run(config: &Path, key: &str, args: &[String]) -> Result<Option<Value>> {
     }
     let mut args = args.to_vec();
     let approve = crate::option(&mut args, "--approve")?;
+    let to = crate::option(&mut args, "--to")?;
+    let replace = match args.iter().position(|a| a == "--replace") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
     if args.len() != 2 || !matches!(args[0].as_str(), "wiki" | "skill") {
         return Err("import needs wiki|skill and a source path".into());
     }
@@ -425,9 +506,20 @@ pub fn run(config: &Path, key: &str, args: &[String]) -> Result<Option<Value>> {
     let config = config.canonicalize().map_err(err)?;
     let (_, root) = local::selection(&config, Some(key))?;
     let mut names = Vec::new();
-    let base = if kind == "wiki" {
+    let folder = kind == "wiki" && source.is_dir();
+    let base = if folder {
+        if to.is_none() {
+            return Err("a wiki folder import needs --to DIR (use . for the wiki root)".into());
+        }
+        inventory(&source, &source, &mut names)?;
+        names.sort();
+        if names.is_empty() || names.iter().any(|n| n.extension().is_none_or(|x| x != "md")) {
+            return Err("a wiki folder import takes Markdown pages only".into());
+        }
+        source.as_path()
+    } else if kind == "wiki" {
         if !source.is_file() || source.extension().is_none_or(|x| x != "md") {
-            return Err("select one Markdown wiki file".into());
+            return Err("select one Markdown wiki file or a folder of them".into());
         }
         names.push(PathBuf::from(source.file_name().unwrap()));
         source.parent().unwrap()
@@ -439,7 +531,42 @@ pub fn run(config: &Path, key: &str, args: &[String]) -> Result<Option<Value>> {
         names.sort();
         source.as_path()
     };
+    if kind != "wiki" && (to.is_some() || replace) {
+        return Err("--to and --replace apply to wiki imports only".into());
+    }
+    let relative = if kind == "wiki" && !folder {
+        Some(destination(&names[0], to.as_deref())?)
+    } else {
+        None
+    };
+    let pages: Vec<PathBuf> = if folder {
+        let to = Path::new(to.as_deref().unwrap());
+        names.iter().map(|n| place(to, n)).collect::<Result<_>>()?
+    } else {
+        Vec::new()
+    };
     let mut plan = json!({"kind":kind,"source":source,"library":key,"wiki":root,"registry":config,"files":names});
+    let currents: Vec<Option<String>> = pages.iter().map(|p| digest(&root.join(p))).collect::<Result<_>>()?;
+    if folder {
+        plan["pages"] = json!(pages);
+        if replace {
+            plan["replace"] = json!(true);
+            plan["replaces_sha256"] = json!(currents);
+        }
+    }
+    // The approval covers the destination and, when replacing, the exact page it replaces.
+    let current = match &relative {
+        Some(r) => digest(&root.join(r))?,
+        None => None,
+    };
+    // Historical approvals already bind the default destination through the wiki root and file name.
+    if let Some(r) = relative.as_ref().filter(|_| to.is_some() || replace) {
+        plan["to"] = json!(r);
+    }
+    if replace {
+        plan["replace"] = json!(true);
+        plan["replaces_sha256"] = json!(current);
+    }
     let versions: Vec<_> = names
         .iter()
         .map(|n| fs::metadata(base.join(n)).map(|m| version(&m)))
@@ -470,13 +597,23 @@ pub fn run(config: &Path, key: &str, args: &[String]) -> Result<Option<Value>> {
     let lock = state.join("import.lock");
     files::no_link(&lock)?;
     let _lock = files::lock(&lock)?;
-    let result = if kind == "wiki" {
+    let result = if folder {
+        let mut done = Vec::new();
+        for ((n, p), c) in names.iter().zip(&pages).zip(&currents) {
+            let r = write_page(&config, key, &root, p, &snapshot.path().join(n), if replace { c.as_deref() } else { None }, &state)?;
+            done.push(r);
+        }
+        local::refresh(&config, key, None)?;
+        json!({"status":"imported","library":key,"pages":done})
+    } else if kind == "wiki" {
         wiki(
             &config,
             key,
             &root,
-            &names[0],
+            relative.as_deref().unwrap(),
             &snapshot.path().join(&names[0]),
+            if replace { current.as_deref() } else { None },
+            &state,
         )?
     } else {
         skill(&config, key, snapshot.path(), &state)?

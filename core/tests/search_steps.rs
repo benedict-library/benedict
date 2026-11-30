@@ -23,6 +23,8 @@ fn benedict(data: &Path, args: &[&str]) -> Command {
         "LIBRARY_CONFIG",
         "LIBRARY_WEB_CMD",
         "LIBRARY_WEB_TIMEOUT",
+        "LIBRARY_SIDE_CMD",
+        "LIBRARY_SIDE_TIMEOUT",
     ] {
         command.env_remove(name);
     }
@@ -198,4 +200,58 @@ fn the_web_step_runs_only_when_asked_after_the_inside_results_and_receives_only_
     assert_eq!(paths(&failed), ["entities/garden.md"]);
     assert_eq!(failed["web"]["exit_code"], 3);
     assert!(failed["web"]["error"].as_str().unwrap().contains("means failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_side_step_runs_beside_every_search_and_never_holds_the_hits_past_its_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    libraries(data);
+    index_all(data);
+    let _room = common::Room::start(|| benedict(data, &[]));
+    // Not configured: the result has no side part.
+    assert!(ok(data, &["search", "garden"]).get("side").is_none());
+    write(
+        data,
+        "side.sh",
+        "printf '%s\\n' \"$@\" > \"$SAMPLE_SIDE_LOG\"\n[ -z \"$SAMPLE_SLOW_SIDE\" ] || sleep 5\necho 'Sample decision record'\n[ -z \"$SAMPLE_FAIL_SIDE\" ] || { echo 'source failed' >&2; exit 3; }\n",
+    );
+    let log = data.join("side.log");
+    let side = |args: &[&str], mode: &str| {
+        let mut command = benedict(data, args);
+        command
+            .env("LIBRARY_SIDE_CMD", format!("sh '{}'", data.join("side.sh").display()))
+            .env("SAMPLE_SIDE_LOG", &log);
+        if mode == "fail" {
+            command.env("SAMPLE_FAIL_SIDE", "1");
+        }
+        if mode == "slow" {
+            command.env("SAMPLE_SLOW_SIDE", "1").env("LIBRARY_SIDE_TIMEOUT", "1");
+        }
+        command.output().unwrap()
+    };
+    // It runs with every search, whole or one library, and receives only the library and the query.
+    for (key, args) in [
+        ("main", vec!["search", "--question", "the asker's own words", "garden"]),
+        ("branch", vec!["search", "--library", "branch", "garden"]),
+    ] {
+        let found = result(side(&args, ""), 0);
+        assert!(!paths(&found).is_empty());
+        assert_eq!(found["side"]["exit_code"], 0);
+        assert!(found["side"]["output"].as_str().unwrap().contains("Sample decision record"));
+        assert_eq!(fs::read_to_string(&log).unwrap(), format!("{key}\ngarden\n"));
+    }
+    // A failing side step keeps the hits and the search's own exit code, and says why.
+    let failed = result(side(&["search", "garden"], "fail"), 0);
+    assert_eq!(paths(&failed), ["entities/garden.md"]);
+    assert_eq!(failed["side"]["exit_code"], 3);
+    assert!(failed["side"]["error"].as_str().unwrap().contains("source failed"));
+    // A slow one is stopped at its limit: the hits arrive without it.
+    let started = std::time::Instant::now();
+    let slow = result(side(&["search", "garden"], "slow"), 0);
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(paths(&slow), ["entities/garden.md"]);
+    assert_eq!(slow["side"]["exit_code"], 124);
+    assert!(slow["side"]["error"].as_str().unwrap().contains("stopped after 1 seconds"));
 }

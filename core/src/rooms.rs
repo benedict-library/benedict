@@ -293,8 +293,18 @@ impl LiveMemory {
         }
         let at = || Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
         match text("op")? {
-            "ping" => Ok(json!({"project":project,"ready":true,"version":env!("CARGO_PKG_VERSION"),
-                                "memory":self.usage()})),
+            "ping" => {
+                // Ready means searches are answered: not while a library's first index still loads.
+                let loading = self.search.loading();
+                if !loading.is_empty() {
+                    return Err(format!(
+                        "the search room is still loading the index of {}",
+                        loading.join(", ")
+                    ));
+                }
+                Ok(json!({"project":project,"ready":true,"version":env!("CARGO_PKG_VERSION"),
+                                "memory":self.usage()}))
+            }
             "append" => {
                 let (library, room) = (text("library")?, text("room")?);
                 let event = json!({"at":at(),"session":optional("session"),
@@ -334,13 +344,14 @@ impl LiveMemory {
             "search" => {
                 let top = msg["top"]
                     .as_u64()
-                    .filter(|n| (1..=100).contains(n))
-                    .ok_or("top must be between 1 and 100")?;
+                    .filter(|n| *n >= 1)
+                    .ok_or("top must be at least 1")?;
                 self.search.search(
                     Path::new(text("config")?),
                     text("library")?,
                     text("query")?,
                     top as usize,
+                    msg["vector"].as_bool().unwrap_or(false),
                 )
             }
             "memory" => Ok(

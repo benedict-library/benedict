@@ -12,8 +12,9 @@ text), word counts and lengths, with one version row per library. Only documents
 again, in one transaction. The search room loads the index into memory when the room service starts and answers
 `benedict search` from it; there is no index file. When the librarian writes a new version, the room answers from
 the old one until the new one is loaded. Results list up to three catalog records under `catalog` apart from the
-ranked `hits`. Hits open their originals for the excerpt; a shelf original that changed since the index asks for a
-new index. Without the room service, or before a library's first index, search fails and says so; it never reads
+ranked `hits`. Hits open their originals for the excerpt; a shelf original that changed since the index stays in
+the results with `changed` and its text now, the result lists such hits under `stale`, and the search asks the
+librarian for a cycle, which starts within a second instead of at the next interval. Without the room service, or before a library's first index, search fails and says so; it never reads
 the files instead. The first librarian run after an upgrade compares five questions on the earlier JSON index file
 and on the database, removes the file when they agree and otherwise keeps it and lists the questions under
 `index_mismatch`.
@@ -28,7 +29,7 @@ per part times its parts (eight times wider while a library has fewer than five 
 its wait is recorded at that wait, as a lower bound, and sent once more with the longer wait, and the step reports
 `cut`; connecting may take the same wait, and a connection that times out counts as cut. A slow machine is therefore waited on as long as it needs, and a server that never answers is left to the next
 cycle. The search room loads the vectors with the index and fuses the word ranking
-with the vector ranking (best part per document, reciprocal rank fusion with k = 60 over the top 50 of each). Results
+with the vector ranking (best part per document, reciprocal rank fusion with k = 3 over the top 50 of each). Results
 carry `engine` (`lexical-bm25` or `hybrid-rrf`) and `semantic.status`: `not_configured` without a server,
 `partial` while documents still wait for vectors, and `failed` with the reason when the server does not answer; then
 the word results are still printed and the exit status is 1. A failed embedding step makes the librarian cycle a
@@ -47,8 +48,10 @@ not an implicit full corpus read. The local BM25 search scores whole words. The 
 
 Relative roots resolve from the config parent; explicit absolute roots are supported. An optional `dirs` list
 (for example `["entities", "concepts", "queries"]`) limits a library's documents to those folders inside its root. An optional `cards` list of path prefixes (for
-example `["entities/skill_"]`) turns on the catalog-record layer: search shows the closest catalog records (such as
-skills) above the results — by vector distance when embeddings are on, otherwise by word score, marked as such. Default selection requires
+example `["entities/skill_"]`) limits the catalog rows of a search (`catalog`, up to three) to the pages under those
+prefixes, so a library shows its catalog records (such as skills) beside the hits: most query words in the title
+first, then word score over the summaries; when the library has vectors that word order is fused with the pages'
+order by meaning, as the hits are. Without it the rows come from every document, by words alone. Default selection requires
 exactly one central entry. An optional `reads` list names the other libraries a library may search: without
 `--library`, the central library's top word hits from each are added under `near`, and `room_sync.py` copies only
 those rows into the search room's registry copy (`room` default `<key>-search`, `search` `room` or `box`, `maxd` the
@@ -72,9 +75,23 @@ later runs send only changed and deleted documents, `--full` sends everything, a
 room that no longer holds what the state says (restart, tokenizer change) is refilled in full by the next run. Saves
 with `LIBRARY_ROOM_HOME` set update the rooms at once this way.
 
-The room sync still checks and copies two older room-search choices for a deployment's own room client: `sections`
-(`today`, `meeting_vars`, `decisions`) and `terms`, a JSON file copied into the search room as `library_terms`.
-`benedict search` does not print them.
+Two registry choices put more beside the hits of `benedict search` (sections.rs), each under its own key and only
+when it has lines; a failing one leaves the hits and says why under `<key>_error`:
+`sections.today` (`{"dirs": [...], "n": 8}`, folders inside `wiki_root`, default the row's `dirs` or the whole root)
+lists under `today` the pages named with today's date (`YYMMDD…` or `NN_YYMMDD…`), newest first, that hold a word of
+the question; `terms` names a JSON file beside the registry, a list of entries with `표준어` (or `term`) and optional
+`별칭`/`aliases`, `실체`/`meaning`, `절`/`section`, and lists under `terms` the five longest entries whose word or alias
+is in the question. `tools` names another JSON file beside the registry, a list of what the library already has
+for a kind of work, each with `name` (or `이름`) and optional `does`/`하는 일`, `where`/`자리` and `words`/`낱말` (other
+words for the work it does), and lists under `tools` ("이미 가진 장치" in Korean text) up to five whose name or a word
+is in the question, most words first, as "name — does (where)", so an agent that asks in its own words still sees the
+tool before making a new way. With records on, `tasks` lists the meeting room's tasks (`room task`) that share two words with the
+question, newest first, at most five; `"sections": {"tasks": false}` turns it off and `{"tasks": {"n": N}}` changes the
+number. Other section choices (`meeting_vars`, `decisions`) are for a deployment's own room client or side command:
+the room sync still checks and copies them and `terms` (as `library_terms`), and a search names them under `unused`.
+A session (`--session ID` or `LIBRARY_SESSION`) is not shown a side line twice: today's pages, tasks, terms and the
+side command's lines (not its headings, blank lines or notes in parentheses) it was already shown are left out and
+counted under `seen`; `--all` shows them. The session's lines are kept in the system temporary folder.
 
 `bin/librarian.py --clean` tidies room variables by the registry's `clean` choice (`true` for the bundled rules, or
 per-room rules: `keep`, `prefixes`, `expire_days`, `expire_prefixes`, `shells`, `unknown: report`): expired working
@@ -139,15 +156,26 @@ Do not copy deployment values into this repository.
 - Web search: `benedict search --web` runs `LIBRARY_WEB_CMD` after the inside results and puts its exit code and output
   under `web`. The setting is a shell command line; the library key and the search terms are its last two arguments,
   and nothing else is sent. `LIBRARY_WEB_TIMEOUT` (seconds, default 540) bounds it. It normally runs
-  `bin/web.py` on the machine holding the shelf. There, `LIBRARY_WEB_SEARCH_CMD` is the means: it gets the question as its
-  last argument and prints `{"summary": text, "sources": [{"url": ..., "note": ...}]}`. Which means runs is a deployment
-  choice; a means that costs money is the deployment's decision. A library takes part only with a `web_shelf` in its
-  registry `options`, so originals stay inside its information boundary. Optional `web_save_cmd` names its writer
-  (question and answer appended, it prints `저장: <path>`; default `bin/save_query.py`) and `web_block` adds refusal rules
-  on top of the built-in ones and `save_block`. The refusal rules catch shapes, not meaning: a question that describes
-  private matters in plain words passes them, so the asker still decides what is public.
+  `benedict web` on the machine holding the shelf (`LIBRARY_WEB_CMD="benedict web"`). There, `LIBRARY_WEB_SEARCH_CMD`
+  (environment, else `LIBRARY_SEARCH_ENV` or `~/.config/library/search.env`; `LIBRARY_WEB_SEARCH_TIMEOUT` seconds, default
+  360) is the means: it gets the question as its last argument and prints
+  `{"summary": text, "sources": [{"url": ..., "note": ...}]}`. Which means runs is a deployment choice; a means that costs
+  money is the deployment's decision. Originals go to the library's own `<wiki_root>/.web-shelf` (the shelf `web-source`
+  uses), so they stay inside its information boundary, and the answer becomes the library's filing page. Exit codes:
+  0 filed, 2 refused (nothing left the library), 3 the means failed, 4 not filed. The refusal rules catch shapes, not
+  meaning: a question that describes private matters in plain words passes them, so the asker still decides what is public.
   Production HTTP(S) connects directly to a validated numeric public address at each hop; TLS verifies the original host name. Environment proxy settings do not apply to this fetcher.
   HTML gets a text copy beside the original; other binary types such as PDF are kept without text. Without `LIBRARY_WEB_CMD`, `--web` sends nothing, exits 1 and names `web-source` for a source the agent found itself.
+- Side step: with `LIBRARY_SIDE_CMD` set, every `benedict search` runs that shell command line beside the search and puts
+  its exit code and output under `side`. Like the web step it gets the library key and the search terms as its last
+  two arguments, and nothing else is sent. It is for what a deployment shows beside the hits, such as today's pages,
+  meeting-room variables, decision records or glossary terms. It starts before the search and is collected after it;
+  `LIBRARY_SIDE_TIMEOUT` (seconds, default 2, the wait for a query embedding) bounds it. A side step that fails or is
+  stopped leaves the hits and the exit code of the search as they are and says why under `side.error`. Its output is
+  masked like the rest of the result. Without the setting the result has no `side`. Its standard input brings the
+  question's vector the search made, one JSON array on one line, as soon as the search has it, so the command need not
+  embed the question again; it closes empty when the search made none (no embedding server, a library without vectors,
+  or a library behind a gate).
 
 ## Additional required responsibilities
 

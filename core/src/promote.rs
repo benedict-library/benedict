@@ -35,10 +35,7 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value, S
             if entry["room"] != "librarian" || source.trim().is_empty() {
                 return Err("a concept needs a librarian's synthesis and its sources".into());
             }
-            if !local::simple(config)?
-                || root.join(".wiki-pending").is_dir()
-                || std::env::var_os("LIBRARY_EMBED_URL").is_some()
-            {
+            if !local::simple(config)? {
                 return Err("concept publication requires a native registry".into());
             }
             local::verify_references(config, &library, source)?;
@@ -63,10 +60,7 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value, S
         }
         _ => return Err("expected --as filing or concept".into()),
     }
-    if !local::simple(config)?
-        || root.join(".wiki-pending").is_dir()
-        || std::env::var_os("LIBRARY_EMBED_URL").is_some()
-    {
+    if !local::simple(config)? {
         return Err("this registry requires its policy-aware filing adapter".into());
     }
     // Filing is complete when the page exists and, for wiki sources, the golden

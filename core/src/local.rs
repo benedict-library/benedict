@@ -51,17 +51,29 @@ impl Registry {
             if obj.keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "wiki_root" | "shelf_root" | "central" | "name" | "status" | "reads" | "dirs"
+                    "wiki_root" | "shelf_root" | "central" | "name" | "status" | "reads" | "dirs" | "cards" | "gate"
+                        | "sections" | "terms" | "tools"
                 )
             }) {
                 return Ok(false);
             }
-            if row["wiki_root"].as_str().unwrap_or("").is_empty()
+            if (row["wiki_root"].as_str().unwrap_or("").is_empty() && !obj.contains_key("gate"))
                 || (obj.contains_key("central") && !row["central"].is_boolean())
                 || (obj.contains_key("status")
                     && !matches!(row["status"].as_str(), Some("active" | "closed")))
             {
                 return Err(format!("invalid library row: {key}"));
+            }
+            // A library in another container is reached through its gate and keeps its pages there.
+            if let Some(gate) = obj.get("gate")
+                && (gate.as_str().is_none_or(|s| s.trim().is_empty())
+                    || obj.contains_key("wiki_root")
+                    || obj.contains_key("shelf_root")
+                    || row["central"] == true)
+            {
+                return Err(format!(
+                    "a gate row names HOST:PORT, holds no wiki_root or shelf_root and is not central: {key}"
+                ));
             }
             if let Some(dirs) = obj.get("dirs") {
                 let dirs = dirs
@@ -75,6 +87,14 @@ impl Registry {
                         "dirs must be relative paths inside wiki_root: {key}"
                     ));
                 }
+            }
+            crate::sections::check(key, row)?;
+            if let Some(cards) = obj.get("cards")
+                && !cards
+                    .as_array()
+                    .is_some_and(|l| l.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())))
+            {
+                return Err(format!("cards must be a list of path prefixes: {key}"));
             }
             if let Some(reads) = obj.get("reads") {
                 let reads = reads
@@ -132,6 +152,14 @@ impl Registry {
         Ok(root)
     }
 
+    /// The path prefixes the catalog rows of a search come from; none means every document.
+    pub(crate) fn cards(&self, key: &str) -> Vec<&str> {
+        self.rows[key]["cards"]
+            .as_array()
+            .map(|l| l.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn shelf_root(&self, key: &str) -> Result<Option<PathBuf>> {
         self.rows[key]
             .get("shelf_root")
@@ -176,6 +204,26 @@ impl Registry {
 
 pub fn simple(config: &Path) -> Result<bool> {
     Registry::open(config)?.simple()
+}
+
+/// The libraries a librarian started without --library keeps: every active library of the registry whose pages
+/// are here (not reached through a gate), the central one first, then by key; and whether there is a central one.
+pub(crate) fn kept_here(config: &Path) -> Result<(Vec<String>, bool)> {
+    let registry = Registry::open(config)?;
+    registry.simple()?;
+    let central = |key: &str| registry.rows[key]["central"] == true;
+    let mut keys: Vec<String> = registry
+        .rows
+        .iter()
+        .filter(|(_, row)| row["status"] != "closed" && row.get("gate").is_none())
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort_by(|a, b| central(b).cmp(&central(a)).then(a.cmp(b)));
+    if keys.is_empty() {
+        return Err("no active library has its pages here; select --library".into());
+    }
+    let has_central = central(&keys[0]);
+    Ok((keys, has_central))
 }
 
 pub fn selection(config: &Path, key: Option<&str>) -> Result<(String, PathBuf)> {
@@ -263,22 +311,45 @@ fn normalize_newlines(text: &str) -> String {
 /// Receives each document as (path, text), one at a time.
 type Visit<'a> = dyn FnMut(String, String) -> Result<()> + 'a;
 
-fn discover(root: &Path, dir: &Path, seen: &mut HashSet<String>, visit: &mut Visit<'_>) -> Result<()> {
+fn discover(
+    root: &Path,
+    dir: &Path,
+    seen: &mut HashSet<String>,
+    unreadable: &mut Vec<String>,
+    visit: &mut Visit<'_>,
+) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
-    let resolved = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    // A folder or page that another tool removes while the wiki is walked is left out: it is gone, so the
+    // index should not hold it. Other errors name the path.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let resolved = match fs::canonicalize(dir) {
+        Ok(resolved) => resolved,
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
     if !resolved.starts_with(root) {
         return Ok(());
     }
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+    let listing = match fs::read_dir(dir) {
+        Ok(listing) => listing,
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    for entry in listing {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let path = entry.path();
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            discover(root, &path, seen, visit)?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if kind.is_dir() {
+            discover(root, &path, seen, unreadable, visit)?;
         } else if path.extension().is_some_and(|e| e == "md") {
             let relative = path
                 .strip_prefix(root)
@@ -290,7 +361,16 @@ fn discover(root: &Path, dir: &Path, seen: &mut HashSet<String>, visit: &mut Vis
                     continue;
                 };
                 if target.starts_with(root) && target.is_file() {
-                    let bytes = fs::read(target).map_err(|e| e.to_string())?;
+                    // A page this account may not open is skipped and named, not a reason to stop.
+                    let bytes = match fs::read(target) {
+                        Ok(bytes) => bytes,
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            unreadable.push(relative);
+                            continue;
+                        }
+                        Err(e) if gone(&e) => continue,
+                        Err(e) => return Err(format!("{}: {e}", path.display())),
+                    };
                     seen.insert(relative.clone());
                     visit(relative, normalize_newlines(&String::from_utf8_lossy(&bytes)))?;
                 }
@@ -300,9 +380,23 @@ fn discover(root: &Path, dir: &Path, seen: &mut HashSet<String>, visit: &mut Vis
     Ok(())
 }
 
-/// Each document of the library, wiki pages then shelf originals, read one at a time.
-fn each_document(reg: &Registry, key: &str, root: &Path, visit: &mut Visit<'_>) -> Result<()> {
+/// Each document of the library, wiki pages then shelf originals, read one at a time. Wiki pages
+/// the account may not open are left out and their paths added to `unreadable`.
+fn each_document(
+    reg: &Registry,
+    key: &str,
+    root: &Path,
+    unreadable: &mut Vec<String>,
+    visit: &mut Visit<'_>,
+) -> Result<()> {
     let mut seen = HashSet::new();
+    // A shelf original with the same text as a wiki page (a wiki folder also named as a shelf) is one
+    // document: the wiki page stands for it, so it is not listed twice.
+    let mut pages = HashSet::new();
+    let mut wiki = |path: String, text: String| {
+        pages.insert(Sha256::digest(text.as_bytes()));
+        visit(path, text)
+    };
     if let Some(dirs) = reg.rows[key]["dirs"].as_array().filter(|l| !l.is_empty()) {
         for dir in dirs.iter().filter_map(Value::as_str) {
             let dir = Path::new(dir);
@@ -310,14 +404,30 @@ fn each_document(reg: &Registry, key: &str, root: &Path, visit: &mut Visit<'_>) 
                 .components()
                 .any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().starts_with('.')))
             {
-                discover(root, &root.join(dir), &mut seen, visit)?;
+                discover(root, &root.join(dir), &mut seen, unreadable, &mut wiki)?;
             }
         }
     } else {
-        discover(root, root, &mut seen, visit)?;
+        discover(root, root, &mut seen, unreadable, &mut wiki)?;
     }
     if let Some(shelf) = reg.shelf_root(key)? {
-        crate::shelf::each(&shelf, visit)?;
+        let passages = crate::passage::pattern()?;
+        let mut original = |path: String, text: String| {
+            if pages.contains(&Sha256::digest(text.as_bytes())) {
+                return Ok(());
+            }
+            // A long original named by the pattern is also a document for each of its passages.
+            if let Some(pattern) = &passages
+                && pattern.is_match(path.strip_prefix("shelf:").unwrap_or(&path))
+            {
+                for (first, last) in crate::passage::split(&text) {
+                    visit(crate::passage::key(&path, first, last), crate::passage::text(&path, &text, first, last))?;
+                }
+            }
+            visit(path, text)
+        };
+        crate::shelf::each(&shelf, &mut original)?;
+        crate::shelf_text::each(key, &mut original)?;
     }
     Ok(())
 }
@@ -337,7 +447,7 @@ impl EvaluationCorpus {
         }
         let key = registry.key(key)?.to_owned();
         let mut paths = Vec::new();
-        each_document(&registry, &key, &registry.root(&key)?, &mut |path, _| {
+        each_document(&registry, &key, &registry.root(&key)?, &mut Vec::new(), &mut |path, _| {
             paths.push(path);
             Ok(())
         })?;
@@ -349,7 +459,23 @@ impl EvaluationCorpus {
         })
     }
     pub fn search(&self, query: &str, top: usize) -> Result<Value> {
-        search_one(&self.registry, &self.key, query, top)
+        search_one(&self.registry, &self.key, query, top, false)
+    }
+    /// The wiki pages `keep` accepts that changed most recently, newest first.
+    pub(crate) fn recent(&self, most: usize, keep: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
+        let root = self.registry.root(&self.key)?;
+        let mut pages: Vec<(std::time::SystemTime, &String)> = self
+            .paths
+            .iter()
+            .filter(|path| keep(path))
+            .filter_map(|path| Some((fs::metadata(root.join(path)).ok()?.modified().ok()?, path)))
+            .collect();
+        pages.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        Ok(pages.into_iter().take(most).map(|(_, path)| path.clone()).collect())
+    }
+    /// Whether the library names the path prefixes of its catalog rows (`cards`), so agents choose from those rows.
+    pub fn has_cards(&self) -> bool {
+        !self.registry.cards(&self.key).is_empty()
     }
     pub fn read(&self, path: &str) -> Result<Value> {
         read(&self.registry, &self.key, path, None)
@@ -377,7 +503,12 @@ fn indexed(path: String, text: &str, hash: String) -> IndexedDoc {
     }
 }
 
-/// What a document is about: its front matter title and description, otherwise its first line.
+/// How much of a summary a catalog row shows: about four lines of a terminal, so the three rows of a search
+/// stay short beside the hits. Only the row is cut; the catalog ranks every word of the summary.
+pub(crate) const SHOWN: usize = 300;
+
+/// What a document is about: its front matter title and whole description, otherwise its first line. A long
+/// description is kept whole, so the words at its end rank the catalog as its first words do.
 fn summary(text: &str) -> String {
     let mut body = text;
     let mut parts = Vec::new();
@@ -396,16 +527,17 @@ fn summary(text: &str) -> String {
         }
         body = rest[end + 4..].split_once('\n').map_or("", |(_, after)| after);
     }
-    let summary = if parts.is_empty() {
+    if parts.is_empty() {
         body.lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
             .unwrap_or("")
-            .to_owned()
+            .chars()
+            .take(SHOWN)
+            .collect()
     } else {
         parts.join(" — ")
-    };
-    summary.chars().take(300).collect()
+    }
 }
 
 /// Changed documents kept in memory while the library is read. Beyond this many (a large change),
@@ -446,8 +578,9 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
     // Read every document first and keep only the changed ones.
     let mut held = Vec::new();
     let mut left = known.clone();
+    let mut unreadable = Vec::new();
     let read_first = !reset
-        && match each_document(reg, key, &root, &mut |path, text| {
+        && match each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
             documents += 1;
             let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
             if left.remove(&path).as_deref() != Some(hash.as_str()) {
@@ -482,7 +615,8 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
         drop((held, left));
         documents = 0;
         index_store::write(key, reset, &mut |sink| {
-            each_document(reg, key, &root, &mut |path, text| {
+            unreadable.clear();
+            each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
                 documents += 1;
                 let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
                 if known.remove(&path).as_deref() != Some(hash.as_str()) {
@@ -503,9 +637,15 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
         None => previous.ok_or("index state missing; rebuild index")?,
     };
     let (catalog, vocabulary) = index_store::counts(key)?;
-    Ok(json!({"library":key,"documents":state.documents,"engine":"lexical-bm25","persistent":true,
+    let mut report = json!({"library":key,"documents":state.documents,"engine":"lexical-bm25","persistent":true,
         "indexed_at":state.indexed_at,"changed":changed,"removed":removed,"catalog":catalog,
-        "words":vocabulary,"seconds":(started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0}))
+        "words":vocabulary,"seconds":(started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0});
+    if !unreadable.is_empty() {
+        unreadable.sort();
+        report["unreadable"] = json!({"count":unreadable.len(),
+            "first":unreadable.iter().take(10).collect::<Vec<_>>()});
+    }
+    Ok(report)
 }
 
 pub fn index(config: &Path, key: &str) -> Result<Value> {
@@ -514,6 +654,38 @@ pub fn index(config: &Path, key: &str) -> Result<Value> {
         return Err("registry requires the policy-aware indexer".into());
     }
     build_index(&reg, key)
+}
+
+/// A mark of the wiki's folders: each folder's path and modified time. Adding, removing or renaming a page
+/// changes the time of the folder that holds it, so the mark changes without one page being read.
+pub(crate) fn folders(config: &Path, key: &str) -> Result<[u8; 32]> {
+    let root = Registry::open(config)?.root(key)?;
+    let mut hash = Sha256::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let modified = fs::metadata(&dir)
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let nanos = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        hash.update(dir.strip_prefix(&root).unwrap_or(&dir).to_string_lossy().as_bytes());
+        hash.update([0]);
+        hash.update(nanos.to_le_bytes());
+        let mut children = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                children.push(entry.path());
+            }
+        }
+        children.sort();
+        stack.extend(children.into_iter().rev());
+    }
+    Ok(hash.finalize().into())
 }
 
 pub fn refresh(config: &Path, key: &str, path: Option<&Path>) -> Result<()> {
@@ -540,7 +712,68 @@ pub fn refresh(config: &Path, key: &str, path: Option<&Path>) -> Result<()> {
 
 /// One library's hits, from the search room that holds its index in memory. Without the room
 /// nothing is searched: reading the files here instead would hide that the room is not running.
-fn search_one(reg: &Registry, key: &str, query: &str, top: usize) -> Result<Value> {
+/// The gate address of a library that runs in another container, from its registry row.
+fn gate<'a>(reg: &'a Registry, key: &str) -> Option<&'a str> {
+    reg.rows.get(key)?.get("gate")?.as_str()
+}
+
+/// How long a search or read sent with --library waits for a gate: the gate itself stops a command after
+/// 120 seconds, and its client waits ten more.
+const GATE_DIRECT: std::time::Duration = std::time::Duration::from_secs(130);
+
+/// How long a central search waits for each library it reads through a gate. A library's search answered in
+/// about two seconds when measured, so ten leaves room without holding the central hits long;
+/// LIBRARY_GATE_TIMEOUT (whole seconds) changes it.
+fn near_wait() -> Result<std::time::Duration> {
+    Ok(std::time::Duration::from_secs(seconds("LIBRARY_GATE_TIMEOUT", 10)?))
+}
+
+fn read_args(path: &str, pages: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = pages.map(|p| vec!["--pages".into(), p.into()]).unwrap_or_default();
+    args.push(path.into());
+    args
+}
+
+/// Search one library: here through the search room, or through the gate of its own container. With `vector`
+/// the room also returns the question's vector (`query_vector`) when it made one.
+fn search_in(
+    reg: &Registry,
+    key: &str,
+    query: &str,
+    top: usize,
+    wait: std::time::Duration,
+    vector: bool,
+) -> Result<Value> {
+    match gate(reg, key) {
+        Some(address) => through_gate(address, "search", vec!["--top".into(), top.to_string(), query.into()], wait),
+        None => search_one(reg, key, query, top, vector),
+    }
+}
+
+/// One request to a library's gate (docs/gate.md): one JSON line out, one JSON line back.
+fn through_gate(address: &str, cmd: &str, args: Vec<String>, wait: std::time::Duration) -> Result<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let fail = |e: &dyn std::fmt::Display| format!("gate {address}: {e}");
+    let target = address
+        .to_socket_addrs()
+        .map_err(|e| fail(&e))?
+        .next()
+        .ok_or_else(|| fail(&"no address"))?;
+    let stream = TcpStream::connect_timeout(&target, wait.min(std::time::Duration::from_secs(3)))
+        .map_err(|e| fail(&e))?;
+    stream.set_read_timeout(Some(wait)).map_err(|e| fail(&e))?;
+    writeln!(&stream, "{}", json!({"cmd":cmd,"args":args})).map_err(|e| fail(&e))?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).map_err(|e| fail(&e))?;
+    let value: Value = serde_json::from_str(line.trim()).map_err(|_| fail(&"no JSON answer"))?;
+    if let Some(e) = value["error"].as_str() {
+        return Err(fail(&e));
+    }
+    Ok(value)
+}
+
+fn search_one(reg: &Registry, key: &str, query: &str, top: usize, vector: bool) -> Result<Value> {
     if words(query).next().is_none() {
         return Err("query must contain a word".into());
     }
@@ -549,7 +782,7 @@ fn search_one(reg: &Registry, key: &str, query: &str, top: usize) -> Result<Valu
     crate::rooms::request(
         &socket,
         json!({"op":"search","project":crate::records::project()?,"config":reg.path,
-               "library":key,"query":query,"top":top}),
+               "library":key,"query":query,"top":top,"vector":vector}),
     )
     .map_err(|e| match e.strip_prefix(crate::rooms::NOT_RUNNING) {
         Some(rest) => format!("search room not running{rest}"),
@@ -592,6 +825,12 @@ pub(crate) fn read(reg: &Registry, key: &str, path: &str, pages: Option<&str>) -
         let shelf = reg
             .shelf_root(key)?
             .ok_or("no shelf configured for the selected library")?;
+        if let Some((original, first, last)) = crate::passage::parse(name) {
+            let text = crate::shelf_text::text(&shelf, key, name)?;
+            let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+            return Ok(json!({"library":key, "path":path, "original":format!("shelf:{original}"),
+                "lines":format!("{first}-{last}"), "text":text, "sha256":sha256}));
+        }
         return Ok(match crate::shelf::open_original(&shelf, name)? {
             crate::shelf::Original::Text(text, sha256) => {
                 json!({"library":key, "path":path, "text":text, "sha256":sha256})
@@ -607,7 +846,7 @@ pub(crate) fn read(reg: &Registry, key: &str, path: &str, pages: Option<&str>) -
                     }),
                     None => json!({
                         "library":key, "path":path, "binary":true, "bytes":bytes.len(), "sha256":sha256,
-                        "note": if std::env::var_os("BENEDICT_KORDOC").is_some() {
+                        "note": if std::env::var_os("BENEDICT_KORDOC").is_some() || std::env::var_os("BENEDICT_READER").is_some() {
                             format!("Not a text original. Read part of it with --pages, e.g. --pages 1-3 (at most {} pages).", crate::shelf::MAX_PAGES)
                         } else {
                             "Not a text original. Open this file from the shelf directly.".to_string()
@@ -672,6 +911,9 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     let mut pos = Vec::new();
     let mut literal = false;
     let mut web = false;
+    let mut as_text = false;
+    let mut session = std::env::var("LIBRARY_SESSION").ok();
+    let mut all = false;
     let mut args = args.iter();
     while let Some(s) = args.next() {
         if literal {
@@ -698,6 +940,9 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         };
         match (cmd, opt) {
             ("search", "--web") if val.is_none() => web = true,
+            ("search" | "read", "--text") if val.is_none() => as_text = true,
+            ("search", "--session") => session = Some(value()?.to_owned()),
+            ("search", "--all") if val.is_none() => all = true,
             ("method", "--lang") => lang = value()?,
             ("index" | "search" | "read", "--config") => config = value()?,
             ("index" | "search" | "read", "--library") => key = Some(value()?),
@@ -707,8 +952,8 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                 top = value()?
                     .parse::<usize>()
                     .ok()
-                    .filter(|n| (1..=100).contains(n))
-                    .ok_or("top must be between 1 and 100")?
+                    .filter(|n| *n >= 1)
+                    .ok_or("top must be at least 1")?
             }
             _ => return Err(format!("unrecognized option: {opt}")),
         }
@@ -735,24 +980,60 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         return Ok(None);
     }
     let name = reg.key(key)?;
-    let mut output = match cmd {
-        "read" => read(&reg, name, pos[0], pages)?,
-        "index" => build_index(&reg, name)?,
-        _ => search_one(&reg, name, pos[0], top)?,
+    let side = if cmd == "search" { side_step(name, pos[0])? } else { None };
+    // A central search asks the libraries it reads while it searches itself; each answers on its own.
+    let reads: Vec<&str> = if cmd == "search" && key.is_none() {
+        reg.rows[name]["reads"]
+            .as_array()
+            .map(|v| v.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
     };
-    if cmd == "search" && key.is_none() {
-        if let Some(reads) = reg.rows[name]["reads"].as_array().filter(|v| !v.is_empty()) {
-            let mut near = Vec::new();
-            for other in reads.iter().filter_map(Value::as_str) {
+    let wait = if reads.is_empty() { GATE_DIRECT } else { near_wait()? };
+    let (query, reg) = (pos.first().copied().unwrap_or(""), &reg);
+    let (mut output, near) = std::thread::scope(|s| -> Result<(Value, Vec<Value>)> {
+        let asked: Vec<_> = reads
+            .iter()
+            .map(|&other| (other, s.spawn(move || search_in(reg, other, query, 3, wait, false))))
+            .collect();
+        let output = match cmd {
+            "read" => match gate(reg, name) {
+                Some(address) => through_gate(address, "read", read_args(query, pages), GATE_DIRECT)?,
+                None => read(reg, name, query, pages)?,
+            },
+            "index" if gate(reg, name).is_some() => {
+                return Err(format!("{name} is indexed in its own container, behind its gate"));
+            }
+            "index" => build_index(reg, name)?,
+            _ => search_in(reg, name, query, top, GATE_DIRECT, side.is_some())?,
+        };
+        let near = asked
+            .into_iter()
+            .map(|(other, handle)| {
                 let mut row = json!({"library":other,"name":reg.rows[other].get("name").unwrap_or(&json!(other))});
-                match search_one(&reg, other, pos[0], 3) {
+                match handle.join().unwrap_or_else(|_| Err(format!("search of {other} failed"))) {
                     Ok(h) => row["hits"] = h["hits"].clone(),
                     Err(e) => row["error"] = json!(e),
                 }
-                near.push(row);
-            }
-            output["near"] = Value::Array(near);
-        }
+                row
+            })
+            .collect();
+        Ok((output, near))
+    })?;
+    if !reads.is_empty() {
+        output["near"] = Value::Array(near);
+    }
+    // The question's vector is the side command's (on its standard input); the result does not carry it.
+    let vector = output.as_object_mut().and_then(|o| o.remove("query_vector")).and_then(|v| {
+        let v: Vec<f32> = v.as_array()?.iter().filter_map(Value::as_f64).map(|x| x as f32).collect();
+        serde_json::to_string(&v).ok()
+    });
+    if let Some(step) = side {
+        output["side"] = step.finish(vector.as_deref())?;
+    }
+    if cmd == "search" {
+        sections(reg, name, question, pos[0], session.as_deref(), all, &mut output);
     }
     if cmd == "search" && crate::records::enabled() {
         // Earlier saved answers sit beside the ranked hits and never take a place from them.
@@ -810,17 +1091,254 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         output["web"] = step;
         code = rc;
     }
-    println!("{output}");
+    if as_text {
+        print!("{}", text(cmd, reg, name, &output));
+    } else {
+        println!("{output}");
+    }
     Ok(Some(code))
+}
+
+/// Whether text output speaks Korean: LIBRARY_LANG beginning with ko.
+fn korean() -> bool {
+    std::env::var("LIBRARY_LANG").is_ok_and(|l| l.starts_with("ko"))
+}
+
+/// The words of the text output, in English or (LIBRARY_LANG=ko) Korean.
+fn label(key: &str) -> &'static str {
+    match (key, korean()) {
+        ("search", true) => "검색실",
+        ("search", false) => "Search",
+        ("other", true) => "다른 도서관",
+        ("other", false) => "Other library",
+        ("catalog", true) => "서지 레코드",
+        ("catalog", false) => "Catalog",
+        ("vectors", true) => "벡터",
+        ("vectors", false) => "vectors",
+        ("indexed", true) => "색인",
+        ("indexed", false) => "indexed",
+        ("failed", true) => "검색 못 함",
+        ("failed", false) => "not searched",
+        ("none", true) => "가까운 자료 없음",
+        ("none", false) => "nothing near",
+        ("asked", true) => "앞서 물은 질문",
+        ("asked", false) => "Asked before",
+        ("today", true) => "오늘 들어온 글",
+        ("today", false) => "Today's pages",
+        ("tasks", true) => "회의실 과제",
+        ("tasks", false) => "Meeting tasks",
+        ("terms", true) => "용어",
+        ("terms", false) => "Terms",
+        ("tools", true) => "이미 가진 장치",
+        ("tools", false) => "Tools this library already has",
+        ("unused", true) => "이 검색이 쓰지 않는 설정(곁 명령 LIBRARY_SIDE_CMD로 낸다)",
+        ("unused", false) => "Settings this search does not use (a side command, LIBRARY_SIDE_CMD, shows them)",
+        ("lines", true) => "원문 속 줄",
+        ("lines", false) => "Lines inside the hits",
+        ("next", true) => "다음: 원문은 read [--library 키] 경로로 읽는다",
+        ("next", false) => "Next: read the originals with read [--library KEY] PATH",
+        _ => "",
+    }
+}
+
+/// A hit as one line: its path, and the title from its front matter when it has one. A filed answer says it is one,
+/// what it is when its front matter says so, and which answer corrected it; a document raised because a filed answer
+/// names it says which answer.
+fn hit_line(hit: &Value) -> String {
+    let path = hit["path"].as_str().unwrap_or("");
+    let mut tail: Vec<String> = hit["excerpt"]
+        .as_str()
+        .and_then(|e| e.lines().find_map(|l| l.strip_prefix("title:")))
+        .map(|t| t.trim().trim_matches('"').trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .into_iter()
+        .collect();
+    if hit["filed"].as_bool() == Some(true) {
+        tail.push(if korean() { "[저장된 답 — 원문 아님]" } else { "[filed answer, not an original]" }.to_owned());
+    }
+    if let Some(status) = hit["status"].as_str() {
+        tail.push(if korean() { format!("[상태: {status}]") } else { format!("[status: {status}]") });
+    }
+    if let Some(by) = hit["corrected_by"].as_str() {
+        tail.push(if korean() { format!("[정정됨 → {by}]") } else { format!("[corrected by {by}]") });
+    }
+    if let Some(old) = hit["corrects"].as_str() {
+        tail.push(if korean() { format!("[고친 답 — 옛 답: {old}]") } else { format!("[corrects {old}]") });
+    }
+    if let Some(by) = hit["cited_by"].as_str() {
+        tail.push(if korean() { format!("[근거로 인용한 답: {by}]") } else { format!("[cited by {by}]") });
+    }
+    if tail.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path} — {}", tail.join(" "))
+    }
+}
+
+/// `--text`: the result as lines a person or an agent reads, headed by section.
+fn text(cmd: &str, reg: &Registry, name: &str, out: &Value) -> String {
+    let mut s = String::new();
+    let end = |s: &mut String| {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+    };
+    if cmd == "read" {
+        let lib = out["library"].as_str().unwrap_or(name);
+        s += &format!("## {} ({lib}) sha256 {}\n", out["path"].as_str().unwrap_or(""), out["sha256"].as_str().unwrap_or(""));
+        s += out["text"].as_str().or_else(|| out["note"].as_str()).unwrap_or("");
+        end(&mut s);
+        return s;
+    }
+    let lib = reg.rows.get(name).and_then(|r| r.get("name")).and_then(Value::as_str).unwrap_or(name);
+    s += &format!("## {} — {lib}\n", label("search"));
+    let sem = &out["semantic"];
+    let documents = sem["documents"].as_u64().map_or("?".to_owned(), |n| n.to_string());
+    let indexed: String = out["indexed_at"].as_str().unwrap_or("").chars().take(16).collect();
+    s += &format!(
+        "# {} · {} {documents} {} · {} {indexed}\n",
+        out["engine"].as_str().unwrap_or(""),
+        label("vectors"),
+        sem["status"].as_str().unwrap_or(""),
+        label("indexed")
+    );
+    if let Some(unused) = out["unused"].as_array() {
+        let names: Vec<&str> = unused.iter().filter_map(Value::as_str).collect();
+        s += &format!("# {}: {}\n", label("unused"), names.join(", "));
+    }
+    for (i, c) in out["catalog"].as_array().into_iter().flatten().enumerate() {
+        let summary = c["summary"].as_str().or_else(|| c["title"].as_str()).unwrap_or("");
+        s += &format!("# {} {}. {} — {summary}\n", label("catalog"), i + 1, c["path"].as_str().unwrap_or(""));
+    }
+    for h in out["hits"].as_array().into_iter().flatten() {
+        s += &hit_line(h);
+        s.push('\n');
+    }
+    if let Some(rows) = out["lines"].as_array().filter(|r| !r.is_empty()) {
+        s += &format!("## {}
+", label("lines"));
+        for r in rows {
+            s += &format!("{}:{} {}
+", r["path"].as_str().unwrap_or(""), r["line"], r["text"].as_str().unwrap_or(""));
+        }
+    }
+    for a in out["asked"].as_array().into_iter().flatten() {
+        if let Some(q) = a["question"].as_str().filter(|q| !q.is_empty()) {
+            s += &format!("# {} — {q}\n", label("asked"));
+        }
+    }
+    for part in ["tools", "today", "tasks", "terms"] {
+        if let Some(rows) = out[part].as_array().filter(|r| !r.is_empty()) {
+            s += &format!("## {}\n", label(part));
+            for r in rows {
+                match r.as_str() {
+                    Some(line) => s += line,
+                    None => s += &format!("#{} {}", r["id"], r["question"].as_str().unwrap_or("")),
+                }
+                s.push('\n');
+            }
+        }
+    }
+    if let Some(side) = out["side"]["output"].as_str() {
+        s += side;
+        end(&mut s);
+    }
+    if let Some(n) = out["seen"].as_u64() {
+        s += &if korean() {
+            format!("# 이 세션에 이미 보인 곁 줄 {n}개는 뺐다 (모두 보기: --all)\n")
+        } else {
+            format!("# {n} side lines this session was already shown are left out (--all shows them)\n")
+        };
+    }
+    for n in out["near"].as_array().into_iter().flatten() {
+        let other = n["name"].as_str().or_else(|| n["library"].as_str()).unwrap_or("");
+        let hits = n["hits"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(e) = n["error"].as_str() {
+            s += &format!("## {} — {other}: {} ({e})\n", label("other"), label("failed"));
+        } else if hits.is_empty() {
+            s += &format!("## {} — {other}: {}\n", label("other"), label("none"));
+        } else {
+            let top = if korean() { format!("그 도서관 순위 {}건", hits.len()) } else { format!("its top {}", hits.len()) };
+            s += &format!("## {} — {other} ({top})\n", label("other"));
+            for h in hits {
+                s += &hit_line(h);
+                s.push('\n');
+            }
+        }
+    }
+    if let Some(web) = out["web"]["output"].as_str() {
+        s += web;
+        end(&mut s);
+        if let Some(took) = out["web"]["seconds"].as_f64() {
+            s += &if korean() { format!("# 웹 보충 {took}초\n") } else { format!("# web step: {took} s\n") };
+        }
+    }
+    s += &format!("## {}\n", label("next"));
+    if let Some(w) = out["web"].as_str() {
+        s += &if korean() {
+            format!("# 안의 근거가 약함 — 공개 자료로 보충(검색어가 밖으로 나가고 몇 분 걸림, 안내만): {w}\n")
+        } else {
+            format!("# The inside evidence looks thin — fill it from a public source (the terms leave the library and take minutes; a hint only): {w}\n")
+        };
+    }
+    s
+}
+
+/// What a search shows beside its hits from the registry (sections.rs): today's pages, the meeting tasks and the
+/// terms in the question, each under its own key when it has lines, and a failing one under `<key>_error`. A session
+/// is not shown a side line twice; `seen` counts the lines left out.
+fn sections(
+    reg: &Registry,
+    name: &str,
+    question: &str,
+    query: &str,
+    session: Option<&str>,
+    all: bool,
+    output: &mut Value,
+) {
+    use crate::sections as side;
+    let row = &reg.rows[name];
+    let unused = side::unused(row);
+    if !unused.is_empty() {
+        output["unused"] = json!(unused);
+    }
+    let text = format!("{question} {query}");
+    let mut seen = side::Seen::open(reg, session, all);
+    let mut put = |key: &str, found: Result<Option<Vec<Value>>>, seen: &mut side::Seen| match found {
+        Ok(Some(rows)) => {
+            let rows: Vec<Value> = rows
+                .into_iter()
+                .filter(|r| seen.keep(key, &r.as_str().map_or_else(|| r["id"].to_string(), str::to_owned)))
+                .collect();
+            if !rows.is_empty() {
+                output[key] = Value::Array(rows);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => output[format!("{key}_error")] = json!(e),
+    };
+    let strings = |r: Result<Option<Vec<String>>>| r.map(|o| o.map(|l| l.into_iter().map(Value::String).collect()));
+    put("today", strings(side::today(reg, name, &text)), &mut seen);
+    put("tasks", side::tasks(name, row, question, query), &mut seen);
+    put("terms", strings(side::terms(reg, name, &text)), &mut seen);
+    put("tools", strings(side::tools(reg, name, &text)), &mut seen);
+    let asked = if question.trim().is_empty() { query } else { question };
+    if let Some(hint) = side::web_hint(name, asked, &output["hits"]) {
+        output["web"] = json!(hint);
+    }
+    if let Some(out) = output["side"]["output"].as_str().map(str::to_owned) {
+        output["side"]["output"] = json!(seen.side(&out));
+    }
+    if seen.left_out > 0 {
+        output["seen"] = json!(seen.left_out);
+    }
+    seen.save();
 }
 
 /// The web step after the inside results. LIBRARY_WEB_CMD is a shell command line; it receives the library key and
 /// the search terms as two more arguments and nothing else. Without it nothing leaves the library and the step says
 /// how an agent keeps a public source it found itself.
 fn web_step(key: &str, query: &str) -> Result<(Value, i32)> {
-    use std::io::{Read, Seek};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
     let Some(cmd) = std::env::var("LIBRARY_WEB_CMD")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -831,52 +1349,121 @@ fn web_step(key: &str, query: &str) -> Result<(Value, i32)> {
         );
         return Ok((json!({"library":key,"configured":false,"next":next}), 1));
     };
-    let limit = match std::env::var("LIBRARY_WEB_TIMEOUT") {
+    let mut step = Step::start("web", &cmd, key, query, seconds("LIBRARY_WEB_TIMEOUT", 540)?, false)?.finish(None)?;
+    let code = step["exit_code"].as_i64().unwrap_or(1) as i32;
+    step["library"] = json!(key);
+    step["configured"] = json!(true);
+    Ok((step, code))
+}
+
+/// The side step of a search: what a deployment shows beside the hits, such as today's pages or its decision
+/// records. LIBRARY_SIDE_CMD is a shell command line that receives the library key and the search terms like the web
+/// step. It starts before the search and is collected after it, so it adds no time unless it is the slower of the two.
+/// It is optional like the query embedding, so by default it may hold the hits no longer than that does;
+/// LIBRARY_SIDE_TIMEOUT (whole seconds) changes the limit. Its standard input brings the question's vector, one JSON
+/// array on one line, once the search made it, so it need not embed the question again; it closes empty when the search
+/// made none (no embedding server, or a library without vectors).
+fn side_step(key: &str, query: &str) -> Result<Option<Step>> {
+    let Some(cmd) = std::env::var("LIBRARY_SIDE_CMD")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let limit = seconds("LIBRARY_SIDE_TIMEOUT", crate::embed::QUERY_WAIT.as_secs())?;
+    Step::start("side", &cmd, key, query, limit, true).map(Some)
+}
+
+fn seconds(name: &str, default: u64) -> Result<u64> {
+    match std::env::var(name) {
         Ok(s) => s
             .trim()
             .parse::<u64>()
-            .map_err(|_| "LIBRARY_WEB_TIMEOUT must be whole seconds")?,
-        Err(_) => 540,
-    };
-    let io = |e: std::io::Error| format!("web step: {e}");
-    let mut out = tempfile::tempfile().map_err(io)?;
-    let mut err = tempfile::tempfile().map_err(io)?;
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{cmd} \"$@\""))
-        .arg("sh")
-        .arg(key)
-        .arg(query)
-        .stdin(Stdio::null())
-        .stdout(out.try_clone().map_err(io)?)
-        .stderr(err.try_clone().map_err(io)?)
-        .spawn()
-        .map_err(io)?;
-    let deadline = Instant::now() + Duration::from_secs(limit);
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(io)? {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let text = |file: &mut fs::File| -> Result<String> {
-        let mut bytes = Vec::new();
-        file.rewind().map_err(io)?;
-        file.read_to_end(&mut bytes).map_err(io)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    };
-    let (stdout, stderr) = (text(&mut out)?, text(&mut err)?);
-    let code = status.map_or(124, |s| s.code().unwrap_or(1));
-    let mut step = json!({"library":key,"configured":true,"exit_code":code,"output":stdout});
-    if status.is_none() {
-        step["error"] = json!(format!("web step stopped after {limit} seconds"));
-    } else if !stderr.trim().is_empty() {
-        step["error"] = json!(stderr.trim());
+            .map_err(|_| format!("{name} must be whole seconds")),
+        Err(_) => Ok(default),
     }
-    Ok((step, code))
+}
+
+/// A deployment's command line, run through `sh` with the library key and the search terms as its last two arguments
+/// and nothing else. It is stopped when its limit passes, and when the search ends without collecting it.
+struct Step {
+    what: &'static str,
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    out: fs::File,
+    err: fs::File,
+    limit: u64,
+    deadline: Instant,
+}
+
+impl Step {
+    fn start(what: &'static str, cmd: &str, key: &str, query: &str, limit: u64, piped: bool) -> Result<Step> {
+        use std::process::{Command, Stdio};
+        let io = |e: std::io::Error| format!("{what} step: {e}");
+        let out = tempfile::tempfile().map_err(io)?;
+        let err = tempfile::tempfile().map_err(io)?;
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{cmd} \"$@\""))
+            .arg("sh")
+            .arg(key)
+            .arg(query)
+            .stdin(if piped { Stdio::piped() } else { Stdio::null() })
+            .stdout(out.try_clone().map_err(io)?)
+            .stderr(err.try_clone().map_err(io)?)
+            .spawn()
+            .map_err(io)?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(limit);
+        let input = child.stdin.take();
+        Ok(Step { what, child, input, out, err, limit, deadline })
+    }
+
+    /// Its exit code (124 when it was stopped at the limit), what it printed, and why it failed. `input` is written
+    /// to its standard input first, which then closes.
+    fn finish(mut self, input: Option<&str>) -> Result<Value> {
+        use std::io::{Read, Seek, Write};
+        if let Some(mut pipe) = self.input.take()
+            && let Some(line) = input
+        {
+            // A command that does not read it may have ended; that is not a failure.
+            let _ = writeln!(pipe, "{line}");
+        }
+        let what = self.what;
+        let io = |e: std::io::Error| format!("{what} step: {e}");
+        let status = loop {
+            if let Some(status) = self.child.try_wait().map_err(io)? {
+                break Some(status);
+            }
+            if Instant::now() >= self.deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let text = |file: &mut fs::File| -> Result<String> {
+            let mut bytes = Vec::new();
+            file.rewind().map_err(io)?;
+            file.read_to_end(&mut bytes).map_err(io)?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let (stdout, stderr) = (text(&mut self.out)?, text(&mut self.err)?);
+        let code = status.map_or(124, |s| s.code().unwrap_or(1));
+        // How long the step took, to a tenth of a second.
+        let took = self.limit as f64 - self.deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+        let mut step = json!({"exit_code":code,"output":stdout,"seconds":(took * 10.0).round() / 10.0});
+        if status.is_none() {
+            step["error"] = json!(format!("{what} step stopped after {} seconds", self.limit));
+        } else if !stderr.trim().is_empty() {
+            step["error"] = json!(stderr.trim());
+        }
+        Ok(step)
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }

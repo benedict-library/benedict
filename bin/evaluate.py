@@ -67,8 +67,8 @@ def grade(answer, keys):
 
 
 def evaluate(config, golden, key=None, k=8, answers=None):
-    if not 1 <= k <= 100:
-        raise ValueError("k must be between 1 and 100")
+    if k < 1:
+        raise ValueError("k must be at least 1")
     questions = jsonl(golden)
     seen = set()
     for row in questions:

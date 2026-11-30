@@ -16,10 +16,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 # DOCX, XLSX and images to Markdown and reads pages without a text layer with OCR.
 FROM node:24.22.2-trixie-slim@sha256:0820eaa85e07d0490446dd01d14707e17e6108a36988cf374899cd057eb3812d AS readers
 WORKDIR /opt/readers
-COPY readers/package.json readers/package-lock.json ./
+COPY readers/package.json readers/package-lock.json readers/read.mjs readers/fetch-models.mjs ./
+# sharp (pictures for OCR) ships its native parts as optional packages: install only this machine's pair,
+# at the versions sharp 0.35.6 names. The OCR models are fetched here and checked against their SHA-256.
 RUN npm ci --omit=optional --ignore-scripts --no-audit --no-fund \
     && arch=$(dpkg --print-architecture | sed 's/amd64/x64/') \
-    && find node_modules/onnxruntime-node/bin -mindepth 3 -maxdepth 3 -type d ! -name "$arch" -exec rm -r {} +
+    && npm install --no-save --omit=optional --ignore-scripts --no-audit --no-fund \
+       "@img/sharp-linux-$arch@0.35.6" "@img/sharp-libvips-linux-$arch@1.3.5" \
+    && find node_modules/onnxruntime-node/bin -mindepth 3 -maxdepth 3 -type d ! -name "$arch" -exec rm -r {} + \
+    && node -e "require('sharp')" \
+    && node fetch-models.mjs /opt/readers/models \
+    && chmod -R a+rX /opt/readers
 
 FROM python:3.11-slim-trixie@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535 AS lexical
 ENV BENEDICT_CLI=/usr/local/bin/benedict PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 LIBRARY_CONFIG=/data/library.json LIBRARY_DB=/data/library.sqlite3 PYTHONPATH=/app/runtime
@@ -29,6 +36,7 @@ COPY --from=core /usr/local/bin/benedict /usr/local/bin/benedict
 COPY --from=readers /usr/local/bin/node /usr/local/bin/node
 COPY --from=readers /opt/readers /opt/readers
 ENV BENEDICT_KORDOC=/opt/readers/node_modules/kordoc/dist/cli.js
+ENV BENEDICT_READER=/opt/readers/read.mjs KORDOC_MODEL_CACHE=/opt/readers/models KORDOC_OFFLINE=1
 COPY bin /app/bin
 COPY library_local.py skill_publish.py AGENTS.md /app/
 COPY docs /app/docs
