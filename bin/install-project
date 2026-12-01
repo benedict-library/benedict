@@ -208,7 +208,7 @@ for name in AGENTS.md CLAUDE.md GEMINI.md; do
   fi
   { printf '\n%s\n' "$start"; cat "$repo/docs/install/workspace.md"; printf '%s\n' "$end"; } >>"$stage/$name"
 done
-{
+write_launcher() {
   printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
   printf 'project=%q\n' "$project"
   cat <<'ENTRY'
@@ -217,14 +217,23 @@ if [[ ${LIBRARY_PROJECT:-} == "$project" && -S ${LIBRARY_ROOM_SOCKET:-/nonexiste
   exec benedict "$@"
 fi
 ENTRY
-  # The room container is always running; send each command into it instead of starting a new container.
-  printf 'exec docker exec -i %q benedict "$@"\n' "$project-room-1"
-} >"$stage/library"
+  if [[ $1 == legacy ]]; then
+    printf 'export LIBRARY_IMAGE=%q\n' "$image"
+    printf 'exec docker compose --progress quiet -p %q -f %q -f %q run --rm -T library "$@"\n' "$project" "$base" "$profile"
+  else
+    # The room container is already running, so each command can use it directly.
+    printf 'exec docker exec -i %q benedict "$@"\n' "$project-room-1"
+  fi
+}
+write_launcher current >"$stage/library"
 chmod 755 "$stage/library"
 if [[ -L $state/library || ( -e $state/library && ! -f $state/library ) ]]; then
   echo 'refusing an unmanaged entry point' >&2; exit 2
 elif [[ -f $state/library ]] && ! cmp -s "$stage/library" "$state/library"; then
-  echo 'existing entry point uses different installation settings; use its original checkout and profile' >&2; exit 2
+  # Upgrade the previous generated launcher only when it exactly matches this installation.
+  if [[ ! -f $profile ]] || ! cmp -s "$state/library" <(write_launcher legacy); then
+    echo 'existing entry point uses different installation settings; use its original checkout and profile' >&2; exit 2
+  fi
 fi
 
 if [[ -n $given_image ]]; then
