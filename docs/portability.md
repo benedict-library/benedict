@@ -33,14 +33,16 @@ with the vector ranking (best part per document, reciprocal rank fusion with k =
 carry `engine` (`lexical-bm25` or `hybrid-rrf`) and `semantic.status`: `not_configured` without a server,
 `partial` while documents still wait for vectors, and `failed` with the reason when the server does not answer; then
 the word results are still printed and the exit status is 1. A failed embedding step makes the librarian cycle a
-warning; it does not stop the cycle. PostgreSQL installations keep the Python vector mode below.
+warning; it does not stop the cycle. PostgreSQL installations search by words only; vectors are kept in SQLite
+installations.
 
-## Python compatibility and local file/index mode
+## Registry and local files
 
-`bin/library.py` reads an explicit JSON registry (default `./library.json`) and selected Markdown root. It does not
-load hidden room settings, contact SQL or invoke SSH. Python 3.10+ standard library is sufficient. Init/save build
-the persistent lexical index; external edits require `index` or the librarian. Searches use the prepared index,
-not an implicit full corpus read. The local BM25 search scores whole words. The compatibility room search also scores Korean two-character sequences and weights titles and tags, so the two modes can rank the same pages differently.
+`benedict` reads an explicit JSON registry (`--config`, else `LIBRARY_CONFIG`, else `./library.json`) and the selected
+Markdown root. It does not load hidden room settings or invoke SSH. `index` and the librarian build the index; external
+edits require `index` or the next librarian cycle. A registry row holds only the fields below (`wiki_root`,
+`shelf_root`, `central`, `name`, `status`, `reads`, `dirs`, `cards`, `gate`, `token` (a gate row's pass), `sections`, `terms`, `tools`,
+`maxd`); a row with any other field is refused with an error that names it.
 
 ```json
 {"version":1,"libraries":{"main":{"name":"Example library","wiki_root":"wiki","central":true}}}
@@ -53,27 +55,19 @@ prefixes, so a library shows its catalog records (such as skills) beside the hit
 first, then word score over the summaries; when the library has vectors that word order is fused with the pages'
 order by meaning, as the hits are. Without it the rows come from every document, by words alone. Default selection requires
 exactly one central entry. An optional `reads` list names the other libraries a library may search: without
-`--library`, the central library's top word hits from each are added under `near`, and `room_sync.py` copies only
-those rows into the search room's registry copy (`room` default `<key>-search`, `search` `room` or `box`, `maxd` the
-vector distance limit for near hits). It goes one way — the central library is read by no one, and two libraries never
-read each other. A row served only by a room elsewhere may omit `wiki_root`; local commands then refuse it. Closed entries are refused; `save_block` maps rule names to regexes. Each call selects
+`--library`, the central library's top word hits from each are added under `near`.
+An optional number `maxd` on the central row is the vector distance limit for those near hits: each hit carries
+`distance` (one minus the cosine of its nearest part to the question) when its library has vectors, a near hit
+farther than `maxd` is left out, and a hit with no measured distance stays, since it cannot be judged. It goes one way — the central library is read by no one, and two libraries never
+read each other. A row served only by a room elsewhere may omit `wiki_root`; local commands then refuse it. Closed entries are refused. Each call selects
 one root. The registry is trusted configuration, not an authorization grant or a public API.
 
 Read paths are relative Markdown paths. Traversal and external symlinks are rejected. Saves remain in the root,
-require a nonblank answer, apply the configured save rules, and return errors on refusal. Atomic page replacement plus log append
+require a nonblank answer and return errors on refusal. Atomic page replacement plus log append
 is not a multi-file transaction: an error can leave a written page. Local filenames use a question-hash suffix;
-changes to the same question on the same local day retain the previous answer and references in the same page. Earlier pages with only a date keep that date and mark the time as unknown. The legacy SQL writer keeps its slug-only contract.
+changes to the same question on the same local day retain the previous answer and references in the same page. Earlier pages with only a date keep that date and mark the time as unknown.
 
-## Bundled room mode
-
-`bin/room.py` runs the persistent room program in `runtime/kernel_room.py`. Set `LIBRARY_ROOM_HOME` to an explicit,
-dedicated absolute data directory. `bin/room_sync.py` creates selected-library search, reading, meeting and librarian
-rooms. Search holds indexes; reading holds original texts; meeting holds the mailbox `mail` (`bin/mail.py put|get|list`); librarian holds its journal.
-Stopping/restoring a room uses its snapshot. Room names are `<library>-<kind>` unless the registry row's `rooms` maps
-`search`/`reading`/`meeting`/`librarian` to other names. A state file under `.library-state` remembers what was sent:
-later runs send only changed and deleted documents, `--full` sends everything, and `--path FILE` is the save hook. A
-room that no longer holds what the state says (restart, tokenizer change) is refilled in full by the next run. Saves
-with `LIBRARY_ROOM_HOME` set update the rooms at once this way.
+## Search sections
 
 Two registry choices put more beside the hits of `benedict search` (sections.rs), each under its own key and only
 when it has lines; a failing one leaves the hits and says why under `<key>_error`:
@@ -87,72 +81,31 @@ words for the work it does), and lists under `tools` ("이미 가진 장치" in 
 is in the question, most words first, as "name — does (where)", so an agent that asks in its own words still sees the
 tool before making a new way. With records on, `tasks` lists the meeting room's tasks (`room task`) that share two words with the
 question, newest first, at most five; `"sections": {"tasks": false}` turns it off and `{"tasks": {"n": N}}` changes the
-number. Other section choices (`meeting_vars`, `decisions`) are for a deployment's own room client or side command:
-the room sync still checks and copies them and `terms` (as `library_terms`), and a search names them under `unused`.
+number. Other section choices (`meeting_vars`, `decisions`) are for a deployment's own side command; a search names them
+under `unused`.
 A session (`--session ID` or `LIBRARY_SESSION`) is not shown a side line twice: today's pages, tasks, terms and the
 side command's lines (not its headings, blank lines or notes in parentheses) it was already shown are left out and
 counted under `seen`; `--all` shows them. The session's lines are kept in the system temporary folder.
 
-`bin/librarian.py --clean` tidies room variables by the registry's `clean` choice (`true` for the bundled rules, or
-per-room rules: `keep`, `prefixes`, `expire_days`, `expire_prefixes`, `shells`, `unknown: report`): expired working
-names and names outside the rules are dumped as JSON first, then removed, and a journal line is written. `ROOM_` names
-(the room's settings, such as the sync's `ROOM_DOC_ROOT`) stay whatever the rules say.
-`copies` (`{name: {"file": path} | {"command": "..."}}`, optional `timeout`) puts other copies into the search room after
-each sync — a file's JSON, or the JSON a command prints (run in the registry's folder) — each as one variable the
-snapshot can keep (over the per-variable cap is refused). A failing copy keeps the old value and fails the cycle; the
-journal line `사본 올리기` names each result. Where the values come from (a file, a database query) stays in your registry.
-Three more choices follow it, each `not configured` until set. `mail_reap` (`true` or `ttl_days`, `export_dir`) writes
-mailbox topics whose last reply is older than `ttl_days` (7) one JSON file per topic, checks the size and removes them
-from `mail`. `restart` (`true` or `rooms` (reading), `after`: `clean` or `cycle`) stops and starts the rooms so Python
-returns freed memory to the system: variables over the snapshot's per-variable cap are dumped as JSON first, a variable
-neither can keep stops the restart before it begins, and a full sync refills documents and index (searches are
-lexical-only and partial until it ends). `journal_db` (`true` or `dsn_env` (`LIBRARY_JOURNAL_DSN`), `table`
-(`library.journal`, see `journal.sql`)) inserts every journal line with `psql` (`LIBRARY_PSQL`) before the room copy;
-a failing insert fails the step. `--reap` and `--restart` run one alone.
-`bin/registry_export.py` writes the JSON registry from `library.registry` (the `options` column carries the other
-choices), so a database table can stay the one source.
+## Windows without Docker
 
-Rank learning: when `<wiki_root>/.wiki-pending/` exists, rooms log each search's top word and vector hits there, and a
-save with `refs` labels the matching search (Beta posterior per source in `rrf_weights.json`, the fusion weights rooms
-read; `room_sync.py` also copies it into the search room as `rrf_weights`). Without the folder it says
-`not configured`.
+`benedict room serve` runs natively on Windows (`install.ps1`). Windows has no Unix socket in the standard library, so the
+service listens on `127.0.0.1` at a free port and writes `benedict-room 127.0.0.1:PORT TOKEN` to the `LIBRARY_ROOM_SOCKET`
+file in the library folder; client and room prove to each other that they know the token before each request (the
+token itself is not sent), so only an account that can read that folder reaches the room, and a client does not talk
+to another program that took the port after the room stopped. Keep the library folder in the user's profile (the installer uses `%LOCALAPPDATA%\benedict\library`),
+whose access list admits the user alone. Shelf reads refuse symbolic links and junctions in every path part. A
+deployment's command line (`LIBRARY_WEB_CMD`, `LIBRARY_SIDE_CMD`, `LIBRARY_WEB_SEARCH_CMD`) runs without `sh` there:
+Benedict splits it into words (quotes keep spaces, a backslash is an ordinary character) and starts the program
+directly (a bare program name is found on PATH before System32), so pipes and other shell syntax need a script of
+their own; a line that starts `cmd` or `powershell` without `-File` is refused. `backup` is not available on Windows
+yet.
 
-An optional `index_block` map (name -> regex) keeps a matching document's body out of rooms, local indexes and
-vectors: only its front matter (or first line) and a note are indexed; `read` still opens the original file.
-For a large library, `records` (true, or `{"chars": N}`, default 400) makes the reading and search rooms hold each
-document's bibliographic record — its front matter and the first N characters of its body — instead of the whole
-body, so room memory stays small; vectors still embed the indexed text, and `read` opens the original file.
-A `ROOM.route` file in `LIBRARY_ROOM_HOME` forwards every command for that room to the command prefix it holds, for
-example `docker exec -i <container> python3 /app/bin/room.py`; callers keep the same room name and commands. This is trusted Python execution with trusted pickle state, not an
-untrusted-code sandbox. Isolate each library by container/OS identity; mount original shelves read-only.
 
-The included lexical room fuse makes a room host available without company modules. Hybrid search needs an
-embedding server (`LIBRARY_EMBED_*`, see `runtime/wiki_embed_client.py`) and PostgreSQL with pgvector
-(`LIBRARY_PG_DSN`, table `embeddings.sql`). `bin/embed_sync.py` embeds new and changed documents (same hash and model
-are skipped; `--path` for one saved page, `--chunks` for 1,000-character pieces); with both settings, saves embed the
-saved page at once. Setting no embeddings is explicit lexical mode,
-not permission to hide a failed vector configuration.
+## Deployment settings
 
-## Existing deployment adapter
-
-On Windows, keep the legacy room-state directory under a private user profile protected by its Windows access-control list; the POSIX token-file mode alone does not grant account isolation there. The native Unix room service is shipped inside Linux containers.
-
-The legacy reading client accepts explicit `--attach` to bring a local document into a room. Every recipient with access to that room may read the attached contents, including after snapshot restoration.
-
-Search is `benedict search`; `bin/read.py` and `bin/save_query.py` remain separate entry points. The room clients read
-`LIBRARY_*` from the environment or a selected `LIBRARY_SEARCH_ENV` file; save uses `DATABASE_URL` and `psql`.
 Do not copy deployment values into this repository.
 
-- Room transport: `LIBRARY_ROOM_CMD`, optional `LIBRARY_ROOM_EXEC`; registry room: `LIBRARY_REGISTRY_ROOM`.
-- Optional vector mode: `runtime/wiki_embed_client.py` (settings `LIBRARY_EMBED_URL` — `http://…` or `unix:///…`,
-  `LIBRARY_EMBED_MODEL`, `LIBRARY_EMBED_DIM`, `LIBRARY_EMBED_PROMPTS`, `LIBRARY_EMBED_FALLBACK`), `psycopg2` in the
-  image built with `--target vector`, a compatible vector table, and the database address in the room's
-  `LIBRARY_PG_DSN` (or room `ROOM_PG_DSN`). Unset means lexical mode, shown in results.
-- A container with no network can still reach exactly two services through Unix sockets that a separate gateway
-  (`bin/gate.py --route <socket>=<host>:<port>`, standard library) publishes in a shared folder: the database socket `.s.PGSQL.5432` (DSN `…@/db?host=<folder>`) and the
-  embedding server (`LIBRARY_EMBED_URL=unix://<folder>/embed.sock`).
-- The optional trace settings (`LIBRARY_TRACE_*`, read by `bin/common.py`) keep their deployment behavior; the Rust CLI
-  does not load them.
 - Web search: `benedict search --web` runs `LIBRARY_WEB_CMD` after the inside results and puts its exit code and output
   under `web`. The setting is a shell command line; the library key and the search terms are its last two arguments,
   and nothing else is sent. `LIBRARY_WEB_TIMEOUT` (seconds, default 540) bounds it. It normally runs
@@ -179,19 +132,16 @@ Do not copy deployment values into this repository.
 
 ## Additional required responsibilities
 
-`bin/librarian.py` performs explicit index/room synchronization and journals outcomes. It accepts an explicit golden
-file and optional local backup directory. Missing golden evidence is warning/exit 1, not success; a failed cycle
-returns 2. Finite `--iterations` bounds repeated work; production scheduling is not automatically enabled.
-`bin/evaluate.py` measures
-retrieval rank and optional offline answer-key coverage. `bin/publish_skills.py` reads only committed local Git
-skills, preserving YAML/body and immutable commit/source/tree provenance in the chosen library. Its optional
-`--source-url` is a credential-free HTTPS Gitea-compatible repository URL used only to render links, never fetched.
-It refuses dirty skill sources, unmanaged destinations and divergent releases; older ancestor releases are skipped.
-Candidate validation precedes writes; concurrent/distributed publication is not transactionally locked.
+`benedict librarian` refreshes the index (and the vectors when semantic search is configured) and journals outcomes.
+It accepts an explicit golden file and an optional local backup directory. A missing golden file is reported, not
+counted as success. Finite `--iterations` bounds repeated work; production scheduling is not automatically enabled.
+`benedict evaluate` measures retrieval rank and optional offline answer-key coverage. `benedict import skill` reads
+only committed local Git skills and keeps their commit and path as provenance in the chosen library; a file that
+changed after its inventory was approved is refused.
 
-`bin/wiki_backup.py` snapshots an explicit wiki into a verified local Git bundle and manifest archive, then can
-restore to a new target with document-hash checks. It does not set a deployment remote, push, schedule NAS copies,
-dump DBs, preserve room state or implement retention. These rollout gaps remain explicit in the
+`benedict backup snapshot` puts an explicit wiki into a verified local Git bundle and manifest archive, and
+`backup restore` restores it to a new target with document-hash checks. It does not set a deployment remote, push,
+schedule NAS copies, dump DBs, preserve room state or implement retention. These rollout gaps remain explicit in the
 [nine-part scope audit](scope-audit.md).
 
 Snapshot archives contain the selected Git history, not only current Markdown. Treat the entire history as private

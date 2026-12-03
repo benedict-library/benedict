@@ -321,6 +321,16 @@ pub(crate) fn state(library: &str) -> Result<Option<IndexState>> {
 
 /// The hash of every indexed document, by path.
 pub(crate) fn hashes(library: &str) -> Result<HashMap<String, String>> {
+    column(library, "hash")
+}
+
+/// The title of every indexed document, by path.
+pub(crate) fn titles(library: &str) -> Result<HashMap<String, String>> {
+    column(library, "title")
+}
+
+/// One catalog column of every indexed document, by path.
+fn column(library: &str, name: &'static str) -> Result<HashMap<String, String>> {
     let project = project()?;
     let fields = scope(library, &project)?;
     let mut hashes = HashMap::new();
@@ -328,7 +338,7 @@ pub(crate) fn hashes(library: &str) -> Result<HashMap<String, String>> {
         Database::Sqlite(path) => {
             if let Some(db) = sqlite_index(&path)? {
                 let mut stmt = db
-                    .prepare("SELECT path, hash FROM benedict_catalog WHERE project=?1 AND library=?2")
+                    .prepare(&format!("SELECT path, {name} FROM benedict_catalog WHERE project=?1 AND library=?2"))
                     .map_err(sql_error)?;
                 let rows = stmt
                     .query_map(params![project, library], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -342,7 +352,7 @@ pub(crate) fn hashes(library: &str) -> Result<HashMap<String, String>> {
         Database::Postgres(url) => postgres_rows(
             &url,
             &fields,
-            &format!("COPY (SELECT path, hash FROM benedict_catalog WHERE {SCOPE}) TO STDOUT;\n"),
+            &format!("COPY (SELECT path, {name} FROM benedict_catalog WHERE {SCOPE}) TO STDOUT;\n"),
             &mut |row| match <[String; 2]>::try_from(row) {
                 Ok([path, hash]) => {
                     hashes.insert(path, hash);

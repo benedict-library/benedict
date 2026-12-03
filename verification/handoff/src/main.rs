@@ -2,7 +2,7 @@
 use serde_json::{json, Value};
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, ExitCode},
 };
 
@@ -36,12 +36,11 @@ struct Trial {
 }
 impl Trial {
     fn run(&self, args: &[&str]) -> Check<String> {
-        output(Command::new("python3").arg(&self.cli).args(args))
+        output(Command::new(&self.cli).args(args))
     }
     fn library(&self, op: &str, args: &[&str]) -> Check<Value> {
         let out = output(
-            Command::new("python3")
-                .arg(&self.cli)
+            Command::new(&self.cli)
                 .arg(op)
                 .arg("--config")
                 .arg(&self.registry)
@@ -151,11 +150,11 @@ impl Trial {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() != 2 {
-        eprintln!("usage: verify-library-handoff CHECKOUT REGISTRY");
+        eprintln!("usage: verify-library-handoff BENEDICT REGISTRY");
         return ExitCode::from(2);
     }
     let trial = Trial {
-        cli: Path::new(&args[0]).join("bin/library.py"),
+        cli: PathBuf::from(&args[0]),
         registry: PathBuf::from(&args[1]),
     };
     let mut stages = Vec::new();

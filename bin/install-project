@@ -10,6 +10,10 @@ librarian=on
 given_database= given_memory= given_shelf= given_shelf_volume= given_shelf_subpath= given_autostart= given_transcripts= given_semantic=
 given_embed_url= given_embed_model= given_image=
 shelf_changes=()
+usage() {
+  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--shelf-add NAME=DIR] [--shelf-add-volume NAME=VOLUME[:SUBPATH]] [--shelf-remove NAME|unnamed] [--autostart on|off] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]'
+}
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
 while [[ ${1:-} == --* ]]; do
   [[ -n ${2:-} ]] || { echo "$1 needs a value" >&2; exit 2; }
   case $1 in
@@ -84,7 +88,7 @@ if [[ -n $given_embed_url ]]; then
   given_semantic=on
 fi
 if (( $# < 1 || $# > 2 )); then
-  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--shelf-add NAME=DIR] [--shelf-add-volume NAME=VOLUME[:SUBPATH]] [--shelf-remove NAME|unnamed] [--autostart on|off] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]' >&2
+  usage >&2
   exit 2
 fi
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -236,13 +240,31 @@ elif [[ -f $state/library ]] && ! cmp -s "$stage/library" "$state/library"; then
   fi
 fi
 
+# A checkout at a release tag (vX.Y.Z, no local changes) uses that release's published image
+# instead of compiling. BENEDICT_RELEASE_IMAGE names another registry.
+release_tag=$(git -C "$repo" describe --exact-match --tags HEAD 2>/dev/null || true)
+release=
+if [[ $release_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && git -C "$repo" diff --quiet HEAD 2>/dev/null; then
+  release=${BENEDICT_RELEASE_IMAGE:-ghcr.io/benedict-library/benedict}:${release_tag#v}
+fi
 if [[ -n $given_image ]]; then
   # An image built on another machine and loaded here; this machine does not compile.
   begin image "Checking the library image"
   quiet docker image inspect --format '{{.Id}}' "$image"
+  image_from="given image $image"
+elif [[ -n $release ]]; then
+  begin image "Getting the release image"
+  if docker image inspect "$release" >/dev/null 2>&1 || quiet docker pull "$release"; then
+    quiet docker tag "$release" "$image"
+    image_from="release image $release"
+  else
+    quiet docker build --quiet --tag "$image" "$repo"
+    image_from="built from this checkout ($release was not available)"
+  fi
 else
   begin image "Building the library image"
   quiet docker build --quiet --tag "$image" "$repo"
+  image_from="built from this checkout"
 fi
 
 begin check "Checking the wiki and memory"
@@ -409,6 +431,7 @@ if [[ $keep_index == true ]]; then
   begin index "Keeping the index (indexed with this image)"
 else
 begin index "Indexing the wiki"
+index_started=$(date +%s)
 # If initial indexing runs out of memory with a limit the installer chose, double it and try again.
 cap_mib=$(( docker_memory / 1048576 / 3 * 2 ))
 while ! quiet "${compose[@]}" run --rm -T library setup --activate; do
@@ -427,6 +450,7 @@ while ! quiet "${compose[@]}" run --rm -T library setup --activate; do
   quiet "${compose[@]}" up -d --no-build --wait room
 done
 printf '%s\n' "$image_id" >"$indexed_by"
+index_took=$(( $(date +%s) - index_started ))
 fi
 documents=$(grep -o '"documents":[0-9]*' "$log" | tail -n 1 | cut -d: -f2 || true)
 
@@ -454,8 +478,8 @@ transcripts=$(jq -r '.services.librarian.environment.LIBRARY_TRANSCRIPT_DAYS // 
 emit "$(jq -cn --argjson steps "$steps" --argjson elapsed "$(( $(date +%s) - started ))" \
   --arg workspace "$workspace" --arg project "$project" --argjson documents "${documents:-null}" \
   --argjson memory "$limit" --arg database "$database" --arg restart "$restart" --arg librarian "$librarian" \
-  --arg semantic "$semantic" \
-  '{event:"done",steps:$steps,elapsed:$elapsed,workspace:$workspace,project:$project,documents:$documents,memory:$memory,database:$database,restart:$restart,librarian:$librarian,semantic:$semantic}')"
+  --arg semantic "$semantic" --arg image "$image_from" \
+  '{event:"done",steps:$steps,elapsed:$elapsed,workspace:$workspace,project:$project,documents:$documents,memory:$memory,database:$database,restart:$restart,librarian:$librarian,semantic:$semantic,image:$image}')"
 printf 'Benedict is ready in %s\n' "$workspace"
 if [[ $progress != json ]]; then
   if [[ -n $wiki ]]; then from="your wiki $wiki ($pages pages)"; else from=${source_args[1]:-the existing profile}; fi
@@ -464,7 +488,9 @@ if [[ $progress != json ]]; then
   if [[ $transcripts == keep ]]; then kept='kept on the shelf'; else kept="kept on the shelf for $transcripts days"; fi
   cat <<SUMMARY
   Started from      $from
-  Indexed           $([[ $keep_index == true ]] && echo "kept: indexed earlier with this image" || echo "${documents:-?} documents in $(( $(date +%s) - started ))s")
+  Image             $image_from
+  Indexed           $([[ $keep_index == true ]] && echo "kept: indexed earlier with this image" || echo "${documents:-?} documents in ${index_took:-?}s")
+  Installed in      $(( $(date +%s) - started ))s
   Memory limit      $(( limit / 1048576 ))m per container ($memory_note)
   Database          $database
   Librarian         $keeper

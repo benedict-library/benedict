@@ -4,7 +4,6 @@ use chrono::Local;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    env,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     path::Path,
@@ -133,7 +132,7 @@ fn change_registry(cmd: &str, config: &Path, args: &mut Vec<String>) -> Result<V
             .values()
         {
             if let Some(s) = existing["wiki_root"].as_str() {
-                let p = base.join(s).canonicalize().map_err(io)?;
+                let p = crate::files::real_path(base.join(s)).map_err(io)?;
                 if root.starts_with(&p) || p.starts_with(&root) {
                     return Err("wiki roots overlap".into());
                 }
@@ -176,7 +175,9 @@ fn change_registry(cmd: &str, config: &Path, args: &mut Vec<String>) -> Result<V
     Ok(if cmd == "init" {
         json!({"config":config,"library":key,"demo":demo})
     } else {
-        json!({"config":config,"central":central,"library":key,"wiki_root":root,"created":true})
+        json!({"config":config,"central":central,"library":key,"wiki_root":root,"created":true,
+               "note":"a collection inside this library: same database, room and boundary; for a library of its own \
+install another one (install.sh --name NAME, install.ps1 -Name NAME)"})
     })
 }
 
@@ -418,29 +419,8 @@ fn write_page(config: &Path, key: Option<&str>, args: &mut Vec<String>) -> Resul
 /// The archival receipt title is machine-generated. The search room owns the actual
 /// observation and records its original user question separately from the public query.
 pub fn file_receipt(config: &Path, key: &str, title: &str, body: &str, url: &str) -> Result<Value> {
-    let mut args = vec!["--refs".into(), url.into(), title.into(), body.into()];
-    if local::simple(config)?
-        && !local::selection(config, Some(key))?
-            .1
-            .join(".wiki-pending")
-            .is_dir()
-        && env::var_os("LIBRARY_EMBED_URL").is_none()
-    {
-        return write_page(config, Some(key), &mut args);
-    }
-    let out = std::process::Command::new("python3")
-        .env_remove("BENEDICT_CLI")
-        .arg(crate::app().join("bin/library.py"))
-        .arg("save")
-        .arg("--config")
-        .arg(config)
-        .args(["--library", key, "--refs", url, "--", title, body])
-        .output()
-        .map_err(io)?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-    }
-    serde_json::from_slice(&out.stdout).map_err(io)
+    // Vectors for the new page come from the librarian's next cycle, as for any other page.
+    write_page(config, Some(key), &mut vec!["--refs".into(), url.into(), title.into(), body.into()])
 }
 
 pub fn run(cmd: &str, config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<Value>> {

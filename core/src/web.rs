@@ -5,7 +5,6 @@
 //!
 //! The library is a row of the native registry. Its originals go to <wiki_root>/.web-shelf, the same shelf
 //! `web-source` uses, so they stay inside its information boundary; the answer becomes its filing page.
-//! (bin/web.py read web_shelf, web_save_cmd and web_block from a database registry; a native row has no such fields.)
 //! Settings (environment, else LIBRARY_SEARCH_ENV or ~/.config/library/search.env):
 //!   LIBRARY_WEB_SEARCH_CMD      the search means; the question is appended. It prints JSON
 //!                               {"summary": text, "sources": [{"url": ..., "note": ...}]}
@@ -23,7 +22,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -51,31 +50,30 @@ fn setting(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Run a deployment's command line through `sh` with `args` appended. -> (exit code, stdout, stderr); 124 at the limit.
+/// Run a deployment's command line (`crate::command_line`) with `args` appended. -> (exit code, stdout, stderr);
+/// 124 at the limit.
 fn run_cmd(cmd: &str, args: &[&str], wait: u64) -> Result<(i32, String, String)> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{cmd} \"$@\""))
-        .arg("sh")
+    let (mut command, program) = crate::command_line(cmd)?;
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::start_error(&program, "web search means", e))?;
     let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let readers = (
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut out, &mut s);
-            s
-        }),
-        std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut err, &mut s);
-            s
-        }),
-    );
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut out, &mut s);
+        let _ = out_tx.send(s);
+    });
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut err, &mut s);
+        let _ = err_tx.send(s);
+    });
     let deadline = Instant::now() + Duration::from_secs(wait);
     let code = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -88,7 +86,11 @@ fn run_cmd(cmd: &str, args: &[&str], wait: u64) -> Result<(i32, String, String)>
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let (out, err) = (readers.0.join().unwrap_or_default(), readers.1.join().unwrap_or_default());
+    // A program the stop did not reach (a script's own child) may keep the pipes open: wait for them briefly.
+    let take = |rx: std::sync::mpsc::Receiver<String>| {
+        if code == 124 { rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default() } else { rx.recv().unwrap_or_default() }
+    };
+    let (out, err) = (take(out_rx), take(err_rx));
     let err = if code == 124 { format!("timeout {wait}s {err}") } else { err };
     Ok((code, out, err))
 }

@@ -44,14 +44,17 @@
 
 ## 설치하기
 
-준비물은 도커와 jq입니다. 윈도우는 [WSL 2](https://docs.docker.com/desktop/features/wsl/)의 우분투에서, 맥은 도커 데스크톱을 켠 터미널에서, 리눅스는 도커 엔진을 쓸 수 있는 터미널에서 따라 하세요.
+아래 전체 설치의 준비물은 도커와 jq입니다. 도커 없이 쓰려면 이 절 끝의 **도커 없이**를 보세요. 윈도우는 [WSL 2](https://docs.docker.com/desktop/features/wsl/)의 우분투에서, 맥은 도커 데스크톱을 켠 터미널에서, 리눅스는 도커 엔진을 쓸 수 있는 터미널에서 따라 하세요.
 
 **1. 베네딕트를 받습니다.**
 
 ```bash
 git clone https://github.com/benedict-library/benedict.git
 cd benedict
+git checkout "$(git describe --tags --abbrev=0)"
 ```
+
+마지막 줄은 최신 릴리스를 고릅니다. 설치기는 그 릴리스의 이미지를 내려받아 이 컴퓨터에서 컴파일하지 않습니다.
 
 설치한 뒤에도 이 폴더는 지우지 마세요. 프로젝트가 이 폴더의 설정으로 도서관을 엽니다.
 
@@ -77,6 +80,10 @@ bin/install-project --start example ~/projects/notes
 
 에이전트는 설치가 넣어 둔 프로젝트 지침(AGENTS.md, CLAUDE.md, GEMINI.md)을 읽고 도서관을 씁니다.
 
-에이전트에게 “이 프로젝트에 베네딕트를 설치해 줘”라고 맡기면 에이전트는 [install.md](install.md)를 따라 어떤 자료로 시작할지만 묻고, 설치기가 고른 값을 알려 드립니다. 새 버전으로 올릴 때는 이 폴더에서 `git pull`로 새 버전을 받고 `bin/install-project ~/projects/notes`를 다시 실행합니다(`--start`는 처음 설치에만 씁니다). 버전마다 바뀐 점은 [변경 기록](CHANGELOG.md)에, 무인 설치와 서가·PostgreSQL 연결은 [설치 안내](docs/docker-setup.md)에, 도커 없이 파이썬으로 해 보는 방법은 [파이썬 호환 명령](docs/python-compat.md)에 있습니다.
+에이전트에게 “이 프로젝트에 베네딕트를 설치해 줘”라고 맡기면 에이전트는 [install.md](install.md)를 따라 어떤 자료로 시작할지만 묻고, 설치기가 고른 값을 알려 드립니다. 새 버전으로 올릴 때는 이 폴더에서 `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"`로 최신 릴리스를 받고 `bin/install-project ~/projects/notes`를 다시 실행합니다(`--start`는 처음 설치에만 씁니다). 버전마다 바뀐 점은 [변경 기록](CHANGELOG.md)에, 무인 설치와 서가·PostgreSQL 연결은 [설치 안내](docs/docker-setup.md)에, 도커 없이 쓰는 방법은 아래 **도커 없이**에 있습니다.
+
+**도커 없이.** 명령 한 줄로 최신 릴리스의 `benedict`·`courier` 프로그램을 설치하고(릴리스의 SHA256SUMS로 해시를 확인합니다) 도서관을 만듭니다. 관리자 권한은 필요 없습니다. 윈도우(PowerShell, WSL 없이): `irm https://raw.githubusercontent.com/benedict-library/benedict/main/install.ps1 | iex`. 리눅스·맥: `curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh`. 예제 도서관으로 시작하려면 윈도우는 먼저 `$env:BENEDICT_START='example'`을 실행하고, 리눅스·맥은 줄 끝을 `sh -s -- --start example`로 씁니다. 로그인 때 방 서비스를 켜려면 `BENEDICT_AUTOSTART=1`을 두거나 `--autostart`를 붙입니다. 켜지 않았다면 검색 전에 `benedict room serve`를 실행합니다. 도커 설치의 사서 일정과 의미 검색은 이 방법으로 설정되지 않습니다.
+
+**혼자 쓸 때와 함께 쓸 때.** 혼자 쓰는 도서관은 경계가 필요 없으니 위처럼 설치합니다. 같은 PC에 도서관을 하나 더 두려면 이름을 붙여 설치기를 다시 실행합니다(`--name work`, 윈도우는 `-Name work`). 도서관마다 폴더·데이터베이스·방·자동 시작 항목이 따로 생깁니다. 다른 사람이나 다른 에이전트가 함께 쓰는 도서관은 `--shared`(윈도우는 `-Shared`)로 설치합니다. 그러면 그 도서관의 방은 운영체제 샌드박스(리눅스 bubblewrap, 맥 `sandbox-exec`, 윈도우 낮은 무결성 프로세스) 안에서 돌아 제 폴더에만 쓰고 다른 도서관은 읽지 못하며, 다른 사람은 내가 준 출입증으로 입구를 통해서만 들어옵니다(`benedict gate pass add 이름`, [입구 안내](docs/gate.md)). 샌드박스를 쓸 수 없으면 설치기가 무엇이 없는지 말하고 멈춥니다. 어느 경우에도 관리자 권한은 필요 없습니다.
 
 [설치 환경과 저장소](docs/portability.md) · [실별 명령과 예제](docs/agent-usage.md) · [전령 안내(영문)](docs/courier.md) · [검증 방법](docs/verification.md) · [보안](SECURITY.md) · [기여](CONTRIBUTING.md) · [MIT 라이선스](LICENSE)

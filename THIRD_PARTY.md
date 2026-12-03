@@ -1,15 +1,12 @@
 # Third-party software
 
-library's own code is MIT. Standalone source execution uses only Python 3.10+ and its standard library. No package
-installation is required. The Docker distribution builds the Rust CLI and uses the separate `python:3.11-slim` image; its runtime and OS are
-distributed under their respective licenses, not this repository's MIT license.
+library's own code is MIT. The Docker distribution builds the Rust CLI and runs it on the separate `debian:trixie-slim`
+image; its OS packages are distributed under their respective licenses, not this repository's MIT license.
 
 | Software | License | How library uses it |
 |---|---|---|
-| Python 3.10+ and its standard library | PSF-2.0 | Runs standalone CLI, existing clients and tests. |
-| PostgreSQL server and `psql` | PostgreSQL License | Optional durable PostgreSQL records, registry and deployment integration. |
-| Rust 1.93.1 toolchain (`rust:1.93.1-slim-trixie`, build stage) | MIT OR Apache-2.0 | Compiles the CLI in `core/` and the optional tokenizer in `native/`. Dependency versions are pinned in their Cargo lockfiles. |
-| psycopg2-binary 2.9.10 (vector image only) | LGPL-3.0-or-later with exceptions; bundles libpq (PostgreSQL License) | Installed by `docker build --target vector`; connects the room to the vector table. |
+| PostgreSQL server and `psql` | PostgreSQL License | Optional durable PostgreSQL records and deployment integration. |
+| Rust 1.93.1 toolchain (`rust:1.93.1-slim-trixie`, build stage) | MIT OR Apache-2.0 | Compiles the CLI in `core/` and the courier in `courier/`. Dependency versions are pinned in their Cargo lockfiles. |
 | regex 1.13.1 (Rust crate, courier only) | MIT OR Apache-2.0 | Matches the optional deny list in `courier/`. |
 | serde_json 1.0.151 (Rust crate, courier only) | MIT OR Apache-2.0 | Writes the courier ledger lines. |
 | Node.js 24 (readers build stage) | MIT and bundled third-party terms | Installs pinned reader dependencies and validates OCR model downloads. |
@@ -22,8 +19,6 @@ distributed under their respective licenses, not this repository's MIT license.
 
 The Rust CLI links bundled SQLite through rusqlite. Its direct dependencies and pinned dependency tree are in [core/Cargo.toml](core/Cargo.toml) and [core/Cargo.lock](core/Cargo.lock).
 
-The lexical room search module `runtime/wiki_room_fuse.py` and the embedding adapter `runtime/wiki_embed_client.py`
-are part of this repository. Optional vector search also needs `psycopg2` (vector image), an embedding server or
-provider, and a compatible vector schema; their licenses and terms are the operator's to check. These modules and deployment
-services are not included or installed by the standalone package. Operators must verify the licenses and pinned
-versions of their own room deployment before redistribution. See [portability boundaries](docs/portability.md).
+Optional vector search needs an embedding server or provider; its license and terms are the operator's to check.
+Operators must verify the licenses and pinned versions of their own deployment before redistribution. See
+[portability boundaries](docs/portability.md).

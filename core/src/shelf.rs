@@ -1,38 +1,177 @@
 //! Open each original relative to an already-open shelf directory. Reject symlinks
 //! in every component so an untrusted shelf cannot redirect a read during indexing.
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
     path::{Component, Path},
 };
+use sys::{Kind, directory, entries, original, stat, subdir};
 
 type Result<T> = std::result::Result<T, String>;
-const DIRECTORY: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
 
-fn directory(path: &Path) -> Result<File> {
-    open(path, DIRECTORY, Mode::empty())
-        .map(File::from)
-        .map_err(|_| "cannot open configured shelf".into())
+/// Unix: every step opens relative to the directory already open, without following a symlink.
+#[cfg(unix)]
+mod sys {
+    use super::Result;
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
+    use std::{ffi::OsStr, fs::File, path::Path};
+
+    pub type Handle = File;
+    pub enum Kind {
+        Directory,
+        File,
+        Other,
+    }
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    fn kind(t: FileType) -> Kind {
+        match t {
+            FileType::Directory => Kind::Directory,
+            FileType::RegularFile => Kind::File,
+            _ => Kind::Other,
+        }
+    }
+
+    pub fn directory(path: &Path) -> Result<Handle> {
+        open(path, DIRECTORY, Mode::empty())
+            .map(File::from)
+            .map_err(|_| "cannot open configured shelf".into())
+    }
+
+    pub fn subdir(dir: &Handle, name: &OsStr) -> Result<Handle> {
+        openat(dir, name, DIRECTORY, Mode::empty())
+            .map(File::from)
+            .map_err(|_| "shelf original unavailable".into())
+    }
+
+    pub fn original(dir: &Handle, name: &OsStr) -> Result<File> {
+        let fd = openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| "shelf original unavailable")?;
+        let file = File::from(fd);
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("not a regular shelf original".into());
+        }
+        Ok(file)
+    }
+
+    /// UTF-8 names in `dir`, each with its kind when the directory entry tells it.
+    pub fn entries(dir: &Handle) -> Result<Vec<(String, Option<Kind>)>> {
+        let mut out = Vec::new();
+        for entry in Dir::read_from(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            // Network file stores may leave the directory entry type unknown.
+            let known = match entry.file_type() {
+                FileType::Unknown => None,
+                t => Some(kind(t)),
+            };
+            out.push((name.to_owned(), known));
+        }
+        Ok(out)
+    }
+
+    /// Kind, size in bytes and modified time in seconds, without following a symlink.
+    pub fn stat(dir: &Handle, name: &str) -> Option<(Kind, u64, i64)> {
+        let s = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        Some((kind(FileType::from_raw_mode(s.st_mode)), s.st_size as u64, s.st_mtime as i64))
+    }
 }
 
-fn original(dir: &File, name: &std::ffi::OsStr) -> Result<File> {
-    let fd = openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| "shelf original unavailable")?;
-    let file = File::from(fd);
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("not a regular shelf original".into());
+/// Windows has no directory-relative open in the standard library: each folder on the way is checked before
+/// it is used and refused when it is a symbolic link or junction (Windows reports both as symlinks), and the
+/// original itself is opened as the entry it is, not what a link points to, and checked on that handle. A folder
+/// swapped for a junction between its check and the open is not caught, so give the shelf to readers only.
+#[cfg(windows)]
+mod sys {
+    use super::Result;
+    use std::{
+        ffi::OsStr,
+        fs::{self, File},
+        path::{Path, PathBuf},
+        time::UNIX_EPOCH,
+    };
+
+    pub type Handle = PathBuf;
+    pub enum Kind {
+        Directory,
+        File,
+        Other,
     }
-    Ok(file)
+
+    fn kind(t: fs::FileType) -> Kind {
+        if t.is_symlink() {
+            Kind::Other
+        } else if t.is_dir() {
+            Kind::Directory
+        } else if t.is_file() {
+            Kind::File
+        } else {
+            Kind::Other
+        }
+    }
+
+    pub fn directory(path: &Path) -> Result<Handle> {
+        match fs::symlink_metadata(path).map(|m| kind(m.file_type())) {
+            Ok(Kind::Directory) => Ok(path.to_path_buf()),
+            _ => Err("cannot open configured shelf".into()),
+        }
+    }
+
+    pub fn subdir(dir: &Handle, name: &OsStr) -> Result<Handle> {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path).map(|m| kind(m.file_type())) {
+            Ok(Kind::Directory) => Ok(path),
+            _ => Err("shelf original unavailable".into()),
+        }
+    }
+
+    pub fn original(dir: &Handle, name: &OsStr) -> Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself, so the handle shows what it is.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000)
+            .open(dir.join(name))
+            .map_err(|_| "shelf original unavailable")?;
+        match kind(file.metadata().map_err(|e| e.to_string())?.file_type()) {
+            Kind::File => Ok(file),
+            Kind::Directory => Err("not a regular shelf original".into()),
+            Kind::Other => Err("shelf original unavailable".into()),
+        }
+    }
+
+    pub fn entries(dir: &Handle) -> Result<Vec<(String, Option<Kind>)>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            out.push((name, entry.file_type().ok().map(kind)));
+        }
+        Ok(out)
+    }
+
+    pub fn stat(dir: &Handle, name: &str) -> Option<(Kind, u64, i64)> {
+        let m = fs::symlink_metadata(dir.join(name)).ok()?;
+        let modified = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        Some((kind(m.file_type()), m.len(), modified))
+    }
 }
 
 /// A shelf original as read: text with its SHA-256, or a non-text original
@@ -196,10 +335,9 @@ pub fn compose_hangul(s: &str) -> String {
 }
 
 /// The entry of `dir` whose composed name equals `part`, for a name stored decomposed.
-fn composed_entry(dir: &File, part: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+fn composed_entry(dir: &sys::Handle, part: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
     let wanted = compose_hangul(part.to_str()?);
-    Dir::read_from(dir).ok()?.flatten().find_map(|entry| {
-        let name = entry.file_name().to_str().ok()?.to_owned();
+    entries(dir).ok()?.into_iter().find_map(|(name, _)| {
         (name != wanted && compose_hangul(&name) == wanted).then(|| name.into())
     })
 }
@@ -244,11 +382,10 @@ fn locate(root: &Path, name: &str) -> Result<File> {
             return Err("invalid shelf path".into());
         }
         if components.peek().is_some() {
-            let opened = openat(&dir, part, DIRECTORY, Mode::empty()).or_else(|e| match composed_entry(&dir, part) {
-                Some(stored) => openat(&dir, stored.as_os_str(), DIRECTORY, Mode::empty()),
+            dir = subdir(&dir, part).or_else(|e| match composed_entry(&dir, part) {
+                Some(stored) => subdir(&dir, &stored),
                 None => Err(e),
-            });
-            dir = File::from(opened.map_err(|_| "shelf original unavailable")?);
+            })?;
         } else {
             return original(&dir, part).or_else(|e| match composed_entry(&dir, part) {
                 Some(stored) => original(&dir, &stored),
@@ -288,37 +425,30 @@ pub fn each(root: &Path, visit: &mut dyn FnMut(String, String) -> Result<()>) ->
 }
 
 fn walk(
-    dir: &File,
+    dir: &sys::Handle,
     prefix: &str,
     visit: &mut dyn FnMut(String, String) -> Result<()>,
     skipped: &mut Skipped,
 ) -> Result<()> {
-    for entry in Dir::read_from(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
+    for (name, known) in entries(dir)? {
+        let name = name.as_str();
         if name.starts_with('.') {
             continue;
         }
         let rel = format!("{prefix}{}", compose_hangul(name));
-        // Network file stores may leave the directory entry type unknown.
-        let kind = match entry.file_type() {
-            FileType::Unknown => match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
-                Err(_) => {
-                    skipped.add(name);
-                    continue;
-                }
-            },
-            known => known,
+        let kind = match known.or_else(|| stat(dir, name).map(|s| s.0)) {
+            Some(kind) => kind,
+            None => {
+                skipped.add(name);
+                continue;
+            }
         };
         match kind {
-            FileType::Directory => match openat(dir, name, DIRECTORY, Mode::empty()) {
-                Ok(sub) => walk(&File::from(sub), &format!("{rel}/"), visit, skipped)?,
+            Kind::Directory => match subdir(dir, name.as_ref()) {
+                Ok(sub) => walk(&sub, &format!("{rel}/"), visit, skipped)?,
                 Err(_) => skipped.add(name),
             },
-            FileType::RegularFile
+            Kind::File
                 if matches!(
                     Path::new(name).extension().and_then(|e| e.to_str()),
                     Some("md" | "txt")
@@ -330,7 +460,11 @@ fn walk(
                 };
                 let mut text = String::new();
                 match file.read_to_string(&mut text) {
-                    Ok(_) if !text.contains('\0') => visit(format!("shelf:{rel}"), text)?,
+                    // A byte order mark from a Windows editor is not part of the text.
+                    Ok(_) if !text.contains('\0') => {
+                        let text = text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text);
+                        visit(format!("shelf:{rel}"), text)?
+                    }
                     Ok(_) => (),
                     Err(e) if e.kind() == std::io::ErrorKind::InvalidData => (),
                     Err(_) => skipped.add(name),
@@ -353,38 +487,35 @@ pub fn each_file(root: &Path, exts: &[String], visit: &mut dyn FnMut(String, u64
 }
 
 fn walk_files(
-    dir: &File,
+    dir: &sys::Handle,
     prefix: &str,
     exts: &[String],
     visit: &mut dyn FnMut(String, u64, i64),
     skipped: &mut Skipped,
 ) -> Result<()> {
-    for entry in Dir::read_from(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
+    for (name, _) in entries(dir)? {
+        let name = name.as_str();
         if name.starts_with('.') {
             continue;
         }
         let rel = format!("{prefix}{}", compose_hangul(name));
-        let Ok(stat) = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
+        let Some((kind, size, modified)) = stat(dir, name) else {
             skipped.add(name);
             continue;
         };
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => match openat(dir, name, DIRECTORY, Mode::empty()) {
-                Ok(sub) => walk_files(&File::from(sub), &format!("{rel}/"), exts, visit, skipped)?,
+        match kind {
+            Kind::Directory => match subdir(dir, name.as_ref()) {
+                Ok(sub) => walk_files(&sub, &format!("{rel}/"), exts, visit, skipped)?,
                 Err(_) => skipped.add(name),
             },
-            FileType::RegularFile => {
+            Kind::File => {
                 let ext = Path::new(name)
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 if exts.iter().any(|e| *e == ext) {
-                    visit(rel, stat.st_size as u64, stat.st_mtime as i64);
+                    visit(rel, size, modified);
                 }
             }
             _ => (),
@@ -470,6 +601,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn an_unreadable_original_is_skipped_instead_of_stopping_the_index() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();

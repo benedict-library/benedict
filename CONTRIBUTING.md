@@ -6,7 +6,7 @@ For a change to how agents work, describe the task it makes possible. A useful i
 - Keep deployment-specific names, hosts, accounts and data in the installation’s configuration and environment. Use fictional records in shared examples.
 - One library per information boundary. A tool reaches another library only through what the registry and the git
   server allow; the central library may read the others, never the other way round.
-- Implement runtime features in the Rust core and reuse them through the Docker entry point. Keep Python for existing compatibility adapters. Justify and pin new dependencies in the lockfile.
+- Implement runtime features in the Rust core and reuse them through the Docker entry point. The distribution has no Python; do not add another runtime for a feature. Justify and pin new dependencies in the lockfile.
 - Write a failing test first, then the fix. Run the tests in [the verification guide](docs/verification.md) before a pull request and put the
   pass/fail counts in it.
 

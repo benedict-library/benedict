@@ -27,9 +27,11 @@ Suppose the next agent has to order markers for a field survey. The project chos
 
 ## Operating the library
 
-1. **Give each library an information boundary.** One container/identity owns one wiki and its rooms. Mount original
-   shelf material read-only. Keep writable wiki, indexes and snapshots on dedicated data storage. A registry entry
-   selects a boundary; it does not grant access the OS/container does not already allow.
+1. **Give each library an information boundary that fits its use.** A library one person uses alone needs none
+   beyond its own folder. A library that other people or agents use runs in a container, or without Docker in the
+   operating system's sandbox (`--shared`), and is reached through its gate with a pass. Mount original shelf
+   material read-only. Keep writable wiki, indexes and snapshots on dedicated data storage. A registry entry selects
+   a boundary; it does not grant access the OS, the sandbox or the container does not already allow.
 2. **Find before concluding.** Ask the selected search room/index. Keep retrieval failure, access failure and a
    genuine empty result distinct. Lexical search is a valid configured mode; never disguise it as vector retrieval.
 3. **Bring originals into the reading room.** Read the retrieved document, preserve its path/revision and retain a

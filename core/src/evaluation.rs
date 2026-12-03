@@ -132,11 +132,11 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
     if let Some(out) = out.as_deref() {
         let path = Path::new(out);
         if path.exists() {
-            let dest = fs::canonicalize(path).map_err(|e| e.to_string())?;
+            let dest = crate::files::real_path(path).map_err(|e| e.to_string())?;
             if [Some(config), Some(golden), answers]
                 .into_iter()
                 .flatten()
-                .any(|p| fs::canonicalize(p).is_ok_and(|p| p == dest))
+                .any(|p| crate::files::real_path(p).is_ok_and(|p| p == dest))
             {
                 return Err("out must not overwrite an input".into());
             }

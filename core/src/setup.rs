@@ -340,8 +340,8 @@ fn overlay(args: &[String]) -> Result<(String, Value), String> {
         mounts.push(json!({"type":"volume","source":"empty_shelf","target":"/shelf",
             "read_only":true,"volume":{"nocopy":true}}));
     }
-    if wiki.is_some() {
-        env["LIBRARY_WIKI_USER"] = json!(rustix::process::geteuid().as_raw().to_string());
+    if let Some(user) = wiki.and(crate::files::effective_user()) {
+        env["LIBRARY_WIKI_USER"] = json!(user.to_string());
     }
     let service = json!({"mem_limit":memory, "volumes":mounts, "environment":env});
     let mut profile = json!({"name":project,"services":{"library":service,"librarian":service,
