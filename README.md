@@ -32,6 +32,16 @@ Shelf originals are mounted read-only. Each room writes its conversation to a da
 
 Start with a central library of your own and set up separate collections for projects or specialist subjects. Decide which libraries each may consult. Where even filenames must remain private, use separate storage and operating-system permissions. [Library method](docs/method.md) · [Security](SECURITY.md)
 
+## What the library changes
+
+We asked agents 16 questions whose answers are decisions a working team had recorded in its Benedict library: why an approach was dropped, where a job runs, which term replaced another. Each question was answered three times with the library (the search room and the reading room) and three times without it (the project files, `grep`, SSH to the team's servers and the web). A grader who could not tell how an answer had been produced scored every answer against a rubric written before the runs.
+
+![With the library, agents scored 91.7 out of 100 and took 65 seconds per answer; without it, they scored 56.6 and took 240 seconds.](docs/ab-summary.en.svg)
+
+With the library, agents scored 91.7 instead of 56.6 and answered in 65 seconds instead of 240, about six times as many points per minute. The library scored higher on 12 of the 16 questions and the same on two.
+
+![Score per question with and without the library, sorted by the gap.](docs/ab-by-question.en.svg)
+
 ## Install
 
 You need Docker and jq. Follow along in Ubuntu on [WSL 2](https://docs.docker.com/desktop/features/wsl/) on Windows, in a terminal with Docker Desktop running on macOS, or in a terminal that can use Docker Engine on Linux.
