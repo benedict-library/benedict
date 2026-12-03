@@ -11,6 +11,8 @@ cleanup() { [ -z "$room" ] || kill "$room" 2>/dev/null || true; rm -rf "$home"; 
 trap cleanup EXIT
 fail() { echo "FAIL $*"; exit 1; }
 export HOME="$home" SHELL=/bin/zsh
+# A runner may point XDG folders at its own home; the installer must write under the new one.
+unset XDG_CONFIG_HOME XDG_DATA_HOME
 sh "$here/install.sh" --archive "$archive" --start example >/dev/null
 for f in .profile .zprofile; do grep -q '# benedict env' "$home/$f" 2>/dev/null || fail "$f does not load the benedict settings"; done
 . "$home/.config/benedict/env"
