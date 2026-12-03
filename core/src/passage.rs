@@ -136,6 +136,26 @@ pub(crate) fn lines(question: &str, docs: &[&str], top: usize) -> Vec<(usize, us
     scored.into_iter().take(top).map(|(_, doc, line)| (doc, line)).collect()
 }
 
+/// The written lines (from 1) inside part `best` of `text`, where a part is `part` characters: the same split
+/// the librarian embeds, so the part nearest the question in meaning can be shown as lines. At most `top`.
+pub(crate) fn part_lines(text: &str, part: usize, best: usize, top: usize) -> Vec<usize> {
+    let (start, end) = (best * part, (best + 1) * part);
+    let mut at = 0;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let first = at;
+        let last = first + line.chars().count();
+        at = last + 1;
+        if first >= end || out.len() == top {
+            break;
+        }
+        if last > start && !line.trim().is_empty() {
+            out.push(i + 1);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +170,16 @@ mod tests {
         assert_eq!(lines("층이 무한이면 계산할 수 있나", &[other, talk], 2)[0], (1, 2));
         assert!(lines("없는 낱말", &[other, talk], 2).is_empty());
         assert!(lines("계산", &[], 2).is_empty());
+    }
+
+    #[test]
+    fn the_lines_of_a_part_are_the_written_lines_inside_its_characters() {
+        // Parts of 10 characters: "첫 줄 하나"(6)+newline, "둘"(1)+newline, ""(0)+newline, then the second part.
+        let text = "첫 줄 하나\n둘\n\n셋째 줄은 길다\n넷\n다섯 여섯 일곱 여덟 아홉";
+        assert_eq!(part_lines(text, 10, 0, 9), vec![1, 2]);
+        assert_eq!(part_lines(text, 10, 1, 9), vec![4, 5]);
+        assert_eq!(part_lines(text, 10, 1, 1), vec![4]);
+        assert!(part_lines(text, 10, 9, 9).is_empty());
     }
 
     #[test]

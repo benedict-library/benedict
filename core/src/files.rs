@@ -25,7 +25,41 @@ fn wiki_user(root: &Path) -> Result<Option<u32>> {
         .ok()
         .map(|v| v.parse::<u32>().map_err(io))
         .transpose()?;
-    Ok(user.filter(|id| *id != rustix::process::geteuid().as_raw()))
+    Ok(user.filter(|id| Some(*id) != effective_user()))
+}
+
+/// The real path of an existing file. Windows' canonical form starts with \\?\ (a verbatim path), which
+/// users never type and which prints oddly; a drive path drops it. Every path Benedict compares comes from here,
+/// so all of them have the same form, and the standard library adds the prefix again where a long path needs it.
+pub fn real_path(path: impl AsRef<Path>) -> std::io::Result<std::path::PathBuf> {
+    let real = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(rest) = real.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1..3) == Some(b":\\".as_slice())
+    {
+        return Ok(std::path::PathBuf::from(rest));
+    }
+    Ok(real)
+}
+
+/// The effective user ID; Windows has none, so a bound wiki is never shared with another user there.
+pub fn effective_user() -> Option<u32> {
+    #[cfg(unix)]
+    return Some(rustix::process::geteuid().as_raw());
+    #[cfg(not(unix))]
+    None
+}
+
+/// Make a rename or a new file in `dir` durable. Unix syncs the directory; Windows cannot open a
+/// directory as a file, and NTFS journals the directory entry itself.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return File::open(dir).and_then(|f| f.sync_all());
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 pub fn create_wiki_page(path: &Path, bytes: &[u8], root: &Path) -> Result<()> {
@@ -94,11 +128,13 @@ fn write_atomic(path: &Path, bytes: &[u8], create: bool, wiki_user: Option<u32>)
         temp.persist(path)
     }
     .map_err(io)?;
-    File::open(parent).and_then(|f| f.sync_all()).map_err(io)
+    sync_dir(parent).map_err(io)
 }
 
 pub fn lock(path: &Path) -> Result<File> {
+    // Windows locks only a handle opened for reading or writing; append access alone is refused.
     let f = OpenOptions::new()
+        .read(true)
         .append(true)
         .create(true)
         .open(path)
@@ -116,7 +152,7 @@ pub fn no_link(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

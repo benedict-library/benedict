@@ -15,7 +15,7 @@ fn crate_version(manifest: &Path) -> String {
 fn every_crate_the_changelog_and_the_cli_name_one_version() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let version = env!("CARGO_PKG_VERSION");
-    for dir in ["core", "courier", "native", "verification/compat", "verification/handoff"] {
+    for dir in ["core", "courier", "verification/handoff"] {
         assert_eq!(crate_version(&repo.join(dir).join("Cargo.toml")), version, "{dir}/Cargo.toml");
         let lock = fs::read_to_string(repo.join(dir).join("Cargo.lock")).unwrap();
         let name = fs::read_to_string(repo.join(dir).join("Cargo.toml")).unwrap();

@@ -8,7 +8,6 @@ use std::{
     fmt::Display,
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -44,12 +43,26 @@ fn inventory(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn version(meta: &fs::Metadata) -> [i128; 4] {
+    use std::os::unix::fs::MetadataExt;
     [
         meta.dev().into(),
         meta.ino().into(),
         meta.size().into(),
         meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+    ]
+}
+
+/// Windows has no stable file ID in the standard library; creation and write times with the size stand in.
+#[cfg(windows)]
+fn version(meta: &fs::Metadata) -> [i128; 4] {
+    use std::os::windows::fs::MetadataExt;
+    [
+        0,
+        meta.creation_time().into(),
+        meta.file_size().into(),
+        meta.last_write_time().into(),
     ]
 }
 
@@ -97,7 +110,7 @@ fn stage(
 ) -> Result<()> {
     for (n, v) in names.iter().zip(versions) {
         let src = base.join(n);
-        if src.canonicalize().map_err(err)? != src {
+        if files::real_path(&src).map_err(err)? != src {
             return Err("source path changed; preview again".into());
         }
         let mut f = File::open(&src).map_err(err)?;
@@ -121,7 +134,12 @@ fn stage(
         if version(&f.metadata().map_err(err)?) != *v {
             return Err("source changed while reading; preview again".into());
         }
+        // Windows has no execute bit to carry over.
+        #[cfg(not(unix))]
+        let _ = skill;
+        #[cfg(unix)]
         if skill {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let mode = if meta.mode() & 0o111 != 0 {
                 0o755
             } else {
@@ -497,13 +515,14 @@ pub fn run(config: &Path, key: &str, args: &[String]) -> Result<Option<Value>> {
     let kind = &args[0];
     let selected = Path::new(&args[1]);
     let source = if let Ok(suffix) = selected.strip_prefix("~") {
-        PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?).join(suffix)
+        // Windows sets USERPROFILE rather than HOME.
+        let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
+        PathBuf::from(home.ok_or("HOME is not set")?).join(suffix)
     } else {
         selected.to_owned()
-    }
-    .canonicalize()
-    .map_err(err)?;
-    let config = config.canonicalize().map_err(err)?;
+    };
+    let source = files::real_path(&source).map_err(err)?;
+    let config = files::real_path(config).map_err(err)?;
     let (_, root) = local::selection(&config, Some(key))?;
     let mut names = Vec::new();
     let folder = kind == "wiki" && source.is_dir();

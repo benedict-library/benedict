@@ -2,7 +2,7 @@
 
 ## Current Rust distribution
 
-Run `cargo test --locked --manifest-path core/Cargo.toml` on Linux with Git and the ACL utilities installed. Run `bash tests/docker-handoff.sh` on a Docker Compose host with jq. It builds a fresh image, activates an isolated project, reads a shelf original, files a decision, checks the room memory and retrieves the evidence after restarting the room service. Run `cargo test --locked --manifest-path verification/compat/Cargo.toml` for the compatibility suite. It uses synthetic records and calls the shipped Python adapters. Set `BENEDICT_TEST_PYTHON` to select an interpreter.
+Run `cargo test --locked --manifest-path core/Cargo.toml` on Linux with Git and the ACL utilities installed. Run `bash tests/docker-handoff.sh` on a Docker Compose host with jq. It builds a fresh image, activates an isolated project, reads a shelf original, files a decision, checks the room memory and retrieves the evidence after restarting the room service. The Python compatibility suite and the Python adapters it called were removed in 0.4.0; the results for them below are history.
 
 ### Local release checks, 2026-11-21
 

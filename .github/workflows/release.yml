@@ -1,0 +1,163 @@
+name: release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    # Gitea also reads this folder; releases are published from GitHub only.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag against the crate versions
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          for crate in core courier verification/handoff; do
+            grep -qx "version = \"$version\"" "$crate/Cargo.toml" || { echo "$crate/Cargo.toml is not $version" >&2; exit 1; }
+          done
+      - name: Create the release from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="[$version]" 'index($0, "## " v) == 1 {on=1; next} on && /^## \[/ {exit} on {print}' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section for $version" >&2; exit 1; }
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Benedict $version" --notes-file notes.md
+
+  programs:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          # Windows programs are cross-built with MinGW: no WSL or Docker on the user's PC.
+          - os: ubuntu-latest
+            target: x86_64-pc-windows-gnu
+            cross: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build benedict and courier
+        run: |
+          rustup toolchain install 1.93.1 --profile minimal
+          target=()
+          if [ "${{ matrix.cross }}" = true ]; then
+            sudo apt-get install -y gcc-mingw-w64-x86-64
+            rustup target add --toolchain 1.93.1 "${{ matrix.target }}"
+            target=(--target "${{ matrix.target }}")
+          fi
+          for crate in core courier; do cargo +1.93.1 build --locked --release "${target[@]}" --manifest-path "$crate/Cargo.toml"; done
+      - name: Package and attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=benedict-${GITHUB_REF_NAME#v}-${{ matrix.target }}
+          mkdir "$name"
+          if [ "${{ matrix.cross }}" = true ]; then
+            out=target/${{ matrix.target }}/release
+            cp "core/$out/benedict.exe" "courier/$out/courier.exe" LICENSE README.md THIRD_PARTY.md "$name/"
+            zip -qr "$name.zip" "$name"
+            asset=$name.zip
+          else
+            cp core/target/release/benedict courier/target/release/courier LICENSE README.md THIRD_PARTY.md "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            asset=$name.tar.gz
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$asset" --clobber
+
+  images:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and push this architecture
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/benedict
+          version=${GITHUB_REF_NAME#v}
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$image:$version-${{ matrix.arch }}" .
+          docker build --target vector -t "$image:$version-vector-${{ matrix.arch }}" .
+          docker push "$image:$version-${{ matrix.arch }}"
+          docker push "$image:$version-vector-${{ matrix.arch }}"
+
+  publish:
+    needs: [programs, images]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Join the architectures under one tag
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/benedict
+          version=${GITHUB_REF_NAME#v}
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$version" "$version-vector"; do
+            docker buildx imagetools create -t "$image:$tag" "$image:$tag-amd64" "$image:$tag-arm64"
+          done
+      - name: Attach checksums and image digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/benedict
+          version=${GITHUB_REF_NAME#v}
+          mkdir assets && cd assets
+          gh release download "$GITHUB_REF_NAME" --pattern 'benedict-*.tar.gz' --pattern 'benedict-*.zip'
+          sha256sum benedict-*.tar.gz benedict-*.zip > SHA256SUMS
+          for tag in "$version" "$version-vector"; do
+            printf '%s@%s\n' "$image:$tag" "$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          done > IMAGES
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS IMAGES --clobber
+      - name: Publish the release
+        # The release stays a draft until SHA256SUMS is attached: the installers refuse an archive without it.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

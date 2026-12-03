@@ -5,6 +5,154 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
+Benedict runs without Docker and without Python: one-line installers for Windows, Linux and macOS, a native Windows
+build, and a Rust-only distribution.
+
+### Added
+
+- `benedict` and `courier` build for Windows (x86_64-pc-windows-gnu), and releases attach a Windows zip, so a
+  Windows PC runs the library without WSL or Docker (#118). The room service there listens on a loopback port and
+  writes the address with a token to the `LIBRARY_ROOM_SOCKET` file in the library folder; client and room prove to
+  each other that they know the token before a request, and the token never crosses the connection. Shelf reads refuse symbolic links and junctions in every path part. A step that needs `sh`,
+  `python3` or `bash` names the program and says the feature is off when the program is not on PATH.
+- One-line installers without Docker: `install.ps1` (Windows, no administrator rights) and `install.sh` (Linux and
+  macOS) download the release archive, check it against the release's SHA256SUMS, put `benedict` and `courier` on
+  the user's PATH, set `LIBRARY_CONFIG`, `LIBRARY_DB` and `LIBRARY_ROOM_SOCKET` (on Linux and macOS through
+  `~/.profile`, and `~/.zprofile` for zsh, the macOS default), and create an empty or example library. Starting
+  the room service at sign-in is a choice (`-Autostart`, `--autostart`, `BENEDICT_AUTOSTART=1`); `-Uninstall` and
+  `--uninstall` remove what the installer added and keep the library.
+- More than one library on one PC without Docker: run the installer again with `--name NAME` (`-Name NAME`). Each
+  library has its own folder, registry, database, room and sign-in entry (`benedict-room-NAME`,
+  `library.benedict.room.NAME`, `BenedictRoom-NAME`), and its settings go to `~/.config/benedict/NAME.env`
+  (`PREFIX\NAME.env.ps1`). The account's libraries are listed in `~/.config/benedict/libraries`
+  (`%LOCALAPPDATA%\benedict\libraries`); `--uninstall` removes one library's settings and the programs only with the
+  last one. `benedict add` says that it adds a collection inside the same library (same database, room and boundary).
+- A library several people or agents use (`--shared`, `-Shared`, `LIBRARY_SHARED=1`) runs its room and gate inside
+  the operating system's sandbox without administrator rights: bubblewrap on Linux, `sandbox-exec` on macOS, a
+  low-integrity token in a job object on Windows. Inside, only the library's own folder (and its room socket) can be
+  written and the account's other libraries are hidden. `benedict sandbox [--write DIR]... -- PROGRAM` runs a guest's
+  agent the same way. When the sandbox cannot be set up, the installer and the room stop and say why.
+- Gate passes: a gate answers only a request that shows a pass (`"token"`) the owner issued with
+  `benedict gate pass add NAME`; `gate pass list` and `gate pass remove NAME` show and take back passes. The library
+  keeps only each pass's SHA-256. A gate registry row carries its pass in `"token"`.
+
+### Fixed
+
+- A library in a deep folder starts its room: a Unix socket path longer than about a hundred bytes is reached through
+  a short name in the user's runtime folder (`$XDG_RUNTIME_DIR/benedict` or `/tmp/benedict-UID`, owner only), so the
+  installers no longer refuse a long library folder.
+- After a one-line install `save` works: the installers set `LIBRARY_DB` (before, `save` said to configure a
+  database), and a zsh login (the macOS default) finds `benedict`. `bin/install-project --help` prints its usage.
+- The `bin/install-project` summary gives the indexing time ("Indexed N documents in Ns") and the whole installation
+  time ("Installed in Ns") separately; before, the indexing line showed the whole installation time. The Docker setup
+  guide says how to remove an installation, step by step.
+- On Windows, paths that Benedict resolves (registry, wiki, import sources) no longer carry the `\\?\` prefix.
+- A UTF-8 byte order mark at the start of a page or shelf text (Windows PowerShell 5.1 and Notepad write one) is not
+  part of the text: the first heading is the title again, and search and `read` do not show the mark. `read` still
+  reports the SHA-256 of the file as stored.
+
+### Changed
+
+- A gate refuses every request until its owner issues a pass. After upgrading, issue one per caller
+  (`benedict gate pass add NAME`, in Docker `docker exec PROJECT-room-1 benedict gate pass add NAME`) and put it in
+  the caller's gate row as `"token"`.
+- On Windows, `backup snapshot` and `backup restore` say they are not available yet (they need GNU tar and
+  coreutils timeout) instead of failing midway.
+- On Windows a deployment's command line (`LIBRARY_WEB_CMD`, `LIBRARY_SIDE_CMD`, `LIBRARY_WEB_SEARCH_CMD`) runs
+  without `sh`: Benedict splits it into words itself and starts the program directly, found on PATH before System32.
+  A line that starts `cmd` or `powershell` without `-File` is refused, because they would read the search words as
+  commands. Unix still runs it through `sh`.
+
+### Removed
+
+- `benedict` no longer starts the Python compatibility adapter. A `librarian` option that only the Python room host
+  understood, or a registry row with fields outside the native set (`wiki_root`, `shelf_root`, `central`, `name`,
+  `status`, `reads`, `dirs`, `cards`, `gate`, `sections`, `terms`, `tools`, `maxd`), now ends with an error that
+  names the option or the fields instead of running `bin/*.py`.
+- `benedict` saves and filings no longer run `bin/room_sync.py` when `LIBRARY_ROOM_HOME` is set; they re-index the
+  library only.
+- The Python files are gone: `bin/*.py` (library, librarian, room, room_sync, mail, task, read, embed_sync, evaluate,
+  gate, import_source, publish_skills, registry_export, report, save_query, wiki_backup, common), `library_local.py`,
+  `skill_publish.py`, `rooms/` and `runtime/` (the Python room host, its hybrid search and embedding client). Their
+  work is done by `benedict` commands: `init`, `add`, `index`, `search`, `read`, `save`, `file`, `work`, `room`,
+  `librarian`, `evaluate`, `import`, `web-source`, `backup`. What only the Python room host had (code execution in
+  rooms, named room variables and their `clean`/`copies`/`mail_reap`/`restart` choices, rank learning from
+  `.wiki-pending`, the PostgreSQL vector table, `gate.py`, `registry_export.py`, `report.py`) is not carried over.
+- A receipt (`web-source`, an installation decision) is filed by `benedict` itself also when `LIBRARY_EMBED_URL` or a
+  `.wiki-pending` folder is set; it no longer goes through `bin/library.py save`. Its vectors come from the next
+  librarian cycle.
+- The Docker image is based on `debian:trixie-slim` instead of `python:3.11-slim` and has no Python; the `vector`
+  target is the same image and stays for installations that name it. The `native/` tokenizer (loaded by the Python
+  rooms), the Python compatibility test suite (`verification/compat`), `docs/python-compat.md` and the SQL files
+  used only by the Python tools (`registry.sql`, `journal.sql`, `embeddings.sql`) are removed.
+- `verify-library-handoff` takes the `benedict` program instead of a checkout: `verify-library-handoff BENEDICT
+  REGISTRY`.
+
+## [0.3.6] - 2026-12-03
+
+### Added
+
+- A search hit carries `distance`, one minus the cosine of its nearest part to the question, when its library has
+  vectors; the text output shows it beside the hit.
+- An optional `maxd` on the central registry row limits the near hits of the libraries it reads to that vector
+  distance. A library with nothing within it says so (`nothing near (within distance …)`); a hit whose library
+  measured no distance stays.
+
+## [0.3.5] - 2026-12-03
+
+### Changed
+
+- Agents in other containers use the `benedict` program as the gate's client, with a registry that names only the
+  gate (`docs/gate.md`). The separate Python `bin/library-client` is removed; `search --text` gives readable lines
+  without a JSON tool in the container.
+
+### Fixed
+
+- A reader that closes standard output early (`| head`, a missing command in a pipe) no longer makes `benedict`
+  stop with a panic message; the rest of the output is dropped and the command ends quietly.
+
+## [0.3.4] - 2026-12-02
+
+### Changed
+
+- Earlier entries describe only what this repository contains.
+
+## [0.3.3] - 2026-12-02
+
+### Fixed
+
+- A document's title in the index is its first level-one heading outside code blocks, otherwise its front matter
+  title. A page without a heading took the first `# ` line anywhere as its title, so a comment in a shell example
+  became the title, and the catalog ranked such pages by words that do not describe them. The next index writes again
+  every page whose title now reads differently, without embedding it again.
+
+## [0.3.2] - 2026-12-02
+
+### Changed
+
+- Search's lines inside the hits also show, for each of the first three hits, up to six lines of its part nearest the
+  question in meaning (the same 1,000-character parts the librarian embeds). Lines chosen by shared words missed an
+  answer worded unlike the question. On a 16-question answer set over a 238-document library, answers that held every
+  key phrase went from 6 to 8 in one run of each; a document with only an imported whole-document vector shows no
+  such lines.
+
+## [0.3.1] - 2026-12-02
+
+Includes every change of the public 0.3.0 release below.
+
+### Added
+
+- A release workflow: pushing a `vX.Y.Z` tag that matches the crate versions publishes the library image
+  (`ghcr.io/benedict-library/benedict:X.Y.Z` and `:X.Y.Z-vector`, amd64 and arm64) and attaches the `benedict` and
+  `courier` programs for Linux (x86_64, arm64) and macOS (arm64, x86_64) with a `SHA256SUMS` file. Windows programs
+  follow once the room service runs without Unix sockets.
+- `bin/install-project` in a checkout at a release tag with no local changes uses that release's image instead of
+  compiling (`BENEDICT_RELEASE_IMAGE` names another registry). The summary and the `done` event say where the image
+  came from; when the release image cannot be fetched the installer builds and says so.
+
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
@@ -23,6 +171,609 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Shelf indexing handles decomposed filenames and reports unreadable entries.
 - A new work record can initialize its evidence database on first use.
 - Backups leave nested Git repositories to their own history, and upgrades preserve supported local additions.
+
+## [0.2.38] - 2026-12-01
+
+### Added
+
+- The librarian's scheduled cycle can list link candidates (`steps.links`): for each of the most recently changed wiki
+  pages, the pages a search for its title finds that it does not name yet. `LIBRARY_LINK_CANDIDATES` is how many
+  pages a cycle looks at (none by default). The librarian edits nothing.
+
+## [0.2.37] - 2026-12-01
+
+### Added
+
+- The web step and the side step say how long they took (`seconds`), and the text output of `search --web` shows it.
+
+## [0.2.36] - 2026-12-01
+
+### Added
+
+- A search also shows the lines inside its hits that are nearest the question in words (`lines`: path, line, text;
+  five at most), so the place inside a long document is found without reading it whole. A Korean word is matched
+  by its two-syllable pieces, because it carries endings.
+
+## [0.2.35] - 2026-11-30
+
+### Added
+
+- A long shelf original can also be indexed passage by passage, so a question finds the place inside it:
+  `LIBRARY_SHELF_PASSAGES` is a pattern of the shelf paths to split (none by default). A passage is the document
+  `shelf:<path>#L<first>-<last>`; its hit names the original and the lines, `read` returns those lines, and a
+  search shows at most two passages of one original.
+
+## [0.2.34] - 2026-11-30
+
+### Changed
+
+- The answer named by a corrected answer's `corrected_by:` now scores at least what the corrected answer scored, so
+  the correction shows where the wrong answer was. Its hit line names the answer it corrects (`corrects:` in its
+  front matter). A corrected answer raises its sources from its lowered score (#72).
+
+## [0.2.33] - 2026-11-30
+
+### Added
+
+- A filed answer can say what it is: `status:` in its front matter (a decision, a proposal, an experiment's result)
+  shows on its search hit line and as `status` in the JSON hit (#76).
+- A filed answer that a later answer corrected names that answer with `corrected_by:` in its front matter. Its hit line
+  says so, and it keeps half of its score: it ranks below the answer that corrects it and stays findable (#72).
+
+## [0.2.32] - 2026-11-30
+
+### Added
+
+- `benedict search` says when the inside evidence looks thin (no hits, or fewer than half of the question's words in the
+  top three hits) and gives the `web-source` step on the last line as a hint; nothing leaves the library by itself (#46).
+
+## [0.2.31] - 2026-11-30
+
+### Fixed
+
+- `work open` on a library whose evidence database does not exist yet creates it instead of failing with
+  "open evidence database" (#102).
+
+### Added
+
+- `benedict search` lists under `tools` what the library already has for the question's work, from a JSON file the
+  registry row names (`tools`: entries with `name`, `does`, `where` and `words`), matched by the tool's name or
+  words in the question (#48).
+- `benedict work list` shows the latest ten reading-room work records with their questions, so a session finds work
+  it does not know the ID of (#84).
+- `work open` returns `earlier_work`: earlier attempts at the same task (the same question, then questions
+  sharing two words; newest first, at most three) with the judgments, sources and observations noted on each,
+  so a restarted task starts from the previous corrections rather than a bare title in `recent_work` (#55).
+
+## [0.2.30] - 2026-11-30
+
+### Fixed
+
+- Korean shelf filenames stored decomposed (as macOS and some network stores keep them) are indexed in
+  composed form, and `read shelf:<path>` finds them by the composed name (#18). An original or folder the
+  index cannot open is skipped and counted instead of stopping the whole index; when a skipped name contains
+  `?`, the message says to mount the network share with `iocharset=utf8`.
+### Added
+
+- `benedict search` shows today's pages (`sections.today`) and the terms in the question (`terms`) from the registry
+  alone, without a side command; section choices it does not show are named under `unused` (#66).
+- With records on, a search lists the meeting room's tasks that share the question's words under `tasks`;
+  `"sections": {"tasks": false}` turns it off (#65).
+- A session (`--session ID` or `LIBRARY_SESSION`) is not shown the same side line twice; `seen` counts the lines left
+  out and `--all` shows them (#67).
+- The side command reads the question's vector the search made on its standard input, so it need not embed the
+  question again (#64).
+### Changed
+
+- A filed answer (`queries/`) among the hits brings the documents its sources heading names: each scores at least
+  0.7 of the answer's score, so the original an answer was made from ranks near it even when it holds none of the
+  question's words. A source named by file name alone is found when only one document has that name. Simulated on
+  the 33-question crew answer set: answers in the top three 30 to 32.
+- A filed answer's hit says `"filed": true`, and a document raised by an answer says `cited_by`; the text output
+  marks both, so an agent tells what an agent wrote down from an original.
+
+## [0.2.29] - 2026-11-30
+
+### Fixed
+
+- The installer's summary reads the restart policy of the running room. A profile without its own policy was
+  reported as "start it yourself" while the room restarts by itself (#90).
+
+## [0.2.28] - 2026-11-30
+
+### Fixed
+
+- `room ping` answers ready only once every library's first index is loaded, so a passing health check means
+  searches are answered (#63). The room's health check waits up to 15 minutes for that (`start_period`), and the
+  librarian, which waits for a healthy room, no longer reads the wiki while the room loads its index.
+- The vector step leaves a document the embedding server does not answer in time and goes on with the next; two
+  such documents in a row end the step as before. The step names what it left and why
+  (`left`: `cut`, `unreadable`, `not_tried` and the first ten paths) (#70).
+- A shelf original with the same text as a wiki page is indexed once, as the wiki page (#71).
+- A folder or page removed while the wiki is indexed is left out instead of failing the index, and other read
+  errors there name the path. An error without a path stopped the first approval of a folder import.
+
+## [0.2.27] - 2026-11-30
+
+### Fixed
+
+- The search room loads one index at a time. A load in progress was given up and started again each time the
+  librarian wrote a new version, so on a slow disk the room answered "still loading" for as long as the librarian
+  kept writing (more than fourteen minutes after one restart), and each load left behind went on reading. A running
+  load now finishes and answers; the newer version loads after it.
+
+## [0.2.26] - 2026-11-30
+
+### Added
+
+- The librarian looks at the wiki folders while it waits (`LIBRARY_WATCH_SECONDS`, default 30, 0 off). A page
+  added, removed or renamed by another tool starts a cycle within that time instead of after the schedule.
+- `librarian --request` asks the room's librarian for a cycle now, for tools that write pages and want them found
+  at once.
+- A cycle that a request or a wiki change starts brings the index and vectors up to date and stops there; its row
+  names the `trigger`. The golden questions, the JSON index check, transcripts and backup wait for the schedule.
+
+## [0.2.25] - 2026-11-30
+
+### Added
+
+- The librarian reads shelf originals that are not text (PDF, HWP, office documents, slides, archives) with the readers and indexes their text as `shelf:<path>` documents: `LIBRARY_SHELF_READ` names the extensions, `LIBRARY_SHELF_READ_SECONDS` the time per cycle, `LIBRARY_SHELF_READ_PAGES` the pages per original, `LIBRARY_SHELF_PRIVATE` the paths found by name only.
+
+### Fixed
+
+- The librarian's vector step waits long enough for a whole batch of another library that shares the embedding server. A small request queued behind such a batch was cut twice and the step failed for the cycle.
+- A shelf original whose reader never answers no longer stops the librarian. One file inside an archive held a
+  cycle for more than half an hour. Each reading now waits as long as the library's own reading records predict
+  (median seconds per page times twice the slowest ratio, wider while there are few records, the same rule as the
+  embedding step); a reading past that is stopped as READ_TIMEOUT, recorded at its wait as a lower bound so the next
+  wait is longer, read once more with that longer wait (as the embedding step does), and only then
+  left as failed while the next original goes on.
+
+## [0.2.24] - 2026-11-30
+
+### Added
+
+- `import wiki --to DIR FOLDER` imports a folder of Markdown pages at their paths under DIR with one approval
+  and one index rebuild.
+
+## [0.2.23] - 2026-11-30
+
+### Added
+
+- `import wiki --to WIKI_PAGE.md` places an imported page at its own path inside the wiki instead of `imports/`, and
+  `--replace` replaces a differing page only when it is the exact version shown in the approved preview. The replaced
+  version is kept under the library state folder.
+
+## [0.2.22] - 2026-11-30
+
+### Fixed
+
+- `backup snapshot` leaves a folder that is its own Git repository to that repository instead of refusing its
+  Markdown as an ignored document.
+
+## [0.2.21] - 2026-11-30
+
+### Fixed
+
+- `backup snapshot` works on a wiki mounted from the host and owned by another account than the container's: git refused it
+  as a dubious repository.
+
+## [0.2.20] - 2026-11-30
+
+### Added
+
+- `search --text` and `read --text` print the result as lines a person or an agent reads: the hits, catalog rows, side
+  sections and each library read through a gate under its own heading. `LIBRARY_LANG=ko` gives Korean headings.
+
+## [0.2.19] - 2026-11-30
+
+### Changed
+
+- A central search asks the libraries behind gates while it searches itself, not after. With six such libraries on a
+  four-core host the whole search took 4.1 to 8.5 seconds after its own hits and 1.4 to 2.7 seconds alongside them.
+
+## [0.2.18] - 2026-11-30
+
+### Changed
+
+- A central search asks the libraries it reads through gates at the same time, so it waits for the slowest one instead
+  of all of them in turn. Two gates that each answered after 1.5 seconds took 3.2 seconds in turn and 1.7 together.
+
+## [0.2.17] - 2026-11-30
+
+### Added
+
+- A central library reads a library that runs in another container through that library's gate: a registry row
+  with `"gate": "HOST:PORT"` and no `wiki_root`, listed in `reads`, adds its top hits under `near`, and `search` and
+  `read` with `--library` go to the gate (docs/gate.md, step 4).
+### Changed
+
+- The web step is Rust: `benedict web KEY QUESTION` (or `--library KEY QUESTION`) replaces `bin/web.py`, so
+  `LIBRARY_WEB_CMD="benedict web"` is the whole setting. It does what `bin/web.py` did — refuses a private-looking
+  question before anything leaves, asks `LIBRARY_WEB_SEARCH_CMD`, reuses today's answer to the same question, keeps up to
+  eight distinct originals with the public-only fetch, writes one line per search to the day's record and files the
+  answer — with the same exit codes. Originals go to the library's `<wiki_root>/.web-shelf`, the shelf `web-source`
+  already uses, and the answer to its filing page.
+
+### Removed
+
+- `bin/web.py`. Its `web_shelf`, `web_save_cmd` and `web_block` options were read from a database registry through
+  `psql`; a native registry row has no such fields, so nothing in a native install used them.
+
+## [0.2.16] - 2026-11-29
+
+### Changed
+
+- `benedict web-source` fetches the original in Rust (`core/src/web_fetch.rs`) instead of running `bin/web.py
+  --agent-fetch`. The rules are the same: the question and the URL are checked against the built-in outbound rules
+  and the library's `save_block` and `web_block`; only public addresses are opened, and the connection is pinned to
+  the addresses that were checked, so a second name lookup cannot point it inside; redirects are followed one at a
+  time and each target is checked again; an HTML page gets a text-only reading copy in its declared charset.
+  The same public page fetched by both gave the same SHA-256.
+
+## [0.2.15] - 2026-11-29
+
+### Changed
+
+- The catalog rows of a library with `cards` are ranked like its hits when it has vectors: the word order of the
+  card pages is fused with their order by meaning. Of 33 spoken questions about a skill, in a library of 881 card pages, that
+  skill was among the three rows for 20 by words alone and for 26 fused.
+
+## [0.2.14] - 2026-11-29
+
+### Fixed
+
+- The `cards` list of a library row. The documentation offered it, but the registry check refused a row that had
+  it. It is accepted now and limits the catalog rows of a search to the pages under its path prefixes, so a library
+  can show its catalog records (such as skills) beside the hits instead of any three documents.
+
+## [0.2.13] - 2026-11-28
+
+### Added
+
+- A side step for search. With `LIBRARY_SIDE_CMD` set, every `benedict search` runs that command line beside the
+  search, with the library key and the search terms as its last two arguments, and puts its exit code and output
+  under `side`. A deployment uses it to show its own material beside the hits: today's pages, meeting-room
+  variables, decision records, glossary terms. It starts before the search and is stopped after
+  `LIBRARY_SIDE_TIMEOUT` seconds (default 2), so a slow or failing one never holds or fails the hits.
+
+## [0.2.12] - 2026-11-28
+
+### Removed
+
+- The second embedding request of 0.2.11. When the server stalled it stalled every request, so the second one
+  waited as well: of 198 searches 5 fell back to words alone with it, as many as without it. A query whose
+  embedding does not arrive within two seconds falls back to words alone, as before 0.2.11.
+
+## [0.2.11] - 2026-11-28
+
+### Fixed
+
+- A search query whose embedding request stalls is answered by a second request sent beside it after half a
+  second, and the first answer is used. Before, such a query waited two seconds and then fell back to words
+  alone. Over 400 queries in a row against one server, 5 requests took 3.4 to 3.7 s while a request sent right
+  after each answered in 40 ms.
+
+## [0.2.10] - 2026-11-27
+
+### Fixed
+
+- A search no longer fails when a shelf original among its hits changed after the index was built. The hit stays
+  with `changed` and its text now, the result lists such hits under `stale`, and the search asks the librarian
+  for a cycle, which runs at once instead of at the next interval and does not use up a planned cycle. Before, one
+  changed original ended every search that reached it until the next daily cycle.
+
+## [0.2.9] - 2026-11-27
+
+### Added
+
+- A search hit that is a filed answer carries `sources`: the documents the answer named with `save --refs`. The
+  ranking stays as it is, and an agent sees the documents behind the answer without a second search. On a
+  33-question answer set the answer was among the top three hits for 30 questions, and among the top three hits
+  and their sources for 32.
+
+## [0.2.8] - 2026-11-27
+
+### Changed
+
+- Hybrid search fuses the word and vector rankings with k = 3 instead of 60. With 60 a document that one ranking
+  put first fell below documents both rankings put in the middle. On a 33-question answer set over 19,570
+  documents the answers in the top three rose from 28 to 30 and the mean reciprocal rank from 0.833 to 0.889.
+
+## [0.2.7] - 2026-11-26
+
+### Changed
+
+- `search --top N` and `evaluate --k N` take any number from 1: the earlier upper limit of 100 had no measured
+  reason, and an agent that pulls candidate documents to work through them needs more. A shelf name has no length
+  limit of its own either.
+### Fixed
+
+- `read shelf:… --pages` answered only "kordoc could not read this original" and dropped kordoc's reason. The
+  reason now follows that sentence (or how the reader ended, when it was stopped), for example `ZIP_BOMB` when a slide deck's parts unzip to more than kordoc's
+  limit.
+- Large slide decks (PPTX whose pictures unzip to more than 100 MB) could not be read at all. Their slide text is now
+  read without the pictures, and the pictures are read separately.
+- OCR never ran in the image: the readers were installed without sharp, which kordoc needs for pictures, and without
+  the OCR models. Both are in the image now and OCR runs without a network.
+
+### Added
+
+- The text in the pictures of a slide deck: `read --pages` on a PPTX also reads, with OCR, each picture on the
+  requested slides (30 KB and up, at most 24 a call; `BENEDICT_PICTURE_MIN_BYTES`, `BENEDICT_PICTURE_MAX`) and adds it
+  under "Pictures on slide N (OCR)". Pictures are shrunk to 2000 pixels a side first (BENEDICT_PICTURE_MAX_SIDE), so a
+  full-size photo fits a small library container. The readers run through `readers/read.mjs` (`BENEDICT_READER`).
+
+## [0.2.6] - 2026-11-26
+
+### Fixed
+
+- An upgrade stopped at indexing with "entities/skill_benedict-library.md was edited after installation" on a library
+  whose page nobody had edited: the page the release before 0.2.5 wrote was missing from the list of earlier pages, so
+  it was taken for an edited one. It is in the list now, and a test fails when the bundled page changes without its old
+  hash moving to that list.
+- `verification/handoff` now names the same version as the other crates (0.2.5 left it at 0.2.4).
+
+## [0.2.5] - 2026-11-26
+
+### Added
+
+- A search shows the versions of one document once. A page that is one version of several (a final, a later final, a
+  copy with a date) names its family in its front matter: `family_latest` is the path of the latest version and
+  `family_size` how many versions there are; whoever groups the versions writes these. The hit is the latest version,
+  with `versions` and the `other_versions` the search saw; every version can still be read. Pages without these keys
+  are found as before.
+
+## [0.2.4] - 2026-11-26
+
+### Added
+
+- A library can read more than one shelf, and a shelf can be added to or removed from an installed project without a new
+  project folder: `bin/install-project --shelf-add NAME=DIR`, `--shelf-add-volume NAME=VOLUME[:SUBPATH]` and
+  `--shelf-remove NAME`, each as often as needed, at installation or later. Each named shelf is read-only at
+  `/shelf/NAME`, so an original is `shelf:NAME/PATH` in `read` and in search results, and a path stays the same when
+  another shelf is added. The wiki, the database and the vectors of other documents stay; the library restarts and
+  indexes what came or went. One unnamed shelf (`--shelf DIR`, `--shelf-volume NAME`) keeps working as it is; to put
+  named shelves beside it, give it up with `--shelf-remove unnamed` and add it again by name. `install.md` asks the
+  installing agent to list every place the originals live.
+
+## [0.2.3] - 2026-11-26
+
+### Added
+
+- `import vectors --model NAME FILE|-` keeps document vectors another system already computed instead of computing
+  them again. The file is JSON Lines, one page a line (`path`, `hash`: the SHA-256 of the file the vector came from,
+  `vector`); a vector is kept only when its hash is the current file's, and the librarian embeds the pages that are
+  left. Vectors from a model other than the library's are refused, and a vector of another length stops the import
+  with nothing kept. `install.md` has a new step 3: the installing agent looks for existing vectors, an embedding
+  server and a GPU before asking, keeps a user's own model when they have one, and falls back to the default without
+  a question when they have none. [docs/embedding.md](docs/embedding.md) says what a server for another model must do.
+
+## [0.2.2] - 2026-11-26
+
+### Fixed
+
+- With semantic search on (`LIBRARY_EMBED_URL`) or a `.wiki-pending` folder in the wiki, `save` went to the
+  compatibility writer, which wrote a wiki page at once, and `file --id` refused with `this registry requires its
+  policy-aware filing adapter`. Such a library could not keep records first and file them later as the method says.
+  Both now work as in any other library: `save` keeps one record, and `file --id` (also `--as concept`) files it.
+  Neither contacts the embedding server.
+
+## [0.2.1] - 2026-11-26
+
+### Added
+
+- `search` lists earlier saved answers under `asked` when records are kept: up to three `save` records from the same
+  library, the same question first (`same: true`, ignoring spacing and letter case), then answers sharing at least two
+  words with the question or search words. They sit beside the ranked `hits` instead of among them. In a random test of
+  100 questions against a wiki of about 22,000 pages where answers had been written as wiki pages, those pages took 6.8
+  of the first ten places; the original source was in the first ten for 43 questions with them and 56 with the originals
+  ranked alone and earlier answers shown beside them, while the share reaching the source through either stayed the
+  same (72 and 71).
+
+- The shelf can be network storage. `setup` and `install-project` accept `--shelf-volume NAME` (a Docker volume the user
+  created, for example an SMB or NFS share through the local driver) and `--shelf-subpath DIR` for one folder inside it;
+  the profile mounts it read-only as an external volume. A host share mounted on macOS or Windows may not reach Docker's
+  virtual machine, while such a volume mounts the share inside it. `install.md` now has the installing agent find where
+  the originals live and check that a container can read them before it picks the shelf.
+
+### Changed
+
+- The Docker installation handoff check runs as its own job beside the test
+  matrix instead of after the Rust steps on Linux. Measured twice each: a run took 2m50s and 3m24s instead of 6m04s and
+  6m56s. Caching Rust builds as well did not shorten it further (3m12s, 4m23s) and is not added.
+- An embedding request from the librarian no longer has a fixed 60-second limit, which cut every batch on a slow
+  machine (16 parts took over 60 s on a shared four-core virtual machine) so documents never got vectors. The wait is
+  now predicted from the library's own records (`benedict_embed_pace`): twice the slowest recorded time per part,
+  wider while there are few records. A cut request is recorded as a lower bound and sent once more with the longer
+  wait; the vector step reports `cut`.
+- A batch embedding request may also take its predicted wait to connect, instead of two seconds, and a connection
+  that times out counts as cut and is sent once more. A virtual machine's network stalled a connection for over two
+  seconds after a few hundred requests in a row while the server was healthy, which ended the step each time.
+
+### Fixed
+
+- `index` stopped with `Permission denied` when the library's account could not open one wiki page (for example a
+  page saved with owner-only access in a wiki that another program also writes), so nothing was indexed. Such pages
+  are now left out and named under `unreadable` in the result (`count` and the first ten paths) while the rest is
+  indexed; the librarian's index step carries the same report. Found on a wiki of about 22,000 pages where 358 were
+  closed to the account.
+- A mobile number written with both the country code and the trunk 0 (`+82 010-1234-5678`) or followed by a space
+  and another number (`010-1234-5678 9시`) was not masked, because the extra digits were read as part of it. Trailing
+  space-separated groups are dropped only when the rest is a number that is masked. Found in real agent transcripts
+  (30 and 27 numbers left).
+- A mobile number with markdown bold right before or after it (`**010-1234-5678**`, common in model answers) was
+  not masked, because the stars counted as part of the number. Stars stay part of a number only when they continue
+  its digits, as in an already masked `010****5678`. Found in a real agent transcript.
+- A title on its own before `님` (부장님, 사장님, 차장님) was masked as a person's name, because the title starts with a
+  common surname; in one transcript this was 2,619 of 3,150 masked names. Titles are kept now.
+- A number or address right after an escape written out as text (`\n`, `\t`, `\r` in code, logs or JSON inside
+  a string) was not masked, because the escape letter counted as part of it.
+
+### Added
+
+- `benedict mask [--jsonl] [FILE]` masks personal data in a text or JSON Lines file (or standard input) with the same
+  rules as search and read results, so agent transcripts and logs can be kept or analysed without it. JSON Lines are
+  masked string by string: keys, their order and every other value stay as written, and every line still parses. A
+  summary of the lines and the masked kinds goes to standard error. On a 67 MB transcript (11,698 lines) it took 1.1 s
+  and 24 MB of memory.
+- `benedict gate --listen HOST:PORT` lets agents in other containers search and read a library without
+  Docker access: one JSON line per connection, `search` and `read` with `--top`, `--pages`, `--question` and
+  `--library` only, masked and recorded as on the command line. The room service opens it inside the library's
+  own container when `LIBRARY_GATE` names an address, so a library stays one container; a gate that cannot open
+  tries again while the room keeps serving. `bin/library-client` is a standard-library client. See `docs/gate.md`.
+- `docs/embedding.md` (and `docs/embedding.ko.md`) explains what semantic search adds and costs, the four choices
+  (off, the embedder container, a server on the host, a server elsewhere), measured speed of the container against a
+  host server on a Mac, how containers reach the host for each Docker, and `launchd` and `systemd` examples. The
+  installer summary names `--embed-url`, and on macOS with the embedder container it points to that page.
+- `install-project` records the image that indexed a project in `.benedict/indexed-image`. A later run with the
+  same image (for example `--semantic on|off` or `--embed-url`) keeps the index instead of indexing the whole wiki
+  again; a new image indexes again as before.
+- `setup` and `install-project` accept `--embed-url http://HOST:PORT` (and `--embed-model NAME`) to use an
+  embedding server that already runs instead of starting the `embedder` service. `install-project --image IMAGE`
+  uses an image built on another machine and loaded with `docker load`, so a small server does not compile.
+- Semantic search for SQLite installations. The librarian embeds changed documents through a local embedding
+  server (`LIBRARY_EMBED_URL`, `LIBRARY_EMBED_MODEL`) and stores the vectors in the database; the search room fuses
+  word and vector rankings with reciprocal rank fusion. Results carry `engine` and `semantic.status`; a server
+  that does not answer leaves the word results and exit status 1. Golden-set evaluation records the engine that
+  answered. The `semantic` compose profile adds an `embedder` service (llama.cpp server, pinned by digest) and the
+  `library_models` volume. `install-project` turns it on when the library and the 2 GiB embedding server fit in two
+  thirds of Docker's memory, downloads EmbeddingGemma 2 at a pinned revision and checks its SHA-256, and shows the
+  choice in its summary; `--semantic on|off` sets it at installation or later.
+- `read` and `search` mask personal data before a result is recorded or printed, on the native path and
+  through the compatibility adapter. Korean resident and foreign registration numbers keep the birth date
+  and one digit (`900101-1******`), mobile numbers keep the first and last groups (`010-****-5678`),
+  sole-proprietor business numbers keep three leading and two trailing digits, card, account, passport and
+  driver licence numbers and personal e-mail become labels, and a person's name next to a title or label
+  keeps its first and last syllable (`홍*동`). Corporate business numbers, landlines and role mailboxes such
+  as `info@` stay. Source fields (`path`, `library`, `sha256`) are not changed, so the original can still be
+  opened. A result that masked anything carries `"redacted": N`.
+- `read shelf:PATH --pages 3-5` converts up to five pages of a non-text original (PDF, HWP, HWPX, DOCX,
+  XLSX, image) to Markdown with [kordoc](https://github.com/chrisryugj/kordoc); pages without a text layer
+  are read with kordoc's built-in OCR. Without `--pages` the result describes the original and says how to
+  read part of it. The image pins kordoc and its parts in `readers/package-lock.json` and copies the Node
+  24 LTS binary from the pinned `node` image.
+- `benedict room append` keeps room conversation as it happens. The room service writes each event to
+  `/data/shelf/transcripts/YYMMDD/LIBRARY-ROOM.jsonl` first, then to that room's memory, and returns its file and
+  line. A repeated request ID from today or yesterday returns the earlier line. Without the room service the event
+  is refused (`room service not running`); a transcript write failure refuses the event.
+- Each room has its own memory window. Together they use half of the container's memory limit (half of 512 MiB
+  when the limit cannot be read), and a full room drops its oldest events first. An event larger than its share
+  keeps an excerpt and its transcript line. `room ping` reports each room's use and dropped count.
+- Meeting tasks, replies, dispatches, `room open` and `room responses` also leave their originals in the transcript
+  and need the room service.
+- `save --session ID --turns DAY/FILE:A-B` (or `DAY/FILE:A..DAY/FILE:B` across midnight) links a record to its
+  transcript lines. Records gain `session`, `turns`, `at`, `kind` and `filed_at`; older rows keep empty values.
+- `install-project --transcript-days N|keep` (default keep) sets how long transcripts stay; the summary shows it.
+- The librarian removes transcript days past `LIBRARY_TRANSCRIPT_DAYS`, counts saved records not yet filed and
+  reads `golden/LIBRARY.jsonl` by default. A missing golden file is `not_configured`; a bad line is `invalid` with
+  its line number. Neither stops the cycle.
+
+- The search room. The librarian and `benedict index` write each library's index to the database: a catalog
+  record per document (title, summary and hash, without the text), word counts and lengths, and one version row
+  (`benedict_catalog`, `benedict_terms`, `benedict_lengths`, `benedict_index_state`; the same tables in SQLite and
+  PostgreSQL). Only changed documents are written again, in one transaction. The room service loads the index into
+  memory and answers `benedict search`, with the same ranking as before; while a new version loads it answers from
+  the old one. Results add up to three catalog records under `catalog`; `hits` are unchanged. The librarian's
+  index step reports the catalog count, distinct words and seconds. Measured on a wiki of 42,000 files
+  (31,162 documents): the first index took 71 seconds within 1 GiB (peak 0.82 GB with the page cache), an index
+  with nothing changed 13 seconds, the room loaded the index in about 12 seconds and held 0.2 GB, and a search
+  answered in about 0.1 second, where reading the JSON index took 8 to 9 seconds.
+- The default memory limit is 1 GiB per container (was 512 MiB); `--memory` changes it.
+- The first librarian run after an upgrade compares five questions on the earlier JSON index file and the
+  database, over the pages both hold the same: pages added, removed or changed since the file was written (such
+  as the bundled skill page an upgrade replaces) are left out of both and counted in `changed_since_json`. It
+  removes the file when they agree; otherwise the file stays and `index_mismatch` lists the questions.
+
+- Setup asks whether the library starts again when the host restarts (`--autostart on|off`). `on`, the
+  recommended answer and the example start's default, gives the room and librarian containers
+  `restart: unless-stopped`; `off` sets `restart: "no"` for a trial library. `compose.yaml` uses
+  `${LIBRARY_RESTART:-unless-stopped}` for both services, so an installed project without the answer starts
+  again with the host after `docker compose up -d`. Before, the room container had no restart policy, so it
+  did not come back after a host restart.
+
+### Changed
+
+- `save` keeps one database record (`kind: record`) and no longer writes a wiki page. `file --id` writes the filing,
+  adds one golden line per question with wiki sources (another wiki source for the same question extends that line)
+  and sets `filed_at`. Running it again fills only what is missing.
+- The compose librarian no longer uses the example golden file. The example start copies it to
+  `golden/main.jsonl` when that file does not exist yet; other libraries grow their own from filed answers.
+- Search goes through the search room. Without the room service it fails with `search room not running`, and a
+  library without an index fails with `run index or librarian`; search no longer reads a JSON index file or the
+  wiki files. Without `LIBRARY_DB` the SQLite database sits beside `library.json`. The Python compatibility
+  commands use the Rust search only when `LIBRARY_ROOM_SOCKET` is set and otherwise search their own index.
+- An upgrade replaces the bundled skill page (`entities/skill_benedict-library.md`) when it is the page an
+  earlier version wrote. An edited page stops the installer with a message that says how to keep it.
+- `install-project` asks only where the library starts. For your own wiki it uses SQLite without a
+  shelf, starts the librarian, turns autostart on and sets the memory limit from the wiki size with
+  `setup --recommend-memory` (1 GiB per container up to about 50,000 pages, 1 GiB more for each further
+  50,000; at most two thirds of Docker's memory). If initial indexing still runs out of memory, the installer doubles the
+  limit and tries again. A summary shows every choice and the option that changes it.
+- `install-project` checks that the library (UID 10001) can write the wiki. In a terminal it asks once
+  before granting that UID access with `setfacl`; otherwise it stops with the exact command.
+- `install-project` prints one line per step with a running clock and keeps Docker's output in
+  `.benedict/install.log`; a failure shows its reason and the log path. `--progress json` prints one JSON
+  event per step instead. `install.md` is the guide for installing agents.
+- `install.md` tells installing agents how to upgrade an installed library: `git pull`, then
+  `bin/install-project PROJECT` again. The upgrade was described only at the end of the README.
+
+- The project entry point (`.benedict/library`) sends each command into the running room container with
+  `docker exec` instead of starting a new container for every command. A search no longer waits for a
+  container to start. To upgrade an installed project, delete its `.benedict/library` and run
+  `bin/install-project` again with the same workspace.
+- Search is one command, `benedict search`. Without `--library` it also returns, under `near`, the top hits of
+  each library the central library `reads`, or that library's error. `--web` runs the deployment's
+  `LIBRARY_WEB_CMD` with the library key and search terms after the inside results and puts its output under
+  `web`; without it nothing leaves the library. The Python `bin/search.py` and its room code
+  `rooms/room_query.py` are removed, and room-side search (side sections, box libraries, vector hits) is not
+  carried over. `bin/common.py` keeps the settings, room calls and use records the remaining Python tools share.
+
+### Fixed
+
+- A first index stopped by the container's memory limit no longer fails with an empty reason. Setup now reports
+  `initial wiki indexing failed: indexer killed (signal 9), most likely by the memory limit; raise it with --memory
+  SIZE`, and an indexer that stops without printing anything names its exit status. (#2)
+- `docs/docker-setup.md` explains how the installer sizes the memory limit from the wiki and raises it after an
+  out-of-memory first index, and describes the scheduled `librarian` service the installer starts, `--librarian off`
+  and how to check it. It no longer gives the earlier 512 MiB starting limit. (#2, #3)
+- The SQLite database uses WAL mode, so long reads no longer block writes. On 31,164 pages, counting the index's
+  words takes 11 seconds and loading the index into the room takes 8. Under the earlier rollback journal, a search
+  recorded during either read waited ten seconds and failed with `database is locked`. An existing database switches
+  when it is opened for writing and no other connection is reading it; until then it keeps its earlier mode, so an
+  upgrade does not fail while the room loads the index.
+- Indexing reads every page before it opens the write transaction and then writes only the changed pages
+  (up to 2,000; a larger change is written while it is read, as on a first index). Before, the transaction
+  stayed open for the whole read, so with SQLite a search recorded during the librarian's cycle waited
+  ten seconds and failed with `database is locked` (measured on 31,164 pages: a 13-second read).
+- Upgrading a library installed from your own wiki no longer points its librarian at the bundled example golden
+  questions: `compose.yaml` no longer sets `LIBRARY_GOLDEN`, so the librarian reads `golden/LIBRARY.jsonl` and
+  reports `not_configured` without one.
+- The image makes everything under `/app` readable. A checkout with private file modes (for example cloned with
+  umask 007) produced an image whose bundled files the library account could not read.
+- `bin/gate.py` creates each socket with mode 0660 instead of narrowing it after it is created, so a
+  client can no longer connect while the socket is still open to everyone.
+- `read shelf:<path>` no longer refuses an original that is not plain text. A PDF, office document
+  or image on the shelf is now described by its size and SHA-256 with `"binary": true`, so an agent
+  can open the file itself instead of being told the original is unreadable.
+- A Docker library bound to your own wiki now gives you read and write access to every page it
+  files there. Answers saved through the room and the originals kept by `web-source` were written
+  for the container's account only, so the wiki's owner could not open, back up or commit them.
+  Pages filed before this change keep their old access; grant it once as described in the Docker
+  setup guide.
+- Installing your own wiki or an empty library now requires every setup answer. Setup used to finish
+  without the database, memory and shelf answers and then mounted the bundled example shelf into a library
+  built from your own material. It now stops at the first missing answer and prints that question. The
+  shelf question recommends connecting your originals folder or starting with no shelf (`--shelf none`,
+  an empty read-only volume); the example shelf comes only with the example start, which keeps its
+  one-line installation. `bin/install-project` passes `--database`, `--database-secret-file`, `--memory`
+  and `--shelf` to setup.
+- The room container now mounts the same wiki and shelf as the library container. Commands sent into it
+  could search the index built at installation but could not open the wiki page or shelf original it
+  returned. New profiles include the mounts. For an installed project, give the room service the library
+  service's mounts in `.benedict/profile.json`
+  (`jq '.services.room.volumes = .services.library.volumes'`), then run `bin/install-project` again with
+  the same workspace so the room container is recreated.
 
 ## [0.2.0] - 2026-11-22
 

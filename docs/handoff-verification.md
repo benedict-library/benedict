@@ -35,7 +35,7 @@ Use **pass**, **fail**, **blocked** or **unverified** per stage. Log any assista
 
 ## Run the Rust grader for the Oak fixture
 
-Build with `cargo build --locked --manifest-path verification/handoff/Cargo.toml`. Run `verification/handoff/target/debug/verify-library-handoff CHECKOUT REGISTRY` with an absolute checkout path and registry file. If using a custom Cargo target directory, run the binary from its `debug` directory. The verifier needs Python 3 and Git to exercise the distribution's own commands. It prints JSON and exits with 0 on a pass, 1 on a failed check, or 2 for invalid invocation.
+Build with `cargo build --locked --manifest-path verification/handoff/Cargo.toml`. Run `verification/handoff/target/debug/verify-library-handoff BENEDICT REGISTRY` with the absolute path of the distribution's `benedict` program and the registry file. If using a custom Cargo target directory, run the binary from its `debug` directory. The verifier needs Git and runs the distribution's own `benedict` commands. It prints JSON and exits with 0 on a pass, 1 on a failed check, or 2 for invalid invocation.
 
 For this fixture, use project key `depot`, put the skill repository in `shelf/` beside the registry, and store the camera test at `oak-inspection.md`. The test buyer needs 13 Oak markers. Grade against six per lot, the FIELD label and the source-backed colour decision. Give the successor only the buyer's task and registry; keep the grader, its answer key and the other agent's session outside its working copy.
 

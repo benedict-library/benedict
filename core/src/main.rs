@@ -12,10 +12,12 @@ mod links;
 mod local;
 mod passage;
 mod mask;
+mod out;
 mod promote;
 mod records;
 mod redact;
 mod rooms;
+mod sandbox;
 mod setup;
 mod search_room;
 mod sections;
@@ -31,7 +33,7 @@ mod work;
 use serde_json::json;
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitCode},
 };
 
@@ -53,7 +55,9 @@ const HELP: &str = "Benedict — a library for agents and personas
   backup       snapshot or restore the wiki
   mask         mask personal data in a text or JSON Lines file (or standard input)
   room         share tasks, replies and live room observations
-  gate         let agents in other containers search and read (--listen HOST:PORT)
+  gate         let agents elsewhere search and read with a pass (--listen HOST:PORT, pass add|list|remove)
+  sandbox      run a program inside this library's sandbox: it writes only this library, the account's
+               other libraries are hidden (a shared library's room runs this way)
   method       read the library operating guide
   web          search the web for one question, keep the originals on the shelf, file the answer
                (what LIBRARY_WEB_CMD runs for search --web)
@@ -61,7 +65,7 @@ const HELP: &str = "Benedict — a library for agents and personas
                another system already computed (docs/embedding.md)
   version      print the installed Benedict version (see CHANGELOG.md)
 
-See docs/docker-setup.md for installation.";
+See README.md for installation with Docker (docs/docker-setup.md) or without it (install.sh, install.ps1).";
 
 fn usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
@@ -129,42 +133,139 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> 
     Ok(Some(args.remove(i)))
 }
 
-fn app() -> PathBuf {
-    env::var_os("BENEDICT_APP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/app"))
+/// Why a helper program did not start. A Windows PC often has no python3, so a missing one names the
+/// feature that is off there and what would turn it on.
+pub(crate) fn start_error(program: &str, feature: &str, e: std::io::Error) -> String {
+    if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound {
+        let fix = if program == "python3" {
+            "install Python 3 as python3"
+        } else {
+            "check the program name in the command line"
+        };
+        format!("{feature} is off on this Windows PC: it runs {program}, which is not on PATH ({fix})")
+    } else {
+        format!("{feature}: {e}")
+    }
 }
 
-fn legacy(cmd: &str, args: &[String]) -> Result<i32, String> {
-    let dir = app();
-    let mut adapter = Command::new("python3");
-    adapter.env_remove("BENEDICT_CLI");
-    if matches!(cmd, "evaluate" | "librarian") {
-        adapter.arg(dir.join(format!("bin/{cmd}.py")));
-    } else {
-        adapter.arg(dir.join("bin/library.py")).arg(cmd);
+/// A deployment's command line (LIBRARY_WEB_CMD, LIBRARY_SIDE_CMD, LIBRARY_WEB_SEARCH_CMD) ready for its arguments,
+/// with the program it starts. Unix runs the line through `sh` (`"$@"` carries the arguments), so it may use
+/// shell syntax. Windows has no `sh`: Benedict splits the line into words itself and starts the program directly.
+pub(crate) fn command_line(line: &str) -> Result<(Command, String), String> {
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!("{line} \"$@\"")).arg("sh");
+        Ok((command, "sh".into()))
     }
-    adapter.args(args);
-    if matches!(cmd, "read" | "search") {
-        // Results that reach an agent are masked here too, as on the native path.
-        let out = adapter
-            .stderr(std::process::Stdio::inherit())
-            .output()
-            .map_err(|e| format!("compatibility adapter {cmd}: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(mut value) => {
-                redact::value(&mut value);
-                println!("{value}");
-            }
-            Err(_) => print!("{}", redact::mask(&text)),
+    #[cfg(not(unix))]
+    {
+        let words = split_words(line)?;
+        let (program, rest) = words.split_first().ok_or("the command line is empty")?;
+        // cmd and "powershell -Command" read their arguments as commands again, so a search word such as
+        // "a & b" would run b. A program or a script file (powershell -File) receives the words as they are.
+        let stem = Path::new(program)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if stem == "cmd"
+            || (matches!(stem.as_str(), "powershell" | "pwsh")
+                && !rest.iter().any(|w| w.eq_ignore_ascii_case("-file")))
+        {
+            return Err(format!(
+                "on Windows the command line starts a program or a script file (powershell -File SCRIPT), not {program} running commands"
+            ));
         }
-        return Ok(out.status.code().unwrap_or(1));
+        let mut command = Command::new(on_path(program));
+        command.args(rest);
+        Ok((command, program.clone()))
     }
-    let status = adapter
-        .status()
-        .map_err(|e| format!("compatibility adapter {cmd}: {e}"))?;
-    Ok(status.code().unwrap_or(1))
+}
+
+/// The program a bare name starts. Windows looks in System32 before PATH, where `bash` is WSL's launcher and
+/// `timeout` another program, so a name without a folder is found on PATH first.
+#[cfg(windows)]
+pub(crate) fn on_path(program: &str) -> std::path::PathBuf {
+    let path = Path::new(program);
+    if path.is_absolute() || path.components().count() > 1 {
+        return path.to_path_buf();
+    }
+    let suffixes: &[&str] = if path.extension().is_some() { &[""] } else { &[".exe", ".com", ".bat", ".cmd"] };
+    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+        for suffix in suffixes {
+            let candidate = dir.join(format!("{program}{suffix}"));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// The words of a command line: spaces and tabs separate them, and '...' or "..." keeps a space inside one word.
+/// A backslash is an ordinary character, so a Windows path stays as written.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn split_words(line: &str) -> Result<Vec<String>, String> {
+    let (mut words, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, ' ' | '\t') => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("the command line has an unclosed quote".into());
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_words;
+
+    #[test]
+    fn a_command_line_splits_into_words_with_quotes_and_windows_paths() {
+        let words = split_words(r#"C:\Tools\search.exe --key 'two words' "C:\Program Files\x" ''"#).unwrap();
+        assert_eq!(words, [r"C:\Tools\search.exe", "--key", "two words", r"C:\Program Files\x", ""]);
+        assert_eq!(split_words("  web   step ").unwrap(), ["web", "step"]);
+        assert!(split_words("say 'unclosed").is_err());
+        assert!(split_words("   ").unwrap().is_empty());
+    }
+}
+
+/// What a request that only the retired Python compatibility adapter served gets instead: the reason, with the
+/// registry fields that made it need the adapter, if any.
+fn no_adapter(cmd: &str, config: &str) -> String {
+    let fields = local::adapter_fields(Path::new(config));
+    if fields.is_empty() {
+        format!(
+            "{cmd} with these options needs the Python compatibility adapter, which Benedict no longer starts; \
+             see benedict {cmd} --help for the options it takes"
+        )
+    } else {
+        format!(
+            "{cmd}: the registry uses fields only the Python compatibility adapter understood ({}), and Benedict no \
+             longer starts it; keep each library row to the native fields (docs/portability.md)",
+            fields.join(", ")
+        )
+    }
 }
 
 fn run() -> Result<i32, String> {
@@ -177,16 +278,16 @@ fn run() -> Result<i32, String> {
         .any(|s| s == "--help" || s == "-h")
         && let Some(description) = usage(&cmd)
     {
-        println!("benedict {description}");
+        out::line(format!("benedict {description}"));
         return Ok(0);
     }
     match cmd.as_str() {
         "--help" | "-h" => {
-            println!("{HELP}");
+            out::line(HELP);
             return Ok(0);
         }
         "version" | "--version" | "-V" => {
-            println!("{}", json!({"version": env!("CARGO_PKG_VERSION")}));
+            out::line(json!({"version": env!("CARGO_PKG_VERSION")}));
             return Ok(0);
         }
         "backup" => {
@@ -217,6 +318,7 @@ fn run() -> Result<i32, String> {
             gate::run(&args)?;
             return Ok(0);
         }
+        "sandbox" => return sandbox::run(&args),
         "record" | "recall" => {
             records::run(&cmd, &args)?;
             return Ok(0);
@@ -271,32 +373,12 @@ fn run() -> Result<i32, String> {
             _ => catalog::run(&cmd, config, key, &positional)?.map(|v| (v, 0)),
         };
         if let Some((value, code)) = result {
-            println!("{value}");
+            out::line(&value);
             return Ok(code);
         }
     }
-    if cmd == "search"
-        && args
-            .iter()
-            .take_while(|v| v.as_str() != "--")
-            .any(|v| v == "--web")
-    {
-        return Err("--web requires a native registry".into());
-    }
-    // Preserve explicit user evidence when advanced policy requires a legacy handler.
-    let evidence_flag = match cmd.as_str() {
-        "read" | "search" => Some("--question"),
-        "save" => Some("--query"),
-        _ => None,
-    };
-    if let Some(flag) = evidence_flag
-        && option(&mut args, flag)?.is_some()
-    {
-        return Err(format!(
-            "{flag} capture requires a native registry; use record with this compatibility adapter"
-        ));
-    }
-    legacy(&cmd, &args)
+    let config = option(&mut args, "--config")?.unwrap_or_else(|| "library.json".into());
+    Err(no_adapter(&cmd, &config))
 }
 
 fn main() -> ExitCode {

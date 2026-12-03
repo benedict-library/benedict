@@ -61,7 +61,8 @@ fn the_room_service_opens_the_gate_named_in_library_gate() {
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line).unwrap();
     let reply: Value = serde_json::from_str(&line).unwrap();
-    assert!(reply["error"].as_str().unwrap().contains("search or read"), "{line}");
+    // Without a pass the gate refuses before it looks at the command.
+    assert!(reply["error"].as_str().unwrap().contains("pass"), "{line}");
 }
 
 #[test]

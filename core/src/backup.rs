@@ -1,5 +1,4 @@
 //! Markdown-only Git snapshots in the version 1 manifest + Git bundle tar format.
-use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -221,8 +220,7 @@ pub(crate) fn snapshot(config: &Path, key: Option<&str>, archive: &Path) -> Resu
                 .args(["hash-object", "-w", "--no-filters", "--"])
                 .arg(&file),
         )?;
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if fs::metadata(&file).map_err(error)?.permissions().mode() & 0o111 != 0 {
+        let mode = if executable(&fs::metadata(&file).map_err(error)?) {
             "100755"
         } else {
             "100644"
@@ -284,9 +282,7 @@ pub(crate) fn snapshot(config: &Path, key: Option<&str>, archive: &Path) -> Resu
     )?;
     out.as_file().sync_all().map_err(error)?;
     out.persist_noclobber(&archive).map_err(error)?;
-    File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(error)?;
+    crate::files::sync_dir(parent).map_err(error)?;
     Ok(json!({"archive":archive,"commit":commit,"files":files.len(),"verified":true}))
 }
 
@@ -367,14 +363,49 @@ fn restore(archive: &Path, target: &Path) -> Result<Value> {
         return Err("restored document hash mismatch".into());
     }
     checked(git(&checkout).args(["remote", "remove", "origin"]))?;
-    renameat_with(CWD, &checkout, CWD, &target, RenameFlags::NOREPLACE).map_err(error)?;
-    File::open(parent)
-        .and_then(|f| f.sync_all())
-        .map_err(error)?;
+    rename_new(&checkout, &target).map_err(error)?;
+    crate::files::sync_dir(parent).map_err(error)?;
     Ok(json!({"target":target,"commit":commit,"files":files.len(),"verified":true}))
 }
 
+/// Whether Git should record the file as executable; Windows has no execute bit.
+fn executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Move a restored checkout to a target that must not exist yet.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(io::Error::from);
+    // Windows renames a directory only onto a missing name: MoveFileEx cannot replace a directory.
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "restore target exists"));
+        }
+        fs::rename(from, to)
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
+    // Snapshots call GNU tar and coreutils timeout; Windows has bsdtar and another program named timeout.
+    #[cfg(windows)]
+    if !args.is_empty() && !args.iter().any(|v| v == "-h" || v == "--help") {
+        return Err("backup is not available in the Windows build yet: it needs GNU tar and timeout".into());
+    }
     if args.is_empty() || args.iter().any(|v| v == "-h" || v == "--help") {
         println!(
             "backup snapshot [--config REGISTRY] [--library KEY] --out ARCHIVE\nbackup restore --archive ARCHIVE --target NEW_DIRECTORY"

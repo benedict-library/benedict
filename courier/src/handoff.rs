@@ -2,7 +2,6 @@
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 
 type Result<T> = std::result::Result<T, String>;
@@ -129,11 +128,7 @@ fn deliver(entry: &str, file: &File) -> Result<i32> {
 /// failed delivery and an existing receipt never starts a second command.
 fn handoff(entry: &str, key: &str, id: &str, path: &str, script: &str) -> Result<i32> {
     let origin = request(entry, key, id)?;
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
+    let mut file = crate::private(OpenOptions::new().create_new(true).read(true).write(true))
         .open(path)
         .map_err(|e| format!("reserve new receipt {path}: {e}"))?;
     file.try_lock()

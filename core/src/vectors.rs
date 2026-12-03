@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, String>;
 
 /// Characters per part, as the earlier Python embedding sync split documents.
-const PART: usize = 1_000;
+pub(crate) const PART: usize = 1_000;
 /// Parts per request: 16 parts took about 8 seconds on two cores, well inside the request wait.
 const BATCH: usize = 16;
 /// Parts per librarian cycle: about 0.5 s each on two cores is under 20 minutes a day; the rest

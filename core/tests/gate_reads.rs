@@ -175,3 +175,51 @@ fn search_and_read_print_text_for_people_and_agents() {
     assert!(page.starts_with("## entities/refund.md"), "{page}");
     assert!(page.contains("Refunds within 14 days."), "{page}");
 }
+
+#[test]
+fn a_central_maxd_keeps_only_near_hits_within_that_vector_distance() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    let remote = json!({"library":"harbor","hits":[
+        {"path":"entities/ferry.md","excerpt":"---\ntitle: Ferry times\n---\n","distance":0.12},
+        {"path":"entities/samsung.md","distance":0.41},
+        {"path":"entities/tide.md"}]});
+    let (address, _) = gate(remote);
+    central(data, &address);
+    let path = data.join("library.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let key = reg["libraries"].as_object().unwrap().iter().find(|(_, r)| r["central"] == true).unwrap().0.clone();
+    reg["libraries"][&key]["maxd"] = json!(0.24);
+    fs::write(&path, reg.to_string()).unwrap();
+    let _room = common::Room::start(|| cmd(data));
+    let found = run(data, &["search", "refund"]);
+    let hits: Vec<&str> = found["near"][0]["hits"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap()).collect();
+    // A hit farther than maxd is left out; a hit whose library measured no distance cannot be judged and stays.
+    assert_eq!(hits, ["entities/ferry.md", "entities/tide.md"], "{found}");
+    assert_eq!(found["near"][0]["maxd"], 0.24);
+    let out = cmd(data).env("LIBRARY_LANG", "ko").args(["search", "--text", "refund"]).output().unwrap();
+    let ko = String::from_utf8(out.stdout).unwrap();
+    assert!(ko.contains("entities/ferry.md — Ferry times [거리 0.12]"), "{ko}");
+    assert!(!ko.contains("samsung"), "{ko}");
+    // Nothing within the limit: the library says so instead of showing its top hits.
+    let (far, _) = gate(json!({"hits":[{"path":"entities/samsung.md","distance":0.41}]}));
+    reg["libraries"]["harbor"]["gate"] = json!(far);
+    fs::write(&path, reg.to_string()).unwrap();
+    let out = cmd(data).env("LIBRARY_LANG", "ko").args(["search", "--text", "refund"]).output().unwrap();
+    let ko = String::from_utf8(out.stdout).unwrap();
+    assert!(ko.contains("## 다른 도서관 — Harbor library: 가까운 자료 없음 (거리 0.24 안)"), "{ko}");
+}
+
+#[test]
+fn maxd_must_be_a_vector_distance() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    central(data, "127.0.0.1:9");
+    let path = data.join("library.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let key = reg["libraries"].as_object().unwrap().iter().find(|(_, r)| r["central"] == true).unwrap().0.clone();
+    reg["libraries"][&key]["maxd"] = json!("near");
+    fs::write(&path, reg.to_string()).unwrap();
+    let out = cmd(data).args(["read", "entities/refund.md"]).output().unwrap();
+    assert!(!out.status.success());
+}

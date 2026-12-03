@@ -472,7 +472,8 @@ fn names(chars: &[char], hits: &mut Vec<Hit>) {
     }
 }
 
-pub fn mask(text: &str) -> String {
+#[cfg(test)]
+fn mask(text: &str) -> String {
     mask_counted(text).0
 }
 

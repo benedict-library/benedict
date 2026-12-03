@@ -50,6 +50,12 @@ const RRF_K: f64 = 3.0;
 const CANDIDATES: usize = 50;
 /// The lines a search shows from inside its hits.
 const LINES: usize = 5;
+/// The first hits that also show the lines of their part nearest the question in meaning, and how many of those
+/// lines each shows. Lines chosen by shared words miss an answer worded unlike the question: on a 16-question
+/// answer set over a 238-document library the answering document was in the top three for 10 questions, yet for 5 of
+/// them the answer's words were in that document and in none of the five word lines.
+const MEANING_HITS: usize = 3;
+const MEANING_LINES: usize = 6;
 /// A document that a filed answer among the ranked names as a source scores at least this share of the answer's
 /// score, so the original an answer was made from ranks near the answer instead of out of sight. Simulated on the
 /// 33-question crew answer set over 21,010 documents: answers in the top three 30 without it, 30 with 0.5 and 0.6,
@@ -597,6 +603,45 @@ impl Index {
             if lines.len() < LINES && placed.insert((path.clone(), number)) {
                 let shown: String = texts[at].lines().nth(line - 1).unwrap_or("").trim().chars().take(200).collect();
                 lines.push(json!({"path":path,"line":number,"text":shown}));
+            }
+        }
+        // The place by meaning: in each first hit, the lines of its part nearest the question's vector. A document
+        // with one vector longer than a part carries an imported whole-document vector, which names no place.
+        if let Some(question) = question.as_deref() {
+            for (doc, text) in kept.iter().take(MEANING_HITS) {
+                if crate::passage::parse(&self.paths[*doc]).is_some() {
+                    continue;
+                }
+                let parts: Vec<&Vec<f32>> =
+                    self.vectors.iter().filter(|(d, _)| *d as usize == *doc).map(|(_, v)| v).collect();
+                if parts.is_empty() || (parts.len() == 1 && text.chars().count() > crate::vectors::PART) {
+                    continue;
+                }
+                let similarity = |v: &Vec<f32>| v.iter().zip(question).map(|(a, b)| a * b).sum::<f32>();
+                let best = (0..parts.len()).max_by(|&a, &b| similarity(parts[a]).total_cmp(&similarity(parts[b])));
+                let Some(best) = best else { continue };
+                for line in crate::passage::part_lines(text, crate::vectors::PART, best, MEANING_LINES) {
+                    let path = self.paths[*doc].clone();
+                    if placed.insert((path.clone(), line)) {
+                        let shown: String = text.lines().nth(line - 1).unwrap_or("").trim().chars().take(200).collect();
+                        lines.push(json!({"path":path,"line":line,"text":shown}));
+                    }
+                }
+            }
+        }
+        // How far each hit is from the question in meaning: one minus the cosine of its nearest part, so that a
+        // library reading this one can leave out hits farther than its limit (`maxd`). Without vectors no hit has it.
+        if let Some(question) = question.as_deref() {
+            let mut best: HashMap<usize, f32> = kept.iter().map(|(doc, _)| (*doc, f32::MIN)).collect();
+            for (doc, v) in &self.vectors {
+                if let Some(b) = best.get_mut(&(*doc as usize)) {
+                    *b = b.max(v.iter().zip(question).map(|(a, q)| a * q).sum::<f32>());
+                }
+            }
+            for (hit, (doc, _)) in hits.iter_mut().zip(&kept) {
+                if let Some(&s) = best.get(doc).filter(|s| **s > f32::MIN) {
+                    hit["distance"] = json!(((1.0 - f64::from(s)) * 1e3).round() / 1e3);
+                }
             }
         }
         let catalog: Vec<Value> = self

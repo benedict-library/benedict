@@ -1,4 +1,5 @@
-// An installed Rust library must accept the historical tar format and retain every original byte.
+// A snapshot restores every original byte, an existing archive is never overwritten, and a damaged archive never
+// creates the restore target.
 use std::{
     fs,
     path::Path,
@@ -28,44 +29,17 @@ fn success(out: Output) {
 fn archives_are_compatible_and_invalid_restore_never_creates_target() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let bridge = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin/wiki_backup.py");
-    let legacy = |args: &[&str]| {
-        Command::new("python3")
-            .arg(&bridge)
-            .args(args)
-            .current_dir(root)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", root)
-            .output()
-            .unwrap()
-    };
     success(library(root, &["init", "--demo"]));
     let original = b"# title\r\nbody\r\n";
     fs::write(root.join("wiki").join("a b.md"), original).unwrap();
     success(library(root, &["backup", "snapshot", "--out", "rust.tar"]));
-    success(legacy(&[
-        "restore",
-        "--archive",
-        "rust.tar",
-        "--target",
-        "old-client",
-    ]));
-    assert_eq!(fs::read(root.join("old-client/a b.md")).unwrap(), original);
-    success(legacy(&[
-        "snapshot",
-        "--config",
-        "library.json",
-        "--out",
-        "python.tar",
-    ]));
     success(library(
         root,
         &[
             "backup",
             "restore",
             "--archive",
-            "python.tar",
+            "rust.tar",
             "--target",
             "new-client",
         ],

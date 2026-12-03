@@ -1,4 +1,5 @@
-//! A project-local Unix socket serves the rooms. Every event is appended to the
+//! A project-local Unix socket serves the rooms; on Windows a loopback port does, named in the
+//! same file with a token (see `ipc`). Every event is appended to the
 //! day's transcript on the shelf first, then kept in that room's memory window.
 //! Only records an agent stores reach the database; the transcript keeps the rest.
 use crate::records;
@@ -8,10 +9,6 @@ use std::{
     collections::{HashMap, VecDeque},
     env, fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -33,7 +30,222 @@ pub(crate) fn socket_path() -> Option<PathBuf> {
     env::var_os("LIBRARY_ROOM_SOCKET").map(PathBuf::from)
 }
 
-fn packet(stream: &UnixStream, limit: u64) -> Result<Value> {
+/// The file the room really binds for LIBRARY_ROOM_SOCKET: on Unix a short name in the user's runtime folder when
+/// the path is too long for a socket.
+pub(crate) fn socket_file(path: &Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    return ipc::short(path).map_err(err);
+    #[cfg(not(unix))]
+    return Ok(path.to_path_buf());
+}
+
+/// The room's transport. Unix: a socket file the owner alone may open (0600).
+#[cfg(unix)]
+mod ipc {
+    use super::{Result, err};
+    use std::{
+        fs,
+        os::unix::fs::{FileTypeExt, PermissionsExt},
+        path::Path,
+    };
+    pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
+    use std::{io, os::unix::ffi::OsStrExt, path::PathBuf};
+
+    /// A socket path holds at most about a hundred bytes (sun_path). A longer one, a library in a deep folder, is
+    /// reached through a short name in the user's runtime folder: the first 16 hex digits of the path's SHA-256, so
+    /// the room and its clients find the same name.
+    const SHORT_ENOUGH: usize = 100;
+
+    pub fn short(path: &Path) -> io::Result<PathBuf> {
+        if path.as_os_str().len() <= SHORT_ENOUGH {
+            return Ok(path.to_path_buf());
+        }
+        use sha2::{Digest, Sha256};
+        let name = format!("{:x}", Sha256::digest(path.as_os_str().as_bytes()));
+        Ok(runtime_dir()?.join(format!("{}.sock", &name[..16])))
+    }
+
+    /// The user's own folder for sockets: XDG_RUNTIME_DIR/benedict when that is set, else /tmp/benedict-UID. The
+    /// folder must belong to this user and admit no one else, so another account cannot take the name first.
+    pub fn runtime_dir() -> io::Result<PathBuf> {
+        let uid = rustix::process::geteuid().as_raw();
+        let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+            Some(d) => PathBuf::from(d).join("benedict"),
+            None => PathBuf::from(format!("/tmp/benedict-{uid}")),
+        };
+        if let Err(e) = fs::create_dir(&dir)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        let meta = fs::symlink_metadata(&dir)?;
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_dir() || meta.uid() != uid {
+            return Err(io::Error::other(format!("{} is not this user's folder", dir.display())));
+        }
+        if meta.mode() & 0o077 != 0 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(dir)
+    }
+
+    pub fn connect(path: &Path) -> std::io::Result<Stream> {
+        Stream::connect(short(path)?)
+    }
+
+    /// Bind the socket; a stale socket left by a stopped service is replaced.
+    pub fn bind(path: &Path) -> Result<(Listener, String)> {
+        let path = &short(path).map_err(err)?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_socket() {
+                return Err("room socket path is occupied by another file".into());
+            }
+            if Stream::connect(path).is_ok() {
+                return Err("room socket is in use".into());
+            }
+            fs::remove_file(path).map_err(err)?;
+        }
+        let listener = Listener::bind(path).map_err(err)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(err)?;
+        Ok((listener, String::new()))
+    }
+
+    /// File permissions already admit only the owner.
+    pub fn admit(_stream: &mut Stream, _token: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The room's transport. Windows: the standard library has no Unix socket, so the service listens on
+/// a loopback port and writes "benedict-room 127.0.0.1:PORT TOKEN" to the socket path in the library folder.
+/// Client and room prove to each other that they know the token (`connect`), so only an account that can
+/// read the library folder reaches the room. Keep that folder in the user's profile: the file takes the
+/// folder's access list.
+#[cfg(windows)]
+mod ipc {
+    use super::{Result, TIMEOUT, err};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        hash::{BuildHasher, Hasher},
+        io::{self, Read, Write},
+        net::SocketAddr,
+        path::Path,
+        time::Duration,
+    };
+    pub use std::net::{TcpListener as Listener, TcpStream as Stream};
+    const MARK: &str = "benedict-room";
+    /// The handshake's wait: a connection that sends nothing holds the room no longer than this.
+    const HANDSHAKE: Duration = Duration::from_secs(2);
+
+    fn address(path: &Path) -> io::Result<(SocketAddr, String)> {
+        let text = fs::read_to_string(path)?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid room address file");
+        let mut words = text.split_whitespace();
+        if words.next() != Some(MARK) {
+            return Err(invalid());
+        }
+        let addr: SocketAddr = words.next().and_then(|a| a.parse().ok()).ok_or_else(invalid)?;
+        let token = words.next().ok_or_else(invalid)?.to_string();
+        if !addr.ip().is_loopback() {
+            return Err(invalid());
+        }
+        Ok((addr, token))
+    }
+
+    /// A random hex word. Each RandomState is keyed from the operating system's random source once per thread
+    /// (128 bits), so words drawn here are unpredictable to another process.
+    fn random() -> String {
+        (0..2)
+            .map(|i: u64| {
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u64(i);
+                format!("{:016x}", h.finish())
+            })
+            .collect()
+    }
+
+    /// What one side shows to prove it knows the token without sending it.
+    fn proof(token: &str, side: &str, nonce: &str) -> String {
+        format!("{:x}", Sha256::digest(format!("{token}\n{side}\n{nonce}").as_bytes()))
+    }
+
+    /// Compare in time that does not depend on where the first difference is.
+    fn same(a: &str, b: &str) -> bool {
+        a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+    }
+
+    /// One handshake line, read one byte at a time so the packet after it stays unread.
+    fn line(stream: &mut Stream) -> io::Result<String> {
+        let mut said = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte)?;
+            if byte[0] == b'\n' {
+                break;
+            }
+            if said.len() >= 160 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "room handshake line too long"));
+            }
+            said.push(byte[0]);
+        }
+        String::from_utf8(said).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid room handshake"))
+    }
+
+    /// Both sides prove they know the token before a request is sent: the client checks that the program on the
+    /// port is this library's room (a stale address file may name a port another program took), and the room
+    /// checks the client. The token itself never crosses the connection.
+    pub fn connect(path: &Path) -> io::Result<Stream> {
+        let (addr, token) = address(path)?;
+        let mut stream = Stream::connect_timeout(&addr, TIMEOUT)?;
+        stream.set_read_timeout(Some(HANDSHAKE))?;
+        let mine = random();
+        stream.write_all(format!("{mine}\n").as_bytes())?;
+        let reply = line(&mut stream)?;
+        let (theirs, shown) = reply
+            .split_once(' ')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid room handshake"))?;
+        if !same(shown, &proof(&token, "room", &mine)) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "the program on the room port is not this library's room",
+            ));
+        }
+        stream.write_all(format!("{}\n", proof(&token, "client", theirs)).as_bytes())?;
+        Ok(stream)
+    }
+
+    /// The caller holds the service lock, so an address file left here belongs to a stopped service.
+    pub fn bind(path: &Path) -> Result<(Listener, String)> {
+        if fs::symlink_metadata(path).is_ok() {
+            if address(path).is_err() {
+                return Err("room socket path is occupied by another file".into());
+            }
+            fs::remove_file(path).map_err(err)?;
+        }
+        let listener = Listener::bind("127.0.0.1:0").map_err(err)?;
+        let addr = listener.local_addr().map_err(err)?;
+        let token = random() + &random();
+        crate::files::atomic(path, format!("{MARK} {addr} {token}\n").as_bytes(), true)?;
+        Ok((listener, token))
+    }
+
+    /// The room's side of the handshake; a client that says nothing is let go after a short wait.
+    pub fn admit(stream: &mut Stream, token: &str) -> Result<()> {
+        stream.set_read_timeout(Some(HANDSHAKE)).map_err(err)?;
+        let theirs = line(stream).map_err(err)?;
+        let mine = random();
+        stream
+            .write_all(format!("{mine} {}\n", proof(token, "room", &theirs)).as_bytes())
+            .map_err(err)?;
+        if !same(&line(stream).map_err(err)?, &proof(token, "client", &mine)) {
+            return Err("room token mismatch".into());
+        }
+        stream.set_read_timeout(Some(TIMEOUT)).map_err(err)
+    }
+}
+
+fn packet(stream: &ipc::Stream, limit: u64) -> Result<Value> {
     let mut data = Vec::new();
     BufReader::new(stream)
         .take(limit + 1)
@@ -48,13 +260,13 @@ fn packet(stream: &UnixStream, limit: u64) -> Result<Value> {
     serde_json::from_slice(&data).map_err(err)
 }
 
-fn write_packet(stream: &mut UnixStream, v: &Value) -> Result<()> {
+fn write_packet(stream: &mut ipc::Stream, v: &Value) -> Result<()> {
     serde_json::to_writer(&mut *stream, v).map_err(err)?;
     stream.write_all(b"\n").map_err(err)
 }
 
 pub(crate) fn request(path: &Path, message: Value) -> Result<Value> {
-    let mut stream = UnixStream::connect(path)
+    let mut stream = ipc::connect(path)
         .map_err(|e| format!("{NOT_RUNNING}: connect {}: {e}", path.display()))?;
     stream.set_read_timeout(Some(TIMEOUT)).map_err(err)?;
     stream.set_write_timeout(Some(TIMEOUT)).map_err(err)?;
@@ -380,17 +592,7 @@ fn serve(path: &Path) -> Result<()> {
         .map_err(err)?;
     lock.try_lock()
         .map_err(|_| "room service already running".to_string())?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.file_type().is_socket() {
-            return Err("room socket path is occupied by another file".into());
-        }
-        if UnixStream::connect(path).is_ok() {
-            return Err("room socket is in use".into());
-        }
-        fs::remove_file(path).map_err(err)?;
-    }
-    let listener = UnixListener::bind(path).map_err(err)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(err)?;
+    let (listener, token) = ipc::bind(path)?;
     crate::gate::open_beside_room();
     let mut memory = LiveMemory::new();
     // The search room loads each library's index in the background as the service starts.
@@ -398,10 +600,13 @@ fn serve(path: &Path) -> Result<()> {
         memory.search.preload(Path::new(&config));
     }
     for client in listener.incoming() {
-        let mut stream = client.map_err(err)?;
-        stream.set_read_timeout(Some(TIMEOUT)).map_err(err)?;
-        stream.set_write_timeout(Some(TIMEOUT)).map_err(err)?;
-        let res = match packet(&stream, REQUEST_LIMIT)
+        // A client that drops before it is accepted (WSAECONNRESET on Windows) must not stop the room.
+        let Ok(mut stream) = client else { continue };
+        if stream.set_read_timeout(Some(TIMEOUT)).is_err() || stream.set_write_timeout(Some(TIMEOUT)).is_err() {
+            continue;
+        }
+        let res = match ipc::admit(&mut stream, &token)
+            .and_then(|_| packet(&stream, REQUEST_LIMIT))
             .and_then(|message| memory.handle(&project, message))
         {
             Ok(value) => json!({"result":value}),
@@ -465,6 +670,10 @@ pub fn run(args: &[String]) -> Result<()> {
         )
     };
     let result = match cmd.as_str() {
+        "serve" if crate::sandbox::wanted() => {
+            socket()?;
+            std::process::exit(crate::sandbox::again(&["room", "serve"])?)
+        }
         "serve" => return serve(&socket()?),
         "append" => request(
             &socket()?,

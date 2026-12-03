@@ -108,11 +108,12 @@ Use this section instead of steps 1 to 5 when the user asks to update or upgrade
 From the Benedict checkout:
 
 ```bash
-git pull
+git fetch --tags
+git checkout "$(git describe --tags --abbrev=0 origin/main)"
 bin/install-project PROJECT
 ```
 
-The installer builds the new image, starts the room and the librarian again from it and indexes the wiki again when the image changed (it records the image in `PROJECT/.benedict/indexed-image`). The profile, the wiki, the shelf and the data volume stay as they are, so the choices made at installation are kept. Do not pass `--start` or `--wiki`. If the librarian was turned off at installation, pass `--librarian off` again; without it the installer starts the librarian.
+At a release tag the installer downloads that release's image (it builds only when the image is not available, and says so); it starts the room and the librarian again from it and indexes the wiki again when the image changed (it records the image in `PROJECT/.benedict/indexed-image`). The profile, the wiki, the shelf and the data volume stay as they are, so the choices made at installation are kept. Do not pass `--start` or `--wiki`. If the librarian was turned off at installation, pass `--librarian off` again; without it the installer starts the librarian.
 
 On a small server, build the image on another machine from the same commit (`docker build -t benedict-library .`), move it to the server with `docker save` and `docker load`, and run `bin/install-project --image benedict-library PROJECT` there; the server then does not compile.
 

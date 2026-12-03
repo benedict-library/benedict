@@ -1,6 +1,6 @@
 # Nine-part scope audit
 
-For the current Docker distribution, use the [Rust installation guide](docker-setup.md) and [fresh-install checks](verification.md). The table below describes the file CLI and Python compatibility adapters. The default Rust room service uses SQLite or the configured PostgreSQL backend. Semantic curation is work performed by the librarian agent; automated maintenance indexes documents, evaluates retrieval, and files a completed observation with its sources.
+For the current Docker distribution, use the [Rust installation guide](docker-setup.md) and [fresh-install checks](verification.md). The table below maps each part to its `benedict` command. The room service uses SQLite or the configured PostgreSQL backend. Semantic curation is work performed by the librarian agent; automated maintenance indexes documents, evaluates retrieval, and files a completed observation with its sources.
 
 The full information-management library requires all nine responsibilities below. A file-only CLI is a useful
 entry point, not a substitute for the room, librarian, evaluation, skill and durability layers. Embeddings may be
@@ -8,15 +8,15 @@ disabled; those responsibilities may not be relabelled optional to declare the f
 
 | Required part | Executable implementation | Adapter/example | Remaining limits |
 |---|---|---|---|
-| 1. Registry | `bin/library.py init`; versioned local JSON | `examples/portable.json`; SQL `registry.sql` | No new production registry migration or multi-library authorization server |
-| 2. Search room/search | Persistent local lexical index; `benedict search` | `bin/room_sync.py` loads bundled room index | Semantic/vector model/provider/DB setup remains optional and unbundled |
-| 3. Reading/read | `bin/library.py read`; `bin/read.py` loads original into a named variable | `main-reading` room and `reading_<topic>_<date>` variables | Markdown only; not a PDF/media reader |
-| 4. Filing/save | `bin/library.py save`; quality/rule checks, page and log | Existing SQL-backed `bin/save_query.py` | Multi-file transaction and concurrent-writer coordination incomplete |
-| 5. Room runtime/sync | `bin/room.py`, `runtime/kernel_room.py`, `bin/room_sync.py` | Search/reading/meeting/librarian rooms with snapshots | Trusted code/pickle only; no hostile-code sandbox; no production host cutover |
-| 6. Librarian | `bin/librarian.py` sync/index/journal cycle | Once or bounded/operator-controlled interval; optional golden run | No general non-Markdown extraction or production cron migration |
-| 7. Golden evaluation | `bin/evaluate.py` rank/hit/timing and optional offline key coverage | `examples/golden.jsonl` synthetic questions | Key coverage is not semantic correctness; no answer-generation service or private benchmark |
-| 8. Skill intake | `bin/publish_skills.py` committed Git blob to provenance-bearing card | `examples/skills/` fictional skill copied into a committed source repo | No remote fetch/push, deployment mapping, distributed lock or review DB |
-| 9. Wiki git/backup | `bin/wiki_backup.py snapshot/restore` local Git bundle with manifest | Restore to a new target and verify document hashes | No remote/NAS backup schedule, DB dump, room-snapshot backup, retention or production migration |
+| 1. Registry | `benedict init` and `add`; versioned local JSON | `examples/portable.json` | No new production registry migration or multi-library authorization server |
+| 2. Search room/search | Index in the records database; `benedict search` answers from the room service | The room service loads the index and vectors when it starts | Semantic/vector model/provider setup remains optional and unbundled |
+| 3. Reading/read | `benedict read` (original text and SHA-256, `shelf:` originals); `benedict work` keeps a session's reading record | Reading-room records | Non-text originals need the image's readers (`read --pages`) |
+| 4. Filing/save | `benedict save` keeps a record; `benedict file --id` writes the page and log | Records database (SQLite or PostgreSQL) | Multi-file transaction and concurrent-writer coordination incomplete |
+| 5. Room runtime | `benedict room serve` | Search, reading, meeting and librarian rooms whose records survive a restart | No production host cutover |
+| 6. Librarian | `benedict librarian` index/vector/journal cycle | Once or bounded/operator-controlled interval; optional golden run | No general non-Markdown extraction or production cron migration |
+| 7. Golden evaluation | `benedict evaluate` rank/hit/timing and optional offline key coverage | `examples/golden.jsonl` synthetic questions | Key coverage is not semantic correctness; no answer-generation service or private benchmark |
+| 8. Skill intake | `benedict import skill` committed Git source to provenance-bearing card | `examples/skills/` fictional skill copied into a committed source repo | No remote fetch/push, deployment mapping, distributed lock or review DB |
+| 9. Wiki git/backup | `benedict backup snapshot/restore` local Git bundle with manifest | Restore to a new target and verify document hashes | No remote/NAS backup schedule, DB dump, room-snapshot backup, retention or production migration; not on Windows yet |
 
 ## Executable baseline versus full rollout
 
@@ -38,7 +38,6 @@ nonexistent backup routine. It commits Markdown in the explicitly selected wiki 
 
 - **Embeddings:** choosing no embeddings is supported lexical mode. Optional hybrid deployments must provide their
   provider/model and vector DB schema; BM25 results must not be called semantic results.
-- **External SQL registry:** an alternative to the local JSON registry; the registration responsibility remains.
 - **Remote transport/backup storage:** deployment choices. Local snapshots do not satisfy an off-host disaster-
   recovery policy until operators separately configure and test external copies.
 - **Content adapters:** Markdown is the supported source format. Other formats require explicit ingestion adapters;

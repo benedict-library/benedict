@@ -44,14 +44,17 @@ With the library, agents scored 91.7 instead of 56.6 and answered in 65 seconds 
 
 ## Install
 
-You need Docker and jq. Follow along in Ubuntu on [WSL 2](https://docs.docker.com/desktop/features/wsl/) on Windows, in a terminal with Docker Desktop running on macOS, or in a terminal that can use Docker Engine on Linux.
+You need Docker and jq for the full installation below; to run Benedict without Docker, see **Without Docker** at the end of this section. Follow along in Ubuntu on [WSL 2](https://docs.docker.com/desktop/features/wsl/) on Windows, in a terminal with Docker Desktop running on macOS, or in a terminal that can use Docker Engine on Linux.
 
 **1. Get Benedict.**
 
 ```bash
 git clone https://github.com/benedict-library/benedict.git
 cd benedict
+git checkout "$(git describe --tags --abbrev=0)"
 ```
+
+The last line selects the latest release, whose image the installer downloads instead of compiling.
 
 Keep this folder after installing: your project opens its library with the settings in it.
 
@@ -77,6 +80,10 @@ Replace `~/projects/notes` with your project folder (create it first if it does 
 
 The agent reads the project instructions the installer added (AGENTS.md, CLAUDE.md, GEMINI.md) and uses the library.
 
-You can also ask an agent to “install Benedict for this project”; it follows [install.md](install.md), asks where to start and tells you what the installer chose. To upgrade, run `git pull` in this folder and then `bin/install-project ~/projects/notes` again (`--start` is only for the first installation). See the [changelog](CHANGELOG.md) for what each version changed, the [installation guide](docs/docker-setup.md) for unattended setup and shelf or PostgreSQL connections, and the [Python compatibility commands](docs/python-compat.md) to try it without Docker.
+You can also ask an agent to “install Benedict for this project”; it follows [install.md](install.md), asks where to start and tells you what the installer chose. To upgrade, run `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"` in this folder and then `bin/install-project ~/projects/notes` again (`--start` is only for the first installation). See the [changelog](CHANGELOG.md) for what each version changed, the [installation guide](docs/docker-setup.md) for unattended setup and shelf or PostgreSQL connections, and **Without Docker** below to run it on a PC without Docker.
+
+**Without Docker.** One command installs the `benedict` and `courier` programs from the latest release (the hash is checked against the release's SHA256SUMS), creates a library and needs no administrator rights. Windows (PowerShell, no WSL): `irm https://raw.githubusercontent.com/benedict-library/benedict/main/install.ps1 | iex`. Linux or macOS: `curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh`. For the example library set `$env:BENEDICT_START='example'` first on Windows, or end the Linux and macOS line with `sh -s -- --start example`. To start the room service at sign-in, set `BENEDICT_AUTOSTART=1` (or pass `--autostart`); otherwise run `benedict room serve` before searching. The librarian schedule and semantic search of the Docker installation are not set up this way.
+
+**One person or several.** A library you use alone needs no boundary: install it as above. For another library on the same PC, run the installer again with a name (`--name work`, or `-Name work` on Windows); each library gets its own folder, database, room and sign-in entry. A library that other people or other agents use is installed with `--shared` (`-Shared`): its room then runs in the operating system's sandbox (bubblewrap on Linux, `sandbox-exec` on macOS, a low-integrity process on Windows), writes only its own folder and cannot read your other libraries, and others reach it through its gate with a pass you give them (`benedict gate pass add NAME`, see [the gate](docs/gate.md)). Without the sandbox the installer stops and says what is missing. No administrator rights are needed in any case.
 
 [Runtime and storage](docs/portability.md) · [Room commands and examples](docs/agent-usage.md) · [Courier](docs/courier.md) · [Verification](docs/verification.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

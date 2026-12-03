@@ -1,7 +1,7 @@
 # Install a library with an agent
 
 An agent can build the Docker image, create an installation profile and activate it.
-The host needs Docker, Compose and jq. From a source checkout, resolve the start choice before building the image with `docker compose build library`. When a release supplies a prebuilt image, use its pinned image. Installer and runtime commands execute inside that image.
+The host needs Docker, Compose and jq. From a source checkout, resolve the start choice before building the image with `docker compose build library`. A checkout at a release tag (for example `v0.3.0`) uses that release's image from `ghcr.io/benedict-library/benedict` instead of compiling; `BENEDICT_RELEASE_IMAGE` names another registry, and `--image` uses an image already on the machine. Each release also attaches the `benedict` and `courier` programs for Linux and macOS with a `SHA256SUMS` file. Installer and runtime commands execute inside that image.
 
 Before activation, show the workspace, storage and access modes, memory limit, and project instruction files to the user. Obtain approval for these changes.
 
@@ -138,3 +138,24 @@ actual start, end and result to the librarian room and the selected database. Us
 or a retrieval miss returns 1. An execution or journal failure returns 2 and stops the loop.
 For a finite schedule add `--iterations N --interval SECONDS`. To create a verified wiki snapshot
 on each cycle, also supply `--backup-dir /data/backups`.
+
+## Remove an installation
+
+Run these from the Benedict checkout with the project you installed. Removing goes in three steps, from the one
+that keeps everything to the one that cannot be undone; stop at the step you need.
+
+```bash
+profile=~/projects/notes/.benedict/profile.json
+PROJECT=$(jq -r .name "$profile")
+# 1. Stop the library: the containers go, the data volume, the image and the project files stay.
+LIBRARY_IMAGE=$PROJECT-library docker compose -p "$PROJECT" -f compose.yaml -f "$profile" --profile rooms down
+# 2. Also remove the image the installer tagged for this project.
+docker image rm "$PROJECT-library"
+# 3. Also remove the project's data volume: indexes, records, room snapshots and the embedding model
+#    (a wiki connected from a host folder stays where it is). Take a snapshot first; this cannot be undone.
+LIBRARY_IMAGE=$PROJECT-library docker compose -p "$PROJECT" -f compose.yaml -f "$profile" --profile rooms down --volumes
+```
+
+Then delete the project's `.benedict` folder and, in `AGENTS.md`, `CLAUDE.md` and `GEMINI.md`, the lines from
+`<!-- Benedict project instructions -->` to `<!-- End Benedict project instructions -->`. A shelf volume you
+created yourself (`--shelf-volume`, `--shelf-add-volume`) is external and is never removed by these commands.

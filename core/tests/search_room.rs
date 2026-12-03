@@ -279,6 +279,41 @@ fn cards_limit_the_catalog_to_pages_under_their_prefixes() {
 }
 
 #[test]
+fn a_card_is_titled_by_its_front_matter_and_not_by_a_comment_in_its_code() {
+    let library = Library::new();
+    let wiki = library.path().join("wiki");
+    fs::create_dir_all(&wiki).unwrap();
+    // Neither card has a heading; each holds a shell comment in a code block.
+    fs::write(
+        wiki.join("c-beacon.md"),
+        "---\ntitle: \"Harbor beacon\"\ndescription: \"Relay the beacon.\"\n---\n\n```bash\n# start the relay\n```\n",
+    )
+    .unwrap();
+    fs::write(
+        wiki.join("c-quay.md"),
+        "---\ntitle: \"Quay notes\"\ndescription: \"Notes on the quay.\"\n---\n\n```bash\n# harbor beacon check\n```\n",
+    )
+    .unwrap();
+    let row = json!({"wiki_root":"wiki","central":true,"cards":["c-"]});
+    fs::write(library.path().join("library.json"), json!({"version":1,"libraries":{"main":row}}).to_string()).unwrap();
+    library.ok(&["index"]);
+    let _room = library.room();
+    let found = library.ok(&["search", "harbor beacon"]);
+    assert_eq!(found["catalog"][0]["path"], "c-beacon.md", "{found}");
+    assert_eq!(found["catalog"][0]["title"], "Harbor beacon", "{found}");
+    // A library indexed by an earlier release keeps that release's title until the page is written again: the next
+    // index corrects it although the text did not change.
+    rusqlite::Connection::open(library.path().join("library.sqlite3"))
+        .unwrap()
+        .execute("UPDATE benedict_catalog SET title='start the relay' WHERE path='c-beacon.md'", [])
+        .unwrap();
+    let again = library.ok(&["index"]);
+    assert_eq!(again["changed"], 1, "{again}");
+    let found = library.ok(&["search", "harbor beacon"]);
+    assert_eq!(found["catalog"][0]["title"], "Harbor beacon", "{found}");
+}
+
+#[test]
 fn a_changed_or_removed_document_shows_in_the_next_search() {
     let library = Library::fixture();
     library.ok(&["index"]);

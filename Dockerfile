@@ -1,10 +1,4 @@
-# Rust CLI with SQLite and PostgreSQL support. Compatibility adapters use the bundled Python runtime.
-# Optional Rust tokenizer (native/, standard library only): the same words as the Python one.
-FROM rust:1.93.1-slim-trixie@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956 AS native
-WORKDIR /src
-COPY native /src
-RUN cargo build --release --locked --offline
-
+# Rust CLI with SQLite and PostgreSQL support.
 FROM rust:1.93.1-slim-trixie@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956 AS core
 WORKDIR /src/core
 COPY core /src/core
@@ -28,20 +22,17 @@ RUN npm ci --omit=optional --ignore-scripts --no-audit --no-fund \
     && node fetch-models.mjs /opt/readers/models \
     && chmod -R a+rX /opt/readers
 
-FROM python:3.11-slim-trixie@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535 AS lexical
-ENV BENEDICT_CLI=/usr/local/bin/benedict PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 LIBRARY_CONFIG=/data/library.json LIBRARY_DB=/data/library.sqlite3 PYTHONPATH=/app/runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS lexical
+ENV LANG=C.UTF-8 LIBRARY_CONFIG=/data/library.json LIBRARY_DB=/data/library.sqlite3
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client git acl libstdc++6 && rm -r /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates postgresql-client git acl libstdc++6 && rm -r /var/lib/apt/lists/*
 COPY --from=core /usr/local/bin/benedict /usr/local/bin/benedict
 COPY --from=readers /usr/local/bin/node /usr/local/bin/node
 COPY --from=readers /opt/readers /opt/readers
 ENV BENEDICT_KORDOC=/opt/readers/node_modules/kordoc/dist/cli.js
 ENV BENEDICT_READER=/opt/readers/read.mjs KORDOC_MODEL_CACHE=/opt/readers/models KORDOC_OFFLINE=1
-COPY bin /app/bin
-COPY library_local.py skill_publish.py AGENTS.md /app/
+COPY AGENTS.md /app/
 COPY docs /app/docs
-COPY runtime /app/runtime
-COPY rooms /app/rooms
 COPY examples /app/examples
 # COPY keeps the checkout's file modes; a checkout made with a private umask must still be readable.
 RUN chmod -R a+rX /app && mkdir /data && chown 10001:10001 /data
@@ -49,12 +40,7 @@ USER 10001:10001
 ENTRYPOINT ["benedict"]
 CMD ["--help"]
 
-# Vector image: adds the PostgreSQL client module for hybrid (pgvector) search. Building it downloads that package.
+# The vector tag stays for installations that name it. Semantic search is part of the Rust CLI, so it is the same image.
 FROM lexical AS vector
-USER root
-RUN pip install --no-cache-dir psycopg2-binary==2.9.10
-COPY --from=native /src/target/release/liblibrary_native.so /app/runtime/
-ENV LIBRARY_NATIVE=on
-USER 10001:10001
 
 FROM lexical

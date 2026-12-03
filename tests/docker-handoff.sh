@@ -12,7 +12,7 @@ trap cleanup EXIT
 "${compose[@]}" run --rm -T -e LIBRARY_START=example library setup --activate |
   jq -e '.database_ready == true' >/dev/null
 "${compose[@]}" run --rm -T --entrypoint sh library -ec '
-  test -f /app/rooms/room_read.py && test ! -e /app/rooms/room_query.py
+  test ! -e /app/rooms && test ! -e /app/runtime && ! command -v python3
   test -r /shelf/river-field-note.md && test ! -w /shelf/river-field-note.md
   cmp /app/examples/golden.jsonl /data/golden/main.jsonl'
 source=shelf:river-field-note.md

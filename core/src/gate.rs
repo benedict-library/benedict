@@ -5,7 +5,12 @@
 //! program and returns its output. Results are masked and recorded exactly as on
 //! the command line. Anything else (other commands, `--config`, `--web`, unknown
 //! options) is refused, so a caller reaches the library and nothing beside it.
+//!
+//! Every request shows a pass (`"token"`) that the library's owner issued with `benedict gate pass add NAME`; a
+//! request without one is refused before anything else is read. The library keeps only each pass's SHA-256, in
+//! `gate-passes` beside its registry, and `benedict gate pass remove NAME` takes a pass back at once.
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -71,6 +76,119 @@ pub fn allowed(request: &Value) -> Result<Vec<String>> {
     }
     Ok(out)
 }
+
+const NEED_PASS: &str = "this gate needs a pass: ask the library's owner for one (benedict gate pass add NAME) and \
+put it in the gate row's \"token\"";
+const NO_PASSES: &str =
+    "this gate has issued no pass yet: the library's owner runs benedict gate pass add NAME";
+
+/// The file of issued passes: one line per pass, its name and the SHA-256 of its text.
+fn passes_file() -> std::path::PathBuf {
+    crate::rooms::data_dir().join("gate-passes")
+}
+
+fn passes() -> Vec<(String, String)> {
+    std::fs::read_to_string(passes_file())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(name, hash)| (name.to_owned(), hash.trim().to_owned()))
+        .collect()
+}
+
+fn save_passes(kept: &[(String, String)]) -> Result<()> {
+    let text: String = kept.iter().map(|(name, hash)| format!("{name} {hash}\n")).collect();
+    let path = passes_file();
+    // `create` asks for a new file; an existing one is replaced and keeps its permissions.
+    crate::files::atomic(&path, text.as_bytes(), !path.exists())
+}
+
+fn digest(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+/// Compare in time that does not depend on where the first difference is.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// A request passes when it shows the text of a pass the library still keeps. The passes are read for every
+/// request, so a removed pass stops working at once.
+fn admitted(request: &Value) -> Result<()> {
+    let kept = passes();
+    if kept.is_empty() {
+        return Err(NO_PASSES.into());
+    }
+    let shown = request["token"].as_str().ok_or(NEED_PASS)?;
+    let hash = digest(shown);
+    if kept.iter().any(|(_, h)| same(h, &hash)) {
+        Ok(())
+    } else {
+        Err(NEED_PASS.into())
+    }
+}
+
+/// 256 random bits as hex, from the operating system's random source.
+fn random_token() -> Result<String> {
+    #[cfg(unix)]
+    {
+        let mut bytes = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|e| format!("cannot read random bytes: {e}"))?;
+        Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::hash::{BuildHasher, Hasher};
+        // Each RandomState is keyed from the operating system's random source (see the room's token).
+        Ok((0..4u64)
+            .map(|i| {
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u64(i);
+                format!("{:016x}", h.finish())
+            })
+            .collect())
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// `benedict gate pass add NAME | list | remove NAME`
+fn pass(args: &[String]) -> Result<()> {
+    let mut kept = passes();
+    match args {
+        [cmd, name] if cmd == "add" => {
+            if !valid_name(name) {
+                return Err("a pass name is 1 to 64 letters, digits, '-', '_' or '.'".into());
+            }
+            let token = random_token()?;
+            kept.retain(|(n, _)| n != name);
+            kept.push((name.clone(), digest(&token)));
+            save_passes(&kept)?;
+            crate::out::line(json!({"pass":name,"token":token,
+                "note":"shown once: give it to the caller, who puts it in the gate row's \"token\""}));
+        }
+        [cmd] if cmd == "list" => {
+            crate::out::line(json!({"passes":kept.iter().map(|(n, _)| n).collect::<Vec<_>>()}));
+        }
+        [cmd, name] if cmd == "remove" => {
+            let before = kept.len();
+            kept.retain(|(n, _)| n != name);
+            if kept.len() == before {
+                return Err(format!("no pass named {name}"));
+            }
+            save_passes(&kept)?;
+            crate::out::line(json!({"removed":name}));
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+const USAGE: &str = "usage: benedict gate --listen HOST:PORT | gate pass add NAME | gate pass list | gate pass remove NAME";
 
 fn answer(stream: &mut TcpStream, value: &Value) {
     let _ = writeln!(stream, "{value}");
@@ -143,7 +261,7 @@ fn handle(mut stream: TcpStream) {
         Ok(v) => v,
         Err(_) => return answer(&mut stream, &json!({"error": "send one JSON line"})),
     };
-    let reply = match allowed(&request) {
+    let reply = match admitted(&request).and_then(|_| allowed(&request)) {
         Ok(args) => run_one(&args),
         Err(e) => json!({ "error": e }),
     };
@@ -153,8 +271,12 @@ fn handle(mut stream: TcpStream) {
 /// `benedict gate --listen ADDRESS`
 pub fn run(args: &[String]) -> Result<()> {
     match args {
+        [flag, address] if flag == "--listen" && crate::sandbox::wanted() => {
+            std::process::exit(crate::sandbox::again(&["gate", "--listen", address])?)
+        }
         [flag, address] if flag == "--listen" => listen(address),
-        _ => Err("usage: benedict gate --listen HOST:PORT".into()),
+        [cmd, rest @ ..] if cmd == "pass" => pass(rest),
+        _ => Err(USAGE.into()),
     }
 }
 
@@ -174,7 +296,7 @@ pub fn open_beside_room() {
 
 fn listen(address: &str) -> Result<()> {
     let listener = TcpListener::bind(address).map_err(|e| format!("gate {address}: {e}"))?;
-    eprintln!("gate ready on {address}: search and read only");
+    eprintln!("gate ready on {address}: search and read only, for callers with a pass");
     let running = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         if running.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {

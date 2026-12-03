@@ -27,7 +27,7 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub(crate) fn open(config: &Path) -> Result<Self> {
-        let path = fs::canonicalize(config).map_err(|e| format!("{}: {e}", config.display()))?;
+        let path = crate::files::real_path(config).map_err(|e| format!("{}: {e}", config.display()))?;
         let mut data = read_json(&path)?;
         let invalid = "registry requires version 1 and nonempty libraries object";
         if data["version"] != 1 {
@@ -48,13 +48,7 @@ impl Registry {
             let obj = row
                 .as_object()
                 .ok_or_else(|| format!("invalid library row: {key}"))?;
-            if obj.keys().any(|k| {
-                !matches!(
-                    k.as_str(),
-                    "wiki_root" | "shelf_root" | "central" | "name" | "status" | "reads" | "dirs" | "cards" | "gate"
-                        | "sections" | "terms" | "tools"
-                )
-            }) {
+            if obj.keys().any(|k| !NATIVE_FIELDS.contains(&k.as_str())) {
                 return Ok(false);
             }
             if (row["wiki_root"].as_str().unwrap_or("").is_empty() && !obj.contains_key("gate"))
@@ -75,6 +69,12 @@ impl Registry {
                     "a gate row names HOST:PORT, holds no wiki_root or shelf_root and is not central: {key}"
                 ));
             }
+            // A gate row may carry the pass its gate's owner issued (benedict gate pass add NAME).
+            if let Some(token) = obj.get("token")
+                && (!obj.contains_key("gate") || token.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(format!("a token belongs to a gate row and is the pass's text: {key}"));
+            }
             if let Some(dirs) = obj.get("dirs") {
                 let dirs = dirs
                     .as_array()
@@ -89,6 +89,11 @@ impl Registry {
                 }
             }
             crate::sections::check(key, row)?;
+            if let Some(maxd) = obj.get("maxd")
+                && !maxd.as_f64().is_some_and(|d| (0.0..=2.0).contains(&d))
+            {
+                return Err(format!("maxd must be a vector distance from 0 to 2: {key}"));
+            }
             if let Some(cards) = obj.get("cards")
                 && !cards
                     .as_array()
@@ -145,7 +150,7 @@ impl Registry {
             .parent()
             .unwrap()
             .join(row["wiki_root"].as_str().ok_or("missing wiki_root")?);
-        let root = fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        let root = crate::files::real_path(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         if !root.is_dir() {
             return Err("wiki_root is not a directory".into());
         }
@@ -204,6 +209,34 @@ impl Registry {
 
 pub fn simple(config: &Path) -> Result<bool> {
     Registry::open(config)?.simple()
+}
+
+/// The fields a library row may hold. Rows with other fields (room-backed registries) were served by the Python
+/// compatibility adapter, which Benedict no longer starts.
+const NATIVE_FIELDS: [&str; 14] = [
+    "wiki_root", "shelf_root", "central", "name", "status", "reads", "dirs", "cards", "gate", "sections", "terms",
+    "tools", "maxd", "token",
+];
+
+/// The fields of a registry's rows that only the retired Python compatibility adapter understood, for the error
+/// that names them.
+pub fn adapter_fields(config: &Path) -> Vec<String> {
+    let Some(rows) = fs::read_to_string(config)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v["libraries"].as_object().cloned())
+    else {
+        return Vec::new();
+    };
+    let mut fields: Vec<String> = rows
+        .values()
+        .filter_map(Value::as_object)
+        .flat_map(|row| row.keys().cloned())
+        .filter(|k| !NATIVE_FIELDS.contains(&k.as_str()))
+        .collect();
+    fields.sort();
+    fields.dedup();
+    fields
 }
 
 /// The libraries a librarian started without --library keeps: every active library of the registry whose pages
@@ -304,7 +337,10 @@ pub(crate) fn words(text: &str) -> impl Iterator<Item = String> {
     output.into_iter()
 }
 
+/// A page's text as the library reads it: LF line ends, and without the byte order mark (U+FEFF) that Windows
+/// editors write at the start of UTF-8, so the first heading is still the title.
 fn normalize_newlines(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
@@ -324,7 +360,7 @@ fn discover(
     // A folder or page that another tool removes while the wiki is walked is left out: it is gone, so the
     // index should not hold it. Other errors name the path.
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
-    let resolved = match fs::canonicalize(dir) {
+    let resolved = match crate::files::real_path(dir) {
         Ok(resolved) => resolved,
         Err(e) if gone(&e) => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", dir.display())),
@@ -351,13 +387,9 @@ fn discover(
         if kind.is_dir() {
             discover(root, &path, seen, unreadable, visit)?;
         } else if path.extension().is_some_and(|e| e == "md") {
-            let relative = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
+            let relative = slash(path.strip_prefix(root).unwrap());
             if relative != "log.md" && !seen.contains(&relative) {
-                let Ok(target) = fs::canonicalize(&path) else {
+                let Ok(target) = crate::files::real_path(&path) else {
                     continue;
                 };
                 if target.starts_with(root) && target.is_file() {
@@ -488,11 +520,7 @@ fn indexed(path: String, text: &str, hash: String) -> IndexedDoc {
     for word in words(text) {
         *counter.entry(word).or_insert(0u64) += 1;
     }
-    let title = text
-        .lines()
-        .find(|s| s.starts_with("# "))
-        .map_or(path.as_str(), |s| s.trim_start_matches(['#', ' ']))
-        .replace('\0', "");
+    let title = title(text).unwrap_or(&path).replace('\0', "");
     IndexedDoc {
         title,
         summary: summary(text).replace('\0', ""),
@@ -501,6 +529,32 @@ fn indexed(path: String, text: &str, hash: String) -> IndexedDoc {
         terms: counter.into_iter().collect(),
         path,
     }
+}
+
+/// A document's title: its first level-one heading outside code blocks, otherwise its front matter title. A line
+/// that begins with `# ` inside a code block is a comment of the code, not a heading.
+fn title(text: &str) -> Option<&str> {
+    let mut front = None;
+    let mut body = text;
+    if let Some(rest) = text.strip_prefix("---\n")
+        && let Some(end) = rest.find("\n---")
+    {
+        front = rest[..end]
+            .lines()
+            .find_map(|l| l.strip_prefix("title:"))
+            .map(|v| v.trim().trim_matches(['"', '\'']).trim())
+            .filter(|v| !v.is_empty());
+        body = &rest[end + 4..];
+    }
+    let mut code = false;
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            code = !code;
+        } else if !code && line.starts_with("# ") {
+            return Some(line.trim_start_matches(['#', ' ']));
+        }
+    }
+    front
 }
 
 /// How much of a summary a catalog row shows: about four lines of a terminal, so the three rows of a search
@@ -567,6 +621,12 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
     } else {
         index_store::hashes(key)?
     };
+    // A document whose title reads differently now is written again, so a library indexed by an earlier release
+    // takes the current titles without its text changing.
+    let titles = if reset { HashMap::new() } else { index_store::titles(key)? };
+    let stale = |path: &str, text: &str| {
+        titles.get(path).is_some_and(|t| *t != title(text).unwrap_or(path).replace('\0', ""))
+    };
     let (mut documents, mut changed, mut removed) = (0u64, 0u64, 0u64);
     let new_state = |documents| IndexState {
         root: root_text.clone(),
@@ -583,7 +643,7 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
         && match each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
             documents += 1;
             let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
-            if left.remove(&path).as_deref() != Some(hash.as_str()) {
+            if left.remove(&path).as_deref() != Some(hash.as_str()) || stale(&path, &text) {
                 if held.len() == HELD {
                     return Err(MANY.into());
                 }
@@ -619,7 +679,7 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
             each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
                 documents += 1;
                 let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
-                if known.remove(&path).as_deref() != Some(hash.as_str()) {
+                if known.remove(&path).as_deref() != Some(hash.as_str()) || stale(&path, &text) {
                     changed += 1;
                     sink(IndexEntry::Document(indexed(path, &text, hash)))?;
                 }
@@ -688,33 +748,33 @@ pub(crate) fn folders(config: &Path, key: &str) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
-pub fn refresh(config: &Path, key: &str, path: Option<&Path>) -> Result<()> {
-    index(config, key)?;
-    if std::env::var_os("LIBRARY_ROOM_HOME").is_some_and(|s| !s.is_empty()) {
-        let mut cmd = std::process::Command::new("python3");
-        cmd.arg(crate::app().join("bin/room_sync.py"))
-            .arg("--config")
-            .arg(config)
-            .args(["--library", key]);
-        if let Some(path) = path {
-            cmd.arg("--path").arg(path);
-        }
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "index written but room sync failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
+/// A wiki path as the index and agents write it: with "/" on every system, so a page has one name.
+pub(crate) fn slash(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
     }
-    Ok(())
+}
+
+/// Index again after a page was written. The room service reads the index itself.
+pub fn refresh(config: &Path, key: &str, _page: Option<&Path>) -> Result<()> {
+    index(config, key).map(|_| ())
 }
 
 /// One library's hits, from the search room that holds its index in memory. Without the room
 /// nothing is searched: reading the files here instead would hide that the room is not running.
-/// The gate address of a library that runs in another container, from its registry row.
-fn gate<'a>(reg: &'a Registry, key: &str) -> Option<&'a str> {
-    reg.rows.get(key)?.get("gate")?.as_str()
+/// The gate of a library that runs in another container, from its registry row: its address and the pass to show.
+fn gate<'a>(reg: &'a Registry, key: &str) -> Option<Gate<'a>> {
+    let row = reg.rows.get(key)?;
+    Some(Gate { address: row.get("gate")?.as_str()?, token: row.get("token").and_then(Value::as_str) })
+}
+
+#[derive(Clone, Copy)]
+struct Gate<'a> {
+    address: &'a str,
+    token: Option<&'a str>,
 }
 
 /// How long a search or read sent with --library waits for a gate: the gate itself stops a command after
@@ -745,15 +805,16 @@ fn search_in(
     vector: bool,
 ) -> Result<Value> {
     match gate(reg, key) {
-        Some(address) => through_gate(address, "search", vec!["--top".into(), top.to_string(), query.into()], wait),
+        Some(g) => through_gate(g, "search", vec!["--top".into(), top.to_string(), query.into()], wait),
         None => search_one(reg, key, query, top, vector),
     }
 }
 
 /// One request to a library's gate (docs/gate.md): one JSON line out, one JSON line back.
-fn through_gate(address: &str, cmd: &str, args: Vec<String>, wait: std::time::Duration) -> Result<Value> {
+fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Duration) -> Result<Value> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpStream, ToSocketAddrs};
+    let address = gate.address;
     let fail = |e: &dyn std::fmt::Display| format!("gate {address}: {e}");
     let target = address
         .to_socket_addrs()
@@ -763,7 +824,11 @@ fn through_gate(address: &str, cmd: &str, args: Vec<String>, wait: std::time::Du
     let stream = TcpStream::connect_timeout(&target, wait.min(std::time::Duration::from_secs(3)))
         .map_err(|e| fail(&e))?;
     stream.set_read_timeout(Some(wait)).map_err(|e| fail(&e))?;
-    writeln!(&stream, "{}", json!({"cmd":cmd,"args":args})).map_err(|e| fail(&e))?;
+    let mut request = json!({"cmd":cmd,"args":args});
+    if let Some(token) = gate.token {
+        request["token"] = json!(token);
+    }
+    writeln!(&stream, "{request}").map_err(|e| fail(&e))?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line).map_err(|e| fail(&e))?;
     let value: Value = serde_json::from_str(line.trim()).map_err(|_| fail(&"no JSON answer"))?;
@@ -860,7 +925,7 @@ pub(crate) fn read(reg: &Registry, key: &str, path: &str, pages: Option<&str>) -
     if !relative(path) {
         return Err("path must be relative and remain inside the selected library".into());
     }
-    let target = fs::canonicalize(root.join(path)).map_err(|e| e.to_string())?;
+    let target = crate::files::real_path(root.join(path)).map_err(|e| e.to_string())?;
     let rel = target
         .strip_prefix(&root)
         .map_err(|_| "symlink escapes selected library")?;
@@ -869,7 +934,7 @@ pub(crate) fn read(reg: &Registry, key: &str, path: &str, pages: Option<&str>) -
     }
     let text = fs::read_to_string(&target).map_err(|e| e.to_string())?;
     Ok(
-        json!({"library":key,"path":rel,"text":normalize_newlines(&text),"sha256":format!("{:x}",Sha256::digest(text.as_bytes()))}),
+        json!({"library":key,"path":slash(rel),"text":normalize_newlines(&text),"sha256":format!("{:x}",Sha256::digest(text.as_bytes()))}),
     )
 }
 
@@ -999,7 +1064,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
             .collect();
         let output = match cmd {
             "read" => match gate(reg, name) {
-                Some(address) => through_gate(address, "read", read_args(query, pages), GATE_DIRECT)?,
+                Some(g) => through_gate(g, "read", read_args(query, pages), GATE_DIRECT)?,
                 None => read(reg, name, query, pages)?,
             },
             "index" if gate(reg, name).is_some() => {
@@ -1008,12 +1073,22 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
             "index" => build_index(reg, name)?,
             _ => search_in(reg, name, query, top, GATE_DIRECT, side.is_some())?,
         };
+        // The central row's `maxd` keeps only the hits of a read library within that vector distance of the
+        // question; a hit whose library measured no distance cannot be judged and stays.
+        let maxd = reg.rows[name]["maxd"].as_f64();
         let near = asked
             .into_iter()
             .map(|(other, handle)| {
                 let mut row = json!({"library":other,"name":reg.rows[other].get("name").unwrap_or(&json!(other))});
                 match handle.join().unwrap_or_else(|_| Err(format!("search of {other} failed"))) {
-                    Ok(h) => row["hits"] = h["hits"].clone(),
+                    Ok(h) => {
+                        let hits = h["hits"].as_array().cloned().unwrap_or_default();
+                        let within = |hit: &Value| maxd.is_none_or(|m| hit["distance"].as_f64().is_none_or(|d| d <= m));
+                        row["hits"] = Value::Array(hits.into_iter().filter(within).collect());
+                        if let Some(m) = maxd {
+                            row["maxd"] = json!(m);
+                        }
+                    }
                     Err(e) => row["error"] = json!(e),
                 }
                 row
@@ -1092,9 +1167,9 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         code = rc;
     }
     if as_text {
-        print!("{}", text(cmd, reg, name, &output));
+        crate::out::print(&text(cmd, reg, name, &output));
     } else {
-        println!("{output}");
+        crate::out::line(&output);
     }
     Ok(Some(code))
 }
@@ -1167,6 +1242,9 @@ fn hit_line(hit: &Value) -> String {
     }
     if let Some(by) = hit["cited_by"].as_str() {
         tail.push(if korean() { format!("[근거로 인용한 답: {by}]") } else { format!("[cited by {by}]") });
+    }
+    if let Some(d) = hit["distance"].as_f64() {
+        tail.push(if korean() { format!("[거리 {d}]") } else { format!("[distance {d}]") });
     }
     if tail.is_empty() {
         path.to_owned()
@@ -1256,7 +1334,12 @@ fn text(cmd: &str, reg: &Registry, name: &str, out: &Value) -> String {
         if let Some(e) = n["error"].as_str() {
             s += &format!("## {} — {other}: {} ({e})\n", label("other"), label("failed"));
         } else if hits.is_empty() {
-            s += &format!("## {} — {other}: {}\n", label("other"), label("none"));
+            let limit = match (n["maxd"].as_f64(), korean()) {
+                (Some(m), true) => format!(" (거리 {m} 안)"),
+                (Some(m), false) => format!(" (within distance {m})"),
+                (None, _) => String::new(),
+            };
+            s += &format!("## {} — {other}: {}{limit}\n", label("other"), label("none"));
         } else {
             let top = if korean() { format!("그 도서관 순위 {}건", hits.len()) } else { format!("its top {}", hits.len()) };
             s += &format!("## {} — {other} ({top})\n", label("other"));
@@ -1335,7 +1418,7 @@ fn sections(
     seen.save();
 }
 
-/// The web step after the inside results. LIBRARY_WEB_CMD is a shell command line; it receives the library key and
+/// The web step after the inside results. LIBRARY_WEB_CMD is a command line (`crate::command_line`); it receives the library key and
 /// the search terms as two more arguments and nothing else. Without it nothing leaves the library and the step says
 /// how an agent keeps a public source it found itself.
 fn web_step(key: &str, query: &str) -> Result<(Value, i32)> {
@@ -1357,7 +1440,7 @@ fn web_step(key: &str, query: &str) -> Result<(Value, i32)> {
 }
 
 /// The side step of a search: what a deployment shows beside the hits, such as today's pages or its decision
-/// records. LIBRARY_SIDE_CMD is a shell command line that receives the library key and the search terms like the web
+/// records. LIBRARY_SIDE_CMD is a command line that receives the library key and the search terms like the web
 /// step. It starts before the search and is collected after it, so it adds no time unless it is the slower of the two.
 /// It is optional like the query embedding, so by default it may hold the hits no longer than that does;
 /// LIBRARY_SIDE_TIMEOUT (whole seconds) changes the limit. Its standard input brings the question's vector, one JSON
@@ -1384,7 +1467,8 @@ fn seconds(name: &str, default: u64) -> Result<u64> {
     }
 }
 
-/// A deployment's command line, run through `sh` with the library key and the search terms as its last two arguments
+/// A deployment's command line (`crate::command_line`: `sh` on Unix, the program itself on Windows) with the library
+/// key and the search terms as its last two arguments
 /// and nothing else. It is stopped when its limit passes, and when the search ends without collecting it.
 struct Step {
     what: &'static str,
@@ -1398,21 +1482,19 @@ struct Step {
 
 impl Step {
     fn start(what: &'static str, cmd: &str, key: &str, query: &str, limit: u64, piped: bool) -> Result<Step> {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         let io = |e: std::io::Error| format!("{what} step: {e}");
         let out = tempfile::tempfile().map_err(io)?;
         let err = tempfile::tempfile().map_err(io)?;
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{cmd} \"$@\""))
-            .arg("sh")
+        let (mut command, program) = crate::command_line(cmd).map_err(|e| format!("{what} step: {e}"))?;
+        let mut child = command
             .arg(key)
             .arg(query)
             .stdin(if piped { Stdio::piped() } else { Stdio::null() })
             .stdout(out.try_clone().map_err(io)?)
             .stderr(err.try_clone().map_err(io)?)
             .spawn()
-            .map_err(io)?;
+            .map_err(|e| crate::start_error(&program, &format!("{what} step"), e))?;
         let deadline = Instant::now() + std::time::Duration::from_secs(limit);
         let input = child.stdin.take();
         Ok(Step { what, child, input, out, err, limit, deadline })

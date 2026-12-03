@@ -14,8 +14,6 @@
 
 use regex::RegexBuilder;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -238,12 +236,52 @@ fn home_state() -> PathBuf {
     if let Ok(h) = std::env::var("COURIER_HOME") {
         return PathBuf::from(h);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    // Windows sets USERPROFILE rather than HOME.
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".local/state/library/courier")
 }
 
+/// Files only the owner may read: 0600 on Unix. Windows gives a new file the access list of its folder,
+/// which in the user's profile admits the user alone.
+pub fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
+}
+
+/// The command runs in its own process group so a stop at the limit ends everything it started.
+fn own_group(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    // CREATE_NEW_PROCESS_GROUP
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0000_0200);
+    command
+}
+
+/// bash as the user's PATH names it. Windows looks in System32 before PATH, where bash.exe is WSL's launcher, so
+/// courier finds Git Bash (or another bash on PATH) itself.
+fn bash() -> Command {
+    #[cfg(windows)]
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join("bash.exe");
+        if candidate.is_file() && !candidate.starts_with(std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_default().join("System32")) {
+            return Command::new(candidate);
+        }
+    }
+    Command::new("bash")
+}
+
+/// Stop the command and everything it started.
+fn stop_tree(pid: u32) {
+    #[cfg(unix)]
+    let _ = Command::new("kill").args(["-9", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
+    #[cfg(windows)]
+    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 fn ledger(dir: &PathBuf, row: serde_json::Value) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("ledger.jsonl")) {
+    if let Ok(mut f) = private(std::fs::OpenOptions::new().create(true).append(true)).open(dir.join("ledger.jsonl")) {
         let _ = writeln!(f, "{row}");
     }
 }
@@ -307,24 +345,38 @@ fn main() {
     let show_all = std::env::var("COURIER_SHOW").ok().and_then(|s| s.parse().ok()).unwrap_or(3000usize);
 
     let t0 = Instant::now();
-    let mut child = match Command::new("bash")
-        .arg("-c")
-        .arg(script(&a.cmd, sandbox.as_deref()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
+    let mut child = match own_group(
+        bash()
+            .arg("-c")
+            .arg(script(&a.cmd, sandbox.as_deref()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .spawn()
     {
         Ok(c) => c,
+        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => {
+            refuse("cannot start bash: courier runs commands with bash; on Windows put Git Bash (Git for Windows) on PATH")
+        }
         Err(e) => refuse(&format!("cannot start bash: {e}")),
     };
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
+    let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    {
+        let collected = collected.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                collected.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+            let _ = read_tx.send(());
+        });
+    }
     // wake as soon as the child ends; past the limit, kill the whole process group
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -335,14 +387,21 @@ fn main() {
     let (code, stopped) = match rx.recv_timeout(Duration::from_secs(a.timeout)) {
         Ok(c) => (c, false),
         Err(_) => {
-            let _ = Command::new("kill").args(["-9", "--", &format!("-{pid}")]).stderr(Stdio::null()).status();
+            stop_tree(pid);
             (124, true)
         }
     };
-    let out = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    // After a stop, a process that escaped the stop may still hold the output pipe: keep what came within a few
+    // seconds instead of waiting for it.
+    if stopped {
+        let _ = read_rx.recv_timeout(Duration::from_secs(5));
+    } else {
+        let _ = read_rx.recv();
+    }
+    let out = String::from_utf8_lossy(&collected.lock().unwrap()).into_owned();
     let ms = t0.elapsed().as_millis() as u64;
     let full = dir.join("runs").join(format!("{day}-{}.txt", std::process::id()));
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&full) {
+    if let Ok(mut f) = private(std::fs::OpenOptions::new().create(true).write(true).truncate(true)).open(&full) {
         let _ = f.write_all(out.as_bytes());
     }
     let fp = full.to_string_lossy().into_owned();

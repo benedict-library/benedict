@@ -40,7 +40,7 @@ If the command finished but the library was unavailable during delivery, run `co
   they are. Longer output shows head lines (up to 20, within a third of the limit) and tail lines (up to 40, within the
   rest) and one line naming the hidden range and the file that holds everything
   (`… 140 lines hidden (lines 21-160 of <file>)`), so what the agent reads stays near the limit however few or long
-  the lines are. Nothing is cut silently. Read the hidden part with the library's `read.py --lines`.
+  the lines are. Nothing is cut silently. Read the hidden part from that file.
 - **Same exit code.** The command's exit code is the courier's. A time limit (`--timeout`, default 300 s) stops the
   whole process group and exits 124.
 - **Ledger.** `ledger.jsonl` in the state folder: time, reason, command (first 300 characters), exit code, time,
