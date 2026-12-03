@@ -123,7 +123,7 @@ does not run a shared library without the boundary";
     pub fn run(own: &Path, write: &[std::path::PathBuf], hide: &[std::path::PathBuf], program: &[String]) -> Result<i32> {
         let _ = own;
         let mut c = Command::new("bwrap");
-        c.args(["--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+        c.args(["--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
         for dir in write {
             c.arg("--bind").arg(dir).arg(dir);
         }
