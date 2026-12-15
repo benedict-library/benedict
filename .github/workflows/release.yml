@@ -150,8 +150,13 @@ jobs:
           image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/benedict
           version=${GITHUB_REF_NAME#v}
           mkdir assets && cd assets
-          gh release download "$GITHUB_REF_NAME" --pattern 'benedict-*.tar.gz' --pattern 'benedict-*.zip'
-          sha256sum benedict-*.tar.gz benedict-*.zip > SHA256SUMS
+          # GitHub keeps each uploaded asset's SHA-256 (digest): reading it adds no download to the release's count,
+          # so the count shows the users' downloads only.
+          gh api "repos/$GH_REPO/releases/tags/$GITHUB_REF_NAME" \
+            --jq '.assets[] | select(.name | test("^benedict-.*\\.(tar\\.gz|zip)$")) | "\(.digest) \(.name)"' > digests
+          [ "$(wc -l < digests)" -eq 5 ] || { echo "expected 5 program archives, found $(wc -l < digests)" >&2; exit 1; }
+          ! grep -v '^sha256:[0-9a-f]\{64\} ' digests || { echo "an archive has no SHA-256 digest" >&2; exit 1; }
+          { grep '\.tar\.gz$' digests | sort -k2; grep '\.zip$' digests | sort -k2; } | sed 's/^sha256:\([0-9a-f]*\) /\1  /' > SHA256SUMS
           for tag in "$version" "$version-vector"; do
             printf '%s@%s\n' "$image:$tag" "$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
           done > IMAGES
