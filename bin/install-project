@@ -7,11 +7,11 @@ source_args=()
 answer_args=()
 progress=
 librarian=on
-given_database= given_memory= given_shelf= given_shelf_volume= given_shelf_subpath= given_autostart= given_transcripts= given_semantic=
-given_embed_url= given_embed_model= given_image=
+given_database= given_secret= given_memory= given_shelf= given_shelf_volume= given_shelf_subpath= given_autostart= given_transcripts= given_semantic=
+given_embed_url= given_embed_model= given_image= given_central=
 shelf_changes=()
 usage() {
-  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--shelf-add NAME=DIR] [--shelf-add-volume NAME=VOLUME[:SUBPATH]] [--shelf-remove NAME|unnamed] [--autostart on|off] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]'
+  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--shelf-add NAME=DIR] [--shelf-add-volume NAME=VOLUME[:SUBPATH]] [--shelf-remove NAME|unnamed] [--autostart on|off] [--central new|HOST:PORT] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]'
 }
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
 while [[ ${1:-} == --* ]]; do
@@ -28,12 +28,16 @@ while [[ ${1:-} == --* ]]; do
       given_database=$2 ;;
     --database-secret-file)
       [[ -f $2 ]] || { echo 'select an existing database secret file' >&2; exit 2; }
-      answer_args+=(--database-secret-file "$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")") ;;
+      given_secret=$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")
+      answer_args+=(--database-secret-file "$given_secret") ;;
     --memory)
       given_memory=$2 ;;
     --autostart)
       [[ $2 == on || $2 == off ]] || { echo 'expected --autostart on or off' >&2; exit 2; }
       given_autostart=$2 ;;
+    --central)
+      [[ $2 == new || $2 =~ ^[^[:space:]/@]+:[0-9]+$ ]] || { echo 'expected --central new or HOST:PORT (the gate of the central library)' >&2; exit 2; }
+      given_central=$2 ;;
     --librarian)
       [[ $2 == on || $2 == off ]] || { echo 'expected --librarian on or off' >&2; exit 2; }
       librarian=$2 ;;
@@ -162,8 +166,18 @@ else
     project=benedict-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
   fi
 fi
-given=$given_database$given_memory$given_shelf$given_shelf_volume$given_shelf_subpath$given_autostart$given_transcripts
-if [[ -f $profile ]] && { (( ${#source_args[@]} + ${#answer_args[@]} )) || [[ -n $given ]]; }; then
+given=$given_memory$given_shelf$given_shelf_volume$given_shelf_subpath$given_autostart$given_transcripts$given_central
+# An installed library may move its database to PostgreSQL; its other choices stay in its profile.
+move_database=false
+if [[ -f $profile && $given_database == postgres ]]; then
+  [[ -n $given_secret ]] || { echo '--database postgres needs --database-secret-file FILE' >&2; exit 2; }
+  [[ $profile == "$state/profile.json" ]] || { echo '--database postgres moves only the profile the installer keeps in PROJECT/.benedict' >&2; exit 2; }
+  if jq -e '.services.room.environment | has("LIBRARY_DB_URL") or has("LIBRARY_DB_URL_FILE")' "$profile" >/dev/null; then
+    echo 'This library already keeps its records in PostgreSQL.' >&2; exit 2
+  fi
+  move_database=true answer_args=() steps=$((steps + 1))
+fi
+if [[ -f $profile && $move_database == false ]] && { (( ${#source_args[@]} + ${#answer_args[@]} )) || [[ -n $given$given_database ]]; } || [[ $move_database == true && -n $given${source_args[*]-} ]]; then
   echo 'This project already has a profile. Use that profile or choose a new workspace.' >&2
   exit 2
 fi
@@ -176,6 +190,45 @@ if [[ ! -f $profile && ${#source_args[@]} -eq 0 ]]; then
     *) [[ -n $answer && -d $answer ]] || { echo 'expected a wiki directory, example, or empty' >&2; exit 2; }
        source_args=(--wiki "$(cd -- "$answer" && pwd -P)") ;;
   esac
+fi
+# A PostgreSQL that already runs here is the better place for the records when its owner wants them there: the installer
+# finds it and asks, and never decides by a default. The example library keeps its own small database.
+running_postgres() {
+  docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | awk '$2 ~ /(^|\/)(postgres|postgresql|pgvector|timescaledb)([:@]|$)/ { printf "%scontainer %s (%s)", s, $1, $2; s=", " }'
+  if (exec 3<>/dev/tcp/127.0.0.1/5432) 2>/dev/null; then printf ', port 5432 of this computer'; fi
+}
+if [[ ! -f $profile && -z $given_database && ${source_args[1]:-} != example ]]; then
+  found=$(running_postgres | sed 's/^, //')
+  if [[ -n $found ]]; then
+    if [[ $progress != json && -t 0 ]]; then
+      printf '이 컴퓨터에서 PostgreSQL이 이미 돌고 있습니다: %s\n' "$found"
+      printf '도서관 기록을 거기에 두려면 접속 주소(postgresql://…) 한 줄이 든 파일의 경로를, 도서관 안의 SQLite에 두려면 sqlite를 적어 주세요: '
+      IFS= read -r answer || exit 2
+      if [[ $answer == sqlite ]]; then given_database=sqlite
+      else
+        [[ -n $answer && -f $answer ]] || { echo 'expected sqlite or the path of a file' >&2; exit 2; }
+        given_database=postgres given_secret=$(cd -- "$(dirname -- "$answer")" && pwd -P)/$(basename -- "$answer")
+        answer_args+=(--database-secret-file "$given_secret")
+      fi
+    else
+      echo "PostgreSQL already runs here: $found. Ask the user where the library keeps its records, then pass --database postgres --database-secret-file FILE (a file with the connection URI) or --database sqlite." >&2
+      exit 2
+    fi
+  fi
+fi
+# A library either starts a new set of libraries or sits under a central library the user already runs.
+# The installer does not look around the machine for other libraries, which may belong to someone else: it asks.
+# The example is a central library of its own.
+if [[ ! -f $profile && -z $given_central && ${source_args[1]:-} != example ]]; then
+  if [[ $progress != json && -t 0 ]]; then
+    printf '%s' '이 도서관을 어디에 둘까요? 새 중앙 도서관이면 Enter, 이미 쓰는 중앙 도서관 아래에 두려면 그 창구 주소(HOST:PORT)를 적어 주세요: '
+    IFS= read -r answer || exit 2
+    given_central=${answer:-new}
+    [[ $given_central == new || $given_central =~ ^[^[:space:]/@]+:[0-9]+$ ]] || { echo 'expected Enter, new or HOST:PORT' >&2; exit 2; }
+  else
+    echo 'Ask the user where this library sits: a new central library (--central new), or under a central library they already use (--central HOST:PORT, the address of its gate).' >&2
+    exit 2
+  fi
 fi
 wiki=
 if [[ ${source_args[0]:-} == --wiki ]]; then wiki=${source_args[1]}; fi
@@ -225,8 +278,11 @@ ENTRY
     printf 'export LIBRARY_IMAGE=%q\n' "$image"
     printf 'exec docker compose --progress quiet -p %q -f %q -f %q run --rm -T library "$@"\n' "$project" "$base" "$profile"
   else
-    # The room container is already running, so each command can use it directly.
-    printf 'exec docker exec -i %q benedict "$@"\n' "$project-room-1"
+    # The room container is already running, so each command can use it directly. LIBRARY_AGENT names the agent in the
+    # records, LIBRARY_SESSION the conversation whose work they join, and LIBRARY_TEXT=1 asks for text output.
+    local names='${LIBRARY_AGENT:+-e LIBRARY_AGENT} ${LIBRARY_SESSION:+-e LIBRARY_SESSION} ${LIBRARY_TEXT:+-e LIBRARY_TEXT} '
+    [[ $1 == nameless ]] && names=
+    printf 'exec docker exec -i %s%q benedict "$@"\n' "$names" "$project-room-1"
   fi
 }
 write_launcher current >"$stage/library"
@@ -235,7 +291,7 @@ if [[ -L $state/library || ( -e $state/library && ! -f $state/library ) ]]; then
   echo 'refusing an unmanaged entry point' >&2; exit 2
 elif [[ -f $state/library ]] && ! cmp -s "$stage/library" "$state/library"; then
   # Upgrade the previous generated launcher only when it exactly matches this installation.
-  if [[ ! -f $profile ]] || ! cmp -s "$state/library" <(write_launcher legacy); then
+  if [[ ! -f $profile ]] || ! { cmp -s "$state/library" <(write_launcher nameless) || cmp -s "$state/library" <(write_launcher legacy); }; then
     echo 'existing entry point uses different installation settings; use its original checkout and profile' >&2; exit 2
   fi
 fi
@@ -317,9 +373,7 @@ if [[ -n $given_semantic && $existed == true && $profile != "$state/profile.json
   echo '--semantic changes only the profile the installer keeps in PROJECT/.benedict' >&2; exit 2
 fi
 if [[ -z $semantic && $existed == false ]]; then
-  if [[ $given_database == postgres ]]; then
-    semantic=off semantic_note='semantic search uses the SQLite database'
-  elif (( docker_memory > 0 && $(mib "$memory") + 2048 <= docker_memory / 1048576 * 2 / 3 )); then
+  if (( docker_memory > 0 && $(mib "$memory") + 2048 <= docker_memory / 1048576 * 2 / 3 )); then
     semantic=on semantic_note='the 2 GiB embedding server fits in Docker memory'
   else
     semantic=off semantic_note="Docker memory cannot also hold the 2 GiB embedding server"
@@ -331,7 +385,7 @@ begin profile "Writing the installation profile"
 if [[ -e $profile && -z $given_memory ]]; then memory_note="kept from the installation"; fi
 if (( $# == 1 )) && [[ ! -e $profile ]]; then
   if [[ ${source_args[1]:-} != example ]]; then
-    answer_args+=(--database "${given_database:-sqlite}" --memory "$memory")
+    answer_args+=(--database "${given_database:-sqlite}" --memory "$memory" --central "${given_central:-new}")
     if [[ -n $given_shelf_volume ]]; then
       answer_args+=(--shelf-volume "$given_shelf_volume")
       if [[ -n $given_shelf_subpath ]]; then answer_args+=(--shelf-subpath "$given_shelf_subpath"); fi
@@ -355,9 +409,6 @@ if [[ -n $given_embed_url ]]; then
 fi
 if [[ -n $given_semantic && $existed == true ]]; then
   if [[ $given_semantic == on ]]; then
-    if jq -e '.services.library.environment | has("LIBRARY_DB_URL") or has("LIBRARY_DB_URL_FILE")' "$profile" >/dev/null; then
-      echo '--semantic on needs the SQLite database' >&2; exit 2
-    fi
     jq --arg url "$embed_url" --arg model "$embed_model" --argjson own "$([[ -z $given_embed_url ]] && echo true || echo false)" \
       '(.services.library, .services.room, .services.librarian) |= (.environment.LIBRARY_EMBED_URL = $url
         | .environment.LIBRARY_EMBED_MODEL = $model)
@@ -404,6 +455,23 @@ if [[ -f $indexed_by && $(<"$indexed_by") == "$image_id" ]]; then keep_index=tru
 # A shelf that came or went changes what there is to index.
 if (( ${#shelf_changes[@]} )); then keep_index=false; fi
 
+if [[ $move_database == true ]]; then
+  begin database "Moving the database to PostgreSQL"
+  # The rooms stop so that nothing is written while the rows are copied. The SQLite file is only read and stays.
+  cp -p -- "$profile" "$profile.sqlite"
+  jq --arg file "${given_secret//\$/\$\$}" '.secrets.library_db_url = {file: $file}
+    | (.services.library, .services.room, .services.librarian) |= (.secrets = ((.secrets // []) + ["library_db_url"] | unique)
+      | .environment.LIBRARY_DB_URL_FILE = "/run/secrets/library_db_url")' "$profile" >"$profile.next"
+  quiet "${compose[@]}" --profile rooms stop librarian room
+  mv -- "$profile.next" "$profile"
+  if ! quiet "${compose[@]}" run --rm --no-deps -T library import database /data/library.sqlite3; then
+    why=$(reason)
+    mv -- "$profile.sqlite" "$profile"
+    quiet "${compose[@]}" --profile rooms start room librarian || true
+    trap - ERR; stop 1 "nothing was moved and the library runs on SQLite as before: $why"
+  fi
+fi
+
 begin room "Starting the room service"
 if [[ $semantic == on ]] && jq -e '.services.embedder' "$profile" >/dev/null; then
   # The model file is fetched once at a pinned revision and checked before the server uses it.
@@ -420,6 +488,13 @@ elif [[ -n $given_semantic ]]; then
   quiet "${compose[@]}" --profile semantic rm --stop --force embedder
 fi
 quiet "${compose[@]}" up -d --no-build --wait room
+# The library's own network may not reach the embedding server (a firewall rule missing for a new network): the room
+# then searches by words only. Ask from inside the room and say so now, not days later.
+# The check and its sentence are the room's own (benedict room ping --embedding check); the installer passes it on.
+if [[ $semantic == on ]]; then
+  embed_note=$("${compose[@]}" exec -T room benedict room ping --embedding check 2>/dev/null | jq -r '.embedding.note // empty' 2>/dev/null || true)
+  if [[ -n $embed_note ]]; then semantic_note="$semantic_note; $embed_note"; say "$embed_note"; fi
+fi
 # The folder a removed shelf was mounted on is empty; a name added again in the same run is kept.
 shelf_gone=()
 while IFS= read -r name; do shelf_gone+=("$name"); done < <(jq -r '(.removed - [.shelves[].name, "unnamed"])[]' <<<"$shelf_report")
@@ -469,23 +544,27 @@ trap - ERR
 
 limit=$(jq -r '.services.library.mem_limit // 0' "$profile")
 database=SQLite
-if jq -e '.services.library.environment.LIBRARY_DB_URL_FILE' "$profile" >/dev/null; then database=PostgreSQL; fi
+if jq -e '.services.library.environment | has("LIBRARY_DB_URL") or has("LIBRARY_DB_URL_FILE")' "$profile" >/dev/null; then database=PostgreSQL; fi
+if [[ $move_database == true ]]; then database="PostgreSQL (moved from SQLite; the file /data/library.sqlite3 and $profile.sqlite are kept)"; fi
 # The summary reads the policy the running room has; a profile without one gets compose's default.
 restart=$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$project-room-1" 2>/dev/null || true)
 [[ -n $restart ]] || restart=$(jq -r '.services.room.restart // empty' "$profile")
 [[ -n $restart ]] || restart=unless-stopped
 transcripts=$(jq -r '.services.librarian.environment.LIBRARY_TRANSCRIPT_DAYS // "keep"' "$profile")
+central_gate=$(jq -r '.services.room.environment.LIBRARY_CENTRAL_GATE // empty' "$profile")
 emit "$(jq -cn --argjson steps "$steps" --argjson elapsed "$(( $(date +%s) - started ))" \
   --arg workspace "$workspace" --arg project "$project" --argjson documents "${documents:-null}" \
   --argjson memory "$limit" --arg database "$database" --arg restart "$restart" --arg librarian "$librarian" \
-  --arg semantic "$semantic" --arg image "$image_from" \
-  '{event:"done",steps:$steps,elapsed:$elapsed,workspace:$workspace,project:$project,documents:$documents,memory:$memory,database:$database,restart:$restart,librarian:$librarian,semantic:$semantic,image:$image}')"
+  --arg semantic "$semantic" --arg image "$image_from" --arg central "${central_gate:-new}" \
+  '{event:"done",steps:$steps,elapsed:$elapsed,workspace:$workspace,project:$project,documents:$documents,memory:$memory,database:$database,restart:$restart,librarian:$librarian,semantic:$semantic,image:$image,central:$central}')"
 printf 'Benedict is ready in %s\n' "$workspace"
 if [[ $progress != json ]]; then
   if [[ -n $wiki ]]; then from="your wiki $wiki ($pages pages)"; else from=${source_args[1]:-the existing profile}; fi
   if [[ $librarian == on ]]; then keeper='running: rebuilds the index once a day'; else keeper=off; fi
   if [[ $restart == no ]]; then reboot='start it yourself'; else reboot='starts again by itself'; fi
   if [[ $transcripts == keep ]]; then kept='kept on the shelf'; else kept="kept on the shelf for $transcripts days"; fi
+  if [[ -n $central_gate ]]; then central_note="under the central library at $central_gate; its operator adds this library (docs/gate.md)"
+  else central_note='this library is a central library'; fi
   cat <<SUMMARY
   Started from      $from
   Image             $image_from
@@ -496,11 +575,12 @@ if [[ $progress != json ]]; then
   Librarian         $keeper
   Semantic search   $semantic ($semantic_note)
   Shelves           $(jq -r 'if (.shelves | length) == 0 then "no named shelf" else [.shelves[] | "\(.name) (\(.kind) \(.source))"] | join(", ") end' <<<"$shelf_report")
+  Central library   $central_note
   After a reboot    $reboot
   Conversations     $kept
   Log               $log
-To change a choice, install into a new project folder with --memory SIZE, --database postgres
---database-secret-file FILE, --shelf DIR or --shelf-volume NAME, --autostart off, --librarian off or --transcript-days N.
+Move the records to PostgreSQL with bin/install-project --database postgres --database-secret-file FILE PROJECT.
+To change another choice, install into a new project folder with --memory SIZE, --shelf DIR or --shelf-volume NAME, --autostart off, --librarian off or --transcript-days N.
 Turn semantic search on or off in this project with bin/install-project --semantic on|off PROJECT,
 or use an embedding server that already runs with --embed-url http://HOST:PORT (docs/embedding.md).
 Add or remove a shelf in this project with --shelf-add NAME=DIR, --shelf-add-volume NAME=VOLUME[:SUBPATH]

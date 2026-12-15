@@ -116,6 +116,65 @@ fn paths(result: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn a_part_found_by_meaning_shows_its_sentences_at_their_place_in_the_original() {
+    let url = embedder();
+    let library = Library::new();
+    let shelf = library.path().join("project");
+    fs::create_dir_all(&shelf).unwrap();
+    let filler = (0..60).map(|i| format!("Parcel {i} leaves on time.\n")).collect::<String>();
+    fs::write(shelf.join("log.md"), format!("# Log\n{filler}\n## Field\n\nBlack and white stripes were seen.\n\n## End\n{filler}")).unwrap();
+    fs::write(
+        library.path().join("library.json"),
+        json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","central":true,"shelf_root":"project","shelf_passages":true}}}).to_string(),
+    )
+    .unwrap();
+    library.librarian(Some(&url), "fake-1");
+    let _room = common::Room::start(|| library.cmd(Some(&url), "fake-1"));
+    // The question shares no word with the log.
+    let found = json_of(&library.run(Some(&url), &["search", "zebra"]));
+    let place = json!({"path":"shelf:log.md","line":65,"text":"Black and white stripes were seen."});
+    assert!(found["lines"].as_array().unwrap().contains(&place), "{found}");
+}
+
+#[test]
+fn a_room_on_ones_own_computer_embeds_the_passages_of_a_long_document_and_not_the_same_text_again_as_a_whole() {
+    let url = embedder();
+    let library = Library::new();
+    let shelf = library.path().join("project");
+    fs::create_dir_all(&shelf).unwrap();
+    let filler = (0..60).map(|i| format!("Parcel {i} leaves on time.\n")).collect::<String>();
+    fs::write(shelf.join("log.md"), format!("# Log\n{filler}\n## Field\n\nBlack and white stripes were seen.\n")).unwrap();
+    fs::write(shelf.join("short.md"), "# Short\n\nOne line.\n").unwrap();
+    fs::write(
+        library.path().join("library.json"),
+        json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","central":true,"shelf_root":"project","shelf_passages":true}}}).to_string(),
+    )
+    .unwrap();
+    assert!(library.run(Some(&url), &["index"]).status.success());
+    let _room = common::Room::start(|| {
+        let mut cmd = library.cmd(Some(&url), "fake-1");
+        cmd.env("LIBRARY_CARE", "1").env("LIBRARY_CONFIG", library.path().join("library.json"));
+        cmd
+    });
+    let began = std::time::Instant::now();
+    let found = loop {
+        let found = json_of(&library.run(Some(&url), &["search", "zebra"]));
+        if found["semantic"]["status"] == "ok" {
+            break found;
+        }
+        assert!(began.elapsed().as_secs() < 20, "every text has a vector and the search says so: {found}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert!(paths(&found)[..2].iter().any(|p| p.starts_with("shelf:log.md#L")), "{found}");
+    let db = rusqlite::Connection::open(library.path().join("library.sqlite3")).unwrap();
+    let mut rows = db.prepare("SELECT DISTINCT path FROM benedict_vectors WHERE path LIKE 'shelf:%'").unwrap();
+    let embedded: Vec<String> = rows.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(embedded.iter().any(|p| p == "shelf:short.md"), "{embedded:?}");
+    assert!(embedded.iter().any(|p| p.starts_with("shelf:log.md#L")), "{embedded:?}");
+    assert!(!embedded.iter().any(|p| p == "shelf:log.md"), "its passages hold all of it: {embedded:?}");
+}
+
+#[test]
 fn vectors_find_a_page_that_shares_no_word_with_the_question() {
     let url = embedder();
     let library = Library::new();
@@ -270,4 +329,49 @@ fn a_document_the_server_does_not_answer_is_left_with_its_reason_and_the_next_is
     assert_eq!(vectors["documents"], 1, "the page after the one cut was embedded: {row}");
     assert_eq!(vectors["left"]["cut"], 1, "{row}");
     assert_eq!(vectors["left"]["first"][0], json!({"path":"refunds.md","reason":"cut"}));
+}
+
+/// The documents with a vector in the library's database.
+fn embedded(library: &Library) -> i64 {
+    let db = rusqlite::Connection::open(library.path().join("library.sqlite3")).unwrap();
+    db.query_row("SELECT count(DISTINCT path) FROM benedict_vectors", [], |r| r.get(0)).unwrap_or(0)
+}
+
+fn caring_room(library: &Library, url: &str, seconds: &str, rest: &str) -> common::Room {
+    assert!(library.run(Some(url), &["index"]).status.success());
+    common::Room::start(|| {
+        let mut cmd = library.cmd(Some(url), "fake-1");
+        cmd.env("LIBRARY_CARE", "1")
+            .env("LIBRARY_CONFIG", library.path().join("library.json"))
+            .env("LIBRARY_EMBED_SECONDS", seconds)
+            .env("LIBRARY_EMBED_REST", rest);
+        cmd
+    })
+}
+
+#[test]
+fn a_room_on_ones_own_computer_embeds_for_its_minute_and_leaves_the_rest_to_a_later_cycle() {
+    let url = embedder();
+    let library = Library::new();
+    // No time to embed: each cycle embeds one document, and the next cycle comes only after the rest.
+    let _room = caring_room(&library, &url, "0", "600");
+    let began = std::time::Instant::now();
+    while embedded(&library) == 0 {
+        assert!(began.elapsed().as_secs() < 20, "the first cycle embeds a document");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(embedded(&library), 1, "the other documents wait for the next cycle");
+}
+
+#[test]
+fn the_cycles_after_their_rest_embed_the_rest() {
+    let url = embedder();
+    let library = Library::new();
+    let _room = caring_room(&library, &url, "0", "1");
+    let began = std::time::Instant::now();
+    while embedded(&library) < 3 {
+        assert!(began.elapsed().as_secs() < 30, "every document has a vector a few rests later: {}", embedded(&library));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }

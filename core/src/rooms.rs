@@ -225,7 +225,7 @@ mod ipc {
         }
         let listener = Listener::bind("127.0.0.1:0").map_err(err)?;
         let addr = listener.local_addr().map_err(err)?;
-        let token = random() + &random();
+        let token = random() + random().as_str();
         crate::files::atomic(path, format!("{MARK} {addr} {token}\n").as_bytes(), true)?;
         Ok((listener, token))
     }
@@ -535,7 +535,7 @@ impl LiveMemory {
                         optional("kind")
                     },
                 };
-                let event = json!({"at":at(),"session":extra.session,"role":extra.kind,
+                let event = json!({"at":at(),"session":extra.session,"agent":optional("agent"),"role":extra.kind,
                     "question":text("question")?,"query":text("query")?,"answer":text("answer")?,
                     "source":text("source")?,"turns":extra.turns});
                 // The transcript line comes first; memory keeps it with the database ID.
@@ -548,6 +548,7 @@ impl LiveMemory {
                     text("answer")?,
                     text("source")?,
                     &extra,
+                    optional("agent"),
                 )?;
                 event["id"] = saved["id"].clone();
                 self.remember(library, room, &event)?;
@@ -598,6 +599,7 @@ fn serve(path: &Path) -> Result<()> {
     // The search room loads each library's index in the background as the service starts.
     if let Some(config) = env::var_os("LIBRARY_CONFIG") {
         memory.search.preload(Path::new(&config));
+        crate::care::start(Path::new(&config));
     }
     for client in listener.incoming() {
         // A client that drops before it is accepted (WSAECONNRESET on Windows) must not stop the room.
@@ -626,12 +628,32 @@ fn task(library: &str, id: &str) -> Result<Value> {
     Ok(entry)
 }
 
+/// The shelf of one library: its root, how many originals it holds and whether it holds none (`room ping --shelf`).
+fn shelf_check(library: &str) -> Value {
+    let config = std::env::var("LIBRARY_CONFIG").unwrap_or_else(|_| "library.json".into());
+    let found = (|| -> Result<Option<(PathBuf, u64)>> {
+        let reg = crate::local::Registry::open(Path::new(&config))?;
+        let key = reg.key(Some(library))?.to_owned();
+        let Some(root) = reg.shelf_root(&key)? else { return Ok(None) };
+        let mut originals = 0u64;
+        crate::shelf::each_file(&root, &["*".to_string()], &mut |_, _, _| originals += 1)
+            .map_err(|e| format!("{}: {e}", root.display()))?;
+        Ok(Some((root, originals)))
+    })();
+    match found {
+        Ok(Some((root, originals))) => json!({"root": root, "originals": originals, "empty": originals == 0}),
+        Ok(None) => json!({"root": null, "originals": 0, "empty": true}),
+        Err(error) => json!({"originals": 0, "empty": true, "error": error.to_string()}),
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let (cmd, args) = args
         .split_first()
         .ok_or("expected room serve, ping, memory, append, task, open, reply, dispatch or responses")?;
     let flags = match cmd.as_str() {
-        "serve" | "ping" => &[][..],
+        "serve" => &[][..],
+        "ping" => &["embedding", "shelf"][..],
         "memory" => &["room", "library"][..],
         "append" => &["room", "session", "request", "role", "text", "library"][..],
         "dispatch" => &["room", "question", "library"][..],
@@ -647,7 +669,8 @@ pub fn run(args: &[String]) -> Result<()> {
             .copied()
             .ok_or_else(|| format!("missing --{key}"))
     };
-    let library = fields.get("library").copied().unwrap_or("main");
+    let default = records::default_library();
+    let library = fields.get("library").copied().unwrap_or(&default);
     let socket = || {
         socket_path().ok_or_else(|| {
             if cmd == "serve" {
@@ -682,10 +705,24 @@ pub fn run(args: &[String]) -> Result<()> {
                    "request":fields.get("request").copied().unwrap_or(""),
                    "role":required("role")?,"text":required("text")?}),
         )?,
-        "ping" => request(
-            &socket()?,
-            json!({"op":"ping","project":records::project()?}),
-        )?,
+        "ping" => {
+            let mut answer = request(&socket()?, json!({"op":"ping","project":records::project()?}))?;
+            // With --embedding check: whether the embedding server can be reached from where the room runs. A library
+            // whose network cannot reach it searches by words only; the installer asks and says so. Only when asked:
+            // a connection that sends nothing is not something every ping should open on the server.
+            if fields.contains_key("embedding")
+                && let Some(url) = crate::embed::url()
+            {
+                answer["embedding"] = crate::embed::reach(&url);
+            }
+            // With --shelf check: how many originals the library's shelf holds. An update swaps the program and keeps
+            // the settings, so a shelf that was never mounted, or no longer is, would go on unnoticed; only when asked,
+            // since counting walks the whole shelf.
+            if fields.contains_key("shelf") {
+                answer["shelf"] = shelf_check(library);
+            }
+            answer
+        }
         "memory" => request(
             &socket()?,
             json!({"op":"memory","project":records::project()?,"library":library,"room":required("room")?}),

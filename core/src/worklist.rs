@@ -1,0 +1,322 @@
+//! The librarian's work list. Upkeep work the library needs is found by code in each scheduled cycle and kept in the
+//! librarian room of the library it belongs to: a wiki link that names no document, several pages under one title,
+//! and whatever the operator's check command reports. An item is one record when it is found and one when it is no
+//! longer found, so the room holds the list as it is now and its history.
+use crate::{links, local, pick, records, shelf};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
+
+type Result<T> = std::result::Result<T, String>;
+
+/// What the records of the list carry: the query names the list, the source says what became of the item.
+const QUERY: &str = "librarian/work-list";
+const OPEN: &str = "work-list:open";
+const DONE: &str = "work-list:done";
+/// What the librarian keeps when it hands an item to be fixed.
+const FIXES: &str = "librarian/work-fix";
+/// Open items handed to be fixed in one cycle, unless LIBRARY_WORK_LIMIT says otherwise.
+// 근거: one agent task took about 161 seconds in a measured run; one a cycle keeps a cycle within minutes.
+const FIX_LIMIT: usize = 1;
+/// An item handed and still open is handed again after this many intervals between cycles.
+const RETRY_CYCLES: u32 = 3;
+/// What whoever takes an item is asked to do.
+const HOW_FIX: &str = "Change the pages of the wiki so the librarian no longer finds this item. broken_link: point each \
+missing [[link]] at the document it means (by its path, file name or title) or, when no document is meant, keep the \
+words without the brackets. same_title: keep one page under the title and give the others their own titles, or merge \
+them. Another kind: do what its detail asks. The next look of the librarian checks the change and closes the item.";
+/// The kinds code finds. The check command reports the other kinds.
+const BROKEN_LINK: &str = "broken_link";
+const SAME_TITLE: &str = "same_title";
+
+struct Item {
+    kind: String,
+    target: String,
+    detail: Value,
+    by: &'static str,
+}
+
+impl Item {
+    /// What names the item in the room: its kind and what it is about.
+    fn title(&self) -> String {
+        format!("{} {}", self.kind, self.target)
+    }
+}
+
+/// One look at library key. What is found now is compared with the open items: a new find opens an item, an open item
+/// found with other details is kept again with what is found now, and an open item that is no longer found is closed. An item the check command reported is closed only by a run of that command
+/// that answered, so a command that failed or is not set closes nothing.
+pub fn step(config: &Path, key: &str, interval: Duration) -> Result<Value> {
+    let mut found = BTreeMap::new();
+    for item in by_code(config, key)? {
+        found.insert(item.title(), item);
+    }
+    let mut out = json!({});
+    let mut answered = false;
+    if let Some(command) = pick::setting("LIBRARY_CHECK_COMMAND")? {
+        match by_command(&command, config, key, pick::cap(interval)?) {
+            Ok(items) => {
+                answered = true;
+                for item in items {
+                    found.insert(item.title(), item);
+                }
+            }
+            Err(error) => out["command"] = json!({"error": error}),
+        }
+    }
+    let open = open_items(key)?;
+    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut opened, mut updated, mut closed) = (0u64, 0u64, 0u64);
+    for (title, item) in &found {
+        *kinds.entry(item.kind.clone()).or_default() += 1;
+        let count = match open.get(title) {
+            None => &mut opened,
+            Some(was) if was["detail"] != item.detail => &mut updated,
+            Some(_) => continue,
+        };
+        let body = json!({"kind": item.kind, "target": item.target, "detail": item.detail, "by": item.by});
+        records::store(key, "librarian", title, QUERY, &body.to_string(), OPEN)?;
+        *count += 1;
+    }
+    for (title, item) in &open {
+        if found.contains_key(title) {
+            continue;
+        }
+        let kind = item["kind"].as_str().unwrap_or_default();
+        if item["by"] == "command" && !answered {
+            *kinds.entry(kind.to_owned()).or_default() += 1;
+            continue;
+        }
+        let body = json!({"kind": kind, "target": item["target"], "closed": "no longer found"});
+        records::store(key, "librarian", title, QUERY, &body.to_string(), DONE)?;
+        closed += 1;
+    }
+    out["open"] = json!(kinds.values().sum::<u64>());
+    out["opened"] = json!(opened);
+    out["updated"] = json!(updated);
+    out["closed"] = json!(closed);
+    out["kinds"] = json!(kinds);
+    out["fix"] = fix(config, key, interval)?;
+    Ok(out)
+}
+
+/// Open items, oldest first, go to LIBRARY_WORK_COMMAND, or through the courier with LIBRARY_PICK_COURIER=1, to be
+/// fixed in the wiki. The fix is not taken on trust: the next look closes the item only if it is no longer found. An
+/// item handed and still open waits RETRY_CYCLES intervals before it is handed again.
+fn fix(config: &Path, key: &str, interval: Duration) -> Result<Value> {
+    let command = pick::setting("LIBRARY_WORK_COMMAND")?;
+    let courier = pick::setting("LIBRARY_PICK_COURIER")?.is_some_and(|v| v.trim() == "1");
+    let ask = match (&command, courier) {
+        (Some(command), _) => pick::Ask::Command(command, pick::cap(interval)?),
+        (None, true) => pick::Ask::Courier,
+        (None, false) => return Ok(json!({"reason": "no LIBRARY_WORK_COMMAND"})),
+    };
+    let limit = pick::limit("LIBRARY_WORK_LIMIT", FIX_LIMIT)?;
+    let (_, wiki) = local::selection(config, Some(key))?;
+    let mut last = BTreeMap::new();
+    for row in records::in_librarian_room(key, FIXES)? {
+        last.insert(row["question"].as_str().unwrap_or_default().to_owned(), row["at"].as_str().unwrap_or_default().to_owned());
+    }
+    let retry = chrono::Duration::from_std(interval * RETRY_CYCLES).unwrap_or(chrono::Duration::MAX);
+    let now = chrono::Utc::now();
+    let (mut handed, mut waiting, mut failed, mut unfixed) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+    for item in list(key)?["items"].as_array().into_iter().flatten() {
+        let name = format!("item {}", item["id"]);
+        if let Some(at) = last.get(&name) {
+            let since = chrono::DateTime::parse_from_rfc3339(at).map(|at| now.signed_duration_since(at));
+            if since.is_err() || since.is_ok_and(|since| since < retry) {
+                unfixed += 1;
+                continue;
+            }
+        }
+        if handed.len() + waiting.len() + failed.len() >= limit {
+            continue;
+        }
+        let input = json!({"task": "fix a work-list item", "library": key, "wiki": wiki, "item": item, "how": HOW_FIX});
+        match ask.ask(key, &format!("fix {name}"), &input)? {
+            pick::Answer::Waiting => waiting.push(item["id"].clone()),
+            pick::Answer::Ready(reply) => {
+                records::store(key, "librarian", &name, FIXES, &json!({"reply": reply}).to_string(), "work-list:handed")?;
+                handed.push(item["id"].clone());
+            }
+            pick::Answer::Failed(error) => failed.push(json!({"id": item["id"], "error": error})),
+        }
+    }
+    Ok(json!({"handed": handed, "waiting": waiting, "failed": failed, "unfixed": unfixed}))
+}
+
+/// The open items of library key, oldest first.
+pub fn list(key: &str) -> Result<Value> {
+    let mut items: Vec<Value> = open_items(key)?.into_values().collect();
+    items.sort_by_key(|item| item["id"].as_i64());
+    Ok(json!({"library": key, "items": items}))
+}
+
+/// The open items by their title: the latest record of each says it was found.
+fn open_items(key: &str) -> Result<BTreeMap<String, Value>> {
+    let mut open = BTreeMap::new();
+    for row in records::in_librarian_room(key, QUERY)? {
+        let title = row["question"].as_str().unwrap_or_default().to_owned();
+        if row["source"] == OPEN {
+            let mut item: Value = serde_json::from_str(row["answer"].as_str().unwrap_or_default())
+                .map_err(|e| format!("work-list record {}: {e}", row["id"]))?;
+            item["id"] = row["id"].clone();
+            item["found"] = row["at"].clone();
+            open.insert(title, item);
+        } else {
+            open.remove(&title);
+        }
+    }
+    Ok(open)
+}
+
+/// How a name is compared: letter case and the way Hangul is composed do not make two names.
+fn fold(name: &str) -> String {
+    local::casefold(&shelf::compose_hangul(name.trim()))
+}
+
+/// How a title is compared: as a name, and the spaces between its words do not count.
+fn same(title: &str) -> String {
+    fold(&title.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// What a link may call a document: its path and its file name, each with and without the extension.
+fn named(path: &str) -> Vec<String> {
+    let path = path.strip_prefix("shelf:").unwrap_or(path);
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let bare = |name: &str| name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_owned();
+    vec![fold(path), fold(&bare(path)), fold(file), fold(&bare(file))]
+}
+
+/// The names a page links to with [[name]], [[name|label]] or [[name#heading]], in the order written. In a table the
+/// bar is written \|, so [[name\|label]] names name. Code, fenced or in a span, is not read: a shell test such as
+/// [[ -f file ]] is not a link.
+fn linked(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("\u{60}\u{60}\u{60}") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        // Every second piece between backticks is a code span.
+        for prose in line.split('\u{60}').step_by(2) {
+            let mut rest = prose;
+            while let Some(start) = rest.find("[[") {
+                rest = &rest[start + 2..];
+                let Some(end) = rest.find("]]") else { break };
+                let inner = rest[..end].rsplit("[[").next().unwrap_or_default();
+                rest = &rest[end + 2..];
+                let name = inner.split(['|', '#']).next().unwrap_or_default().trim().trim_end_matches('\\').trim_end();
+                if !name.is_empty() && !names.iter().any(|n| n == name) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// A link the list leaves alone: an address, or a file that is not a page. The index holds the text of shelf
+/// originals, not every file a shelf has, so a link to a picture or a PDF cannot be said to be broken.
+fn outside(name: &str) -> bool {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    name.contains("://")
+        || file.rsplit_once('.').is_some_and(|(_, ext)| {
+            !ext.is_empty() && ext.len() <= 5 && ext != "md" && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+/// What code finds in the pages of knowledge (not shelf originals, not filed answers): links that name no document
+/// by its path, file name or title, and titles more than one page has.
+fn by_code(config: &Path, key: &str) -> Result<Vec<Item>> {
+    let mut names = BTreeSet::new();
+    let mut titles = BTreeSet::new();
+    let mut pages: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
+    local::each_page(config, key, &mut |path, text| {
+        names.extend(named(&path));
+        if let Some(title) = local::title(&text) {
+            titles.insert(same(title));
+        }
+        if links::page(&path) {
+            let title = local::title(&text).map(str::to_owned);
+            pages.push((path, linked(&text), title));
+        }
+        Ok(())
+    })?;
+    let mut items = Vec::new();
+    let mut titled: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
+    for (path, links, title) in &pages {
+        let missing: Vec<&String> = links
+            .iter()
+            .filter(|name| {
+                let last = name.rsplit('/').next().unwrap_or(name);
+                !outside(name) && !names.contains(&fold(name)) && !names.contains(&fold(last)) && !titles.contains(&same(name))
+            })
+            .collect();
+        if !missing.is_empty() {
+            items.push(Item { kind: BROKEN_LINK.into(), target: path.clone(), detail: json!({"missing": missing}), by: "code" });
+        }
+        if let Some(title) = title {
+            titled.entry(same(title)).or_default().push((path, title));
+        }
+    }
+    for group in titled.values_mut().filter(|group| group.len() > 1) {
+        group.sort();
+        let paths: Vec<&str> = group.iter().map(|(path, _)| *path).collect();
+        items.push(Item { kind: SAME_TITLE.into(), target: group[0].1.to_owned(), detail: json!({"pages": paths}), by: "code" });
+    }
+    Ok(items)
+}
+
+/// What the operator's command reports. It reads {"library", "wiki"} as JSON on standard input and prints as its last
+/// line {"items": [{"kind", "target", "detail"}]}: every item it finds now, the ones it reported before as well.
+fn by_command(command: &str, config: &Path, key: &str, cap: Duration) -> Result<Vec<Item>> {
+    let (_, wiki) = local::selection(config, Some(key))?;
+    let reply = pick::run(command, &json!({"library": key, "wiki": wiki}), cap)?;
+    let rows = reply["items"].as_array().ok_or("the check command's last line needs an items list")?;
+    rows.iter()
+        .map(|row| {
+            let text = |name: &str| {
+                row[name].as_str().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| format!("a check item needs {name}: {row}"))
+            };
+            let (kind, target) = (text("kind")?, text("target")?);
+            if kind.contains(char::is_whitespace) {
+                return Err(format!("a check item's kind is one word: {kind:?}"));
+            }
+            if [BROKEN_LINK, SAME_TITLE].contains(&kind) {
+                return Err(format!("the check command reported {kind}, a kind the librarian finds itself"));
+            }
+            Ok(Item { kind: kind.to_owned(), target: target.to_owned(), detail: row["detail"].clone(), by: "command" })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_are_read_outside_code_and_named_once() {
+        let fence = "\u{60}".repeat(3);
+        let text = format!(
+            "See [[a]], [[b|label]], [[c#part]] and [[a]].\n{fence}\n[[ -f x ]]\n{fence}\nA \u{60}[[span]]\u{60} and [[#here]].\n"
+        );
+        assert_eq!(linked(&text), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_document_is_named_by_path_or_file_with_or_without_its_extension() {
+        let names = named("shelf:Reports/Plan.PDF");
+        for name in ["reports/plan.pdf", "reports/plan", "plan.pdf", "plan"] {
+            assert!(names.contains(&name.to_owned()), "{name}: {names:?}");
+        }
+        assert!(outside("https://example.org/page") && outside("photo.png") && !outside("v1.2 notes") && !outside("page.md"));
+    }
+}

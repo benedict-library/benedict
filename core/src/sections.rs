@@ -372,11 +372,11 @@ mod web_hint_tests {
 
     #[test]
     fn thin_inside_evidence_points_to_the_web_step_and_a_good_match_does_not() {
-        let hits = json!([{"path": "queries/example_전시_사이트_개발_비용.md", "title": "전시 사이트 개발 비용"}]);
-        assert!(web_hint("crew", "전시 사이트 개발 비용", &hits).is_none());
+        let hits = json!([{"path": "queries/example_반품_기간_안내.md", "title": "반품 기간 안내"}]);
+        assert!(web_hint("central", "반품 기간 안내", &hits).is_none());
         let off = json!([{"path": "entities/회의록.md", "title": "주간 회의"}]);
-        let hint = web_hint("crew", "SW기술자 평균임금 일 단가", &off).expect("thin evidence gets the hint");
-        assert!(hint.contains("web-source --library crew"), "{hint}");
-        assert!(web_hint("crew", "무엇이든", &json!([])).is_some());
+        let hint = web_hint("central", "택배 평균 배송 일수", &off).expect("thin evidence gets the hint");
+        assert!(hint.contains("web-source --library central"), "{hint}");
+        assert!(web_hint("central", "무엇이든", &json!([])).is_some());
     }
 }

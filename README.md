@@ -11,25 +11,29 @@ No Docker, no Python, no administrator rights. The installer checks the download
 **Windows** (PowerShell, no WSL)
 
 ```powershell
+cd your-project
 irm https://raw.githubusercontent.com/benedict-library/benedict/main/install.ps1 | iex
 ```
 
-**Linux · macOS**
+**Linux · macOS**, inside the project whose decisions your agent should know
 
 ```bash
+cd your-project
 curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh
 ```
 
-**Then**, in a new terminal:
+**Then**, in a new terminal (the room already runs):
 
 ```bash
-benedict room serve        # start the room (keep this window open)
-benedict search WORDS      # in another window: find
-benedict read PAGE.md      # read the original
+benedict search WORDS      # find a past decision of the project
+benedict read PATH         # read the original the search names
 ```
 
-- **Example library:** Linux · macOS end the line with `sh -s -- --start example`; Windows runs `$env:BENEDICT_START='example'` first.
-- **Start at sign-in:** add `--autostart` (or set `BENEDICT_AUTOSTART=1`).
+- **Your project is the library:** the installer asks first; then its `.md` and `.txt` documents are found from the first search on, without what git ignores. The folder is only read. The room follows what you write there; `--folder DIR` (Windows: `$env:BENEDICT_FOLDER`) takes another folder.
+- **Claude Code · Codex:** on Linux and macOS the installer adds a plugin that begins a conversation with the library and brings its earlier answers and the sentences nearest each request; they go with the request to the model your agent uses (Codex asks you to trust it in `/hooks`). Leave it out with `--no-hooks`. [Hooks](docs/hooks.md)
+- **Search by words and by meaning:** the installer also sets up a small embedding server on your computer (340 MB once, 0.5 to 0.7 GB of memory while the room runs), so a question finds a document that says it in other words or another language. Words work at once; meaning follows in the background. Leave it out with `--semantic off` (Windows: `$env:BENEDICT_SEMANTIC='off'` first). [Embedding](docs/embedding.md)
+- **No documents yet:** try the example library. Linux · macOS end the line with `sh -s -- --start example`; Windows runs `$env:BENEDICT_START='example'` first.
+- **The room starts by itself:** now and at every sign-in. To start it yourself (`benedict room serve`), add `--no-autostart` (Windows: `$env:BENEDICT_AUTOSTART='0'` first). An account without its own systemd, such as a container, is told to start it.
 - **Another library:** run it again with `--name work` (`-Name work`).
 - **Shared with other people or agents:** `--shared` (`-Shared`) runs the room in the operating system's sandbox; see [the gate](docs/gate.md).
 - **Remove:** `--uninstall` (`-Uninstall`); the library folder stays.
@@ -87,6 +91,7 @@ bin/install-project --start example ~/projects/notes
 - **Keep the checkout:** the project opens its library with its settings.
 - **Your own wiki:** `--wiki WIKI_FOLDER` instead of `--start example`.
 - **Done when** `room ping` shows `"ready":true` and the version.
+- **After an update** `room ping --shelf check` shows how many originals the shelf holds; `"empty":true` means no shelf is attached.
 - **Try it:** open an agent session in that folder and ask, "Find the return window with its source, and leave it so the next session can continue."
 - **Choices** are shown in the summary (`--memory`, `--database`, `--shelf`, `--autostart`, `--librarian`, `--semantic`). [Embedding choices](docs/embedding.md) · [Installation guide](docs/docker-setup.md)
 - **Upgrade:** `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"`, then `bin/install-project ~/projects/notes`.

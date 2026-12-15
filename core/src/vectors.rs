@@ -2,15 +2,17 @@
 //! catalog hash changed, part by part, and keeps the vectors in the database next to the index.
 //! The search room loads them with the index. Without `LIBRARY_EMBED_URL` nothing happens.
 use crate::embed;
-use crate::index_store::{VECTOR_SCHEMA, WRITE_WAIT, has_table, sql_error};
+use crate::index_store::{self, SCOPE, WRITE_WAIT, copy_line, has_table, postgres_rows, postgres_schema, psql_errors, sql_error, vector_schema};
 use crate::local::{Registry, read};
-use crate::records::{Database, backend, project, sqlite};
+use crate::records::{Database, backend, pg_variables, project, psql, scope, sqlite};
 use chrono::{SecondsFormat, Utc};
-use rusqlite::params;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, String>;
@@ -34,72 +36,282 @@ const FEW_RECORDS: usize = 5;
 const FEW_WIDEN: f64 = 8.0;
 
 /// How long one request of `parts` parts may take. There is no fixed limit: the wait is the
-/// predicted time (median seconds per part in the records, or the seed) times a multiplier, which is
-/// twice the largest actual÷predicted ratio in the records, so no recorded request would have been
-/// cut, and wider while there are few records. A cut request is recorded at the wait it had, a lower
-/// bound of its time, so the next wait is longer.
-fn wait_for(parts: usize, records: &[f64]) -> Duration {
+/// predicted time (median seconds per part in the answered records, or the seed) times a multiplier,
+/// which is twice the largest actual÷predicted ratio in them, so no answered request would have been
+/// cut, and wider while there are few. A cut request is recorded at the wait it had, a lower bound of
+/// its time: the next wait adds that bound to the predicted wait, so cut after cut the wait grows by
+/// adding, not multiplying (multiplied, eleven cuts of an unreachable server grew it past what a wait
+/// can hold and the librarian stopped there each time it started).
+fn wait_for(parts: usize, records: &[(f64, bool)]) -> Duration {
     wait_for_pace(parts, records, SEED_PACE)
 }
 
 /// The wait of `wait_for` for any work counted in parts, from its own records and seed (the librarian
 /// reading shelf originals uses it with its reading records).
-pub(crate) fn wait_for_pace(parts: usize, records: &[f64], seed: f64) -> Duration {
-    let mut sorted = records.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let predicted = sorted.get(sorted.len() / 2).copied().unwrap_or(seed).max(f64::MIN_POSITIVE);
-    let ratio = sorted.last().map_or(1.0, |slowest| (slowest / predicted).max(1.0));
-    let widen = if records.len() < FEW_RECORDS { FEW_WIDEN } else { 1.0 };
-    Duration::from_secs_f64(parts.max(1) as f64 * predicted * 2.0 * ratio * widen)
+pub(crate) fn wait_for_pace(parts: usize, records: &[(f64, bool)], seed: f64) -> Duration {
+    let usable = |(pace, _): &&(f64, bool)| pace.is_finite() && *pace > 0.0;
+    let mut answered: Vec<f64> = records.iter().filter(usable).filter(|(_, cut)| !cut).map(|(p, _)| *p).collect();
+    answered.sort_by(f64::total_cmp);
+    let predicted = answered.get(answered.len() / 2).copied().unwrap_or(seed).max(f64::MIN_POSITIVE);
+    let ratio = answered.last().map_or(1.0, |slowest| (slowest / predicted).max(1.0));
+    let widen = if answered.len() < FEW_RECORDS { FEW_WIDEN } else { 1.0 };
+    let cut = records.iter().filter(usable).filter(|(_, cut)| *cut).map(|(p, _)| *p).fold(0.0, f64::max);
+    let seconds = parts.max(1) as f64 * (predicted * 2.0 * ratio * widen + cut);
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
 }
 
 /// The wait of one request to the embedding server. Libraries on one machine share that server and it
 /// answers one request at a time, so a request may first wait for a whole batch of another library's
 /// cycle: the wait covers that batch as well as its own parts. Without it a small request behind a
 /// full batch can time out before its own embedding work begins.
-fn request_wait(parts: usize, records: &[f64]) -> Duration {
+fn request_wait(parts: usize, records: &[(f64, bool)]) -> Duration {
     wait_for(parts + BATCH, records)
 }
 
-fn paces(db: &rusqlite::Connection, project: &str, key: &str) -> Result<Vec<f64>> {
-    let mut stmt = db
-        .prepare("SELECT seconds_per_part FROM benedict_embed_pace WHERE project=?1 AND library=?2 ORDER BY seq")
-        .map_err(sql_error)?;
-    stmt.query_map(params![project, key], |r| r.get(0))
-        .map_err(sql_error)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(sql_error)
+/// A document's path, its hash and the vectors of its parts.
+type Embedded = (String, String, Vec<Vec<f32>>);
+
+/// A library's vectors in its database. PostgreSQL is reached through psql, as the index is.
+struct Store<'a> {
+    database: Place,
+    project: &'a str,
+    key: &'a str,
 }
 
-fn record_pace(db: &rusqlite::Connection, project: &str, key: &str, records: &mut Vec<f64>, pace: f64, cut: bool) -> Result<()> {
-    let at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
-    db.execute(
-        "INSERT INTO benedict_embed_pace (project, library, seq, at, seconds_per_part, cut) VALUES (?1,?2,
-        (SELECT COALESCE(MAX(seq), 0) + 1 FROM benedict_embed_pace WHERE project=?1 AND library=?2),?3,?4,?5)",
-        params![project, key, at, pace, cut],
-    )
-    .map_err(sql_error)?;
-    db.execute(
-        "DELETE FROM benedict_embed_pace WHERE project=?1 AND library=?2 AND seq NOT IN
-        (SELECT seq FROM benedict_embed_pace WHERE project=?1 AND library=?2 ORDER BY seq DESC LIMIT ?3)",
-        params![project, key, PACE_RECORDS as i64],
-    )
-    .map_err(sql_error)?;
-    records.push(pace);
-    if records.len() > PACE_RECORDS {
-        records.remove(0);
+enum Place {
+    Sqlite(Connection),
+    Postgres(String),
+}
+
+impl<'a> Store<'a> {
+    /// None before the library's first index.
+    fn open(project: &'a str, key: &'a str) -> Result<Option<Self>> {
+        let database = match backend()? {
+            Database::Sqlite(path) => {
+                let db = sqlite(&path, true)?;
+                db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
+                if !has_table(&db, "benedict_catalog")? {
+                    return Ok(None);
+                }
+                db.execute_batch(&vector_schema(true)).map_err(sql_error)?;
+                Place::Sqlite(db)
+            }
+            Database::Postgres(url) => {
+                if index_store::state(key)?.is_none() {
+                    return Ok(None);
+                }
+                Place::Postgres(url)
+            }
+        };
+        Ok(Some(Store { database, project, key }))
     }
-    Ok(())
+
+    /// Columns of this library's rows as text; `rest` continues the condition.
+    fn list(&self, columns: &[&str], table: &str, rest: &str) -> Result<Vec<Vec<String>>> {
+        let columns = columns.iter().map(|c| format!("CAST({c} AS TEXT)")).collect::<Vec<_>>();
+        let select = format!("SELECT {} FROM {table} WHERE {SCOPE} {rest}", columns.join(", "));
+        match &self.database {
+            Place::Sqlite(db) => {
+                let mut stmt = db.prepare(&plain(&select)).map_err(sql_error)?;
+                stmt.query_map(&[(":project", self.project), (":library", self.key)], |r| {
+                    (0..columns.len()).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<String>>>()
+                })
+                .map_err(sql_error)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(sql_error)
+            }
+            Place::Postgres(url) => {
+                let mut rows = Vec::new();
+                postgres_rows(url, &scope(self.key, self.project)?, &format!("COPY ({select}) TO STDOUT;\n"), &mut |row| {
+                    rows.push(row);
+                    Ok(())
+                })?;
+                Ok(rows)
+            }
+        }
+    }
+
+    /// The first two columns as a map.
+    fn pairs(&self, columns: [&str; 2], table: &str, rest: &str) -> Result<HashMap<String, String>> {
+        let rows = self.list(&columns, table, rest)?;
+        Ok(rows.into_iter().filter_map(|row| <[String; 2]>::try_from(row).ok()).map(|[a, b]| (a, b)).collect())
+    }
+
+    /// Changes in one transaction. A statement names its values as psql does: :'name'.
+    fn change(&mut self, statements: &[&str], values: &[(&str, &str)]) -> Result<()> {
+        let mut fields = scope(self.key, self.project)?;
+        fields.extend(values.iter().copied());
+        match &mut self.database {
+            Place::Sqlite(db) => {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql_error)?;
+                for sql in statements {
+                    let mut stmt = tx.prepare(&plain(sql)).map_err(sql_error)?;
+                    for (name, value) in &fields {
+                        if let Some(i) = stmt.parameter_index(&format!(":{name}")).map_err(sql_error)? {
+                            stmt.raw_bind_parameter(i, *value).map_err(sql_error)?;
+                        }
+                    }
+                    stmt.raw_execute().map_err(sql_error)?;
+                }
+                tx.commit().map_err(sql_error)
+            }
+            Place::Postgres(url) => {
+                postgres_rows(url, &fields, &format!("BEGIN;\n{};\nCOMMIT;\n", statements.join(";\n")), &mut |_| Ok(()))
+            }
+        }
+    }
+
+    fn identity(&self) -> Result<Option<(String, usize)>> {
+        let rows = self.list(&["model", "dim"], "benedict_vector_identity", "")?;
+        Ok(rows.into_iter().next().map(|row| (row[0].clone(), row[1].parse().unwrap_or(0))))
+    }
+
+    /// The room reloads when this changes, once per cycle rather than once per document.
+    fn name(&mut self, model: &str, dim: usize) -> Result<()> {
+        let (dim, at) = (dim.to_string(), Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false));
+        self.change(
+            &["INSERT INTO benedict_vector_identity (project, library, model, dim, updated_at)
+                VALUES (:'project', :'library', :'model', CAST(:'dim' AS INTEGER), :'at')
+                ON CONFLICT (project, library) DO UPDATE SET model=excluded.model,
+                dim=CASE WHEN excluded.dim > 0 THEN excluded.dim ELSE benedict_vector_identity.dim END,
+                updated_at=excluded.updated_at"],
+            &[("model", model), ("dim", &dim), ("at", &at)],
+        )
+    }
+
+    /// Vectors from another model are not comparable with the next one's.
+    fn forget(&mut self) -> Result<()> {
+        let (vectors, identity) =
+            (format!("DELETE FROM benedict_vectors WHERE {SCOPE}"), format!("DELETE FROM benedict_vector_identity WHERE {SCOPE}"));
+        self.change(&[&vectors, &identity], &[])
+    }
+
+    fn remove(&mut self, path: &str) -> Result<()> {
+        self.change(&[&format!("DELETE FROM benedict_vectors WHERE {SCOPE} AND path=:'path'")], &[("path", path)])
+    }
+
+    /// Put the documents' vectors in place of their earlier ones, all or none.
+    fn put(&mut self, documents: &[Embedded]) -> Result<()> {
+        match &mut self.database {
+            Place::Sqlite(db) => {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql_error)?;
+                {
+                    let mut clear = tx
+                        .prepare("DELETE FROM benedict_vectors WHERE project=?1 AND library=?2 AND path=?3")
+                        .map_err(sql_error)?;
+                    let mut add = tx
+                        .prepare("INSERT INTO benedict_vectors (project, library, path, part, hash, vec) VALUES (?1,?2,?3,?4,?5,?6)")
+                        .map_err(sql_error)?;
+                    for (path, hash, vectors) in documents {
+                        clear.execute(rusqlite::params![self.project, self.key, path]).map_err(sql_error)?;
+                        for (part, vector) in vectors.iter().enumerate() {
+                            add.execute(rusqlite::params![self.project, self.key, path, part as i64, hash, embed::to_bytes(vector)])
+                                .map_err(sql_error)?;
+                        }
+                    }
+                }
+                tx.commit().map_err(sql_error)
+            }
+            Place::Postgres(url) => {
+                let err = |e: std::io::Error| e.to_string();
+                let errors = tempfile::tempfile().map_err(err)?;
+                let mut child = psql(url)?
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(errors.try_clone().map_err(err)?)
+                    .spawn()
+                    .map_err(|e| format!("start PostgreSQL client: {e}"))?;
+                let mut head = String::new();
+                pg_variables(&mut head, &scope(self.key, self.project)?);
+                head.push_str("\\set VERBOSITY verbose\n");
+                head.push_str(&postgres_schema());
+                head.push_str(
+                    "BEGIN;
+                    CREATE TEMP TABLE benedict_embedded (path TEXT NOT NULL, part INTEGER NOT NULL, hash TEXT NOT NULL,
+                        vec BYTEA NOT NULL) ON COMMIT DROP;
+                    COPY benedict_embedded FROM STDIN;\n",
+                );
+                let mut input = std::io::BufWriter::new(child.stdin.take().ok_or("open psql stdin")?);
+                let sent = (|| {
+                    input.write_all(head.as_bytes())?;
+                    for (path, hash, vectors) in documents {
+                        for (part, vector) in vectors.iter().enumerate() {
+                            let digits: String = embed::to_bytes(vector).iter().map(|b| format!("{b:02x}")).collect();
+                            copy_line(&mut input, &[path, &part.to_string(), hash, &format!("\\x{digits}")])?;
+                        }
+                    }
+                    let tail = format!(
+                        "\\.
+                        DELETE FROM benedict_vectors WHERE {SCOPE} AND path IN (SELECT path FROM benedict_embedded);
+                        INSERT INTO benedict_vectors (project, library, path, part, hash, vec)
+                        SELECT :'project', :'library', path, part, hash, vec FROM benedict_embedded;
+                        COMMIT;\n"
+                    );
+                    input.write_all(tail.as_bytes())?;
+                    input.flush()
+                })();
+                drop(input);
+                let status = child.wait().map_err(err)?;
+                psql_errors(status, errors)?;
+                sent.map_err(err)
+            }
+        }
+    }
+
+    fn paces(&self) -> Result<Vec<(f64, bool)>> {
+        let rows = self.list(&["seconds_per_part", "cut"], "benedict_embed_pace", "ORDER BY seq")?;
+        rows.iter()
+            .map(|row| Ok((row[0].parse().map_err(|_| "invalid pace record".to_string())?, row[1] != "0")))
+            .collect()
+    }
+
+    fn record_pace(&mut self, records: &mut Vec<(f64, bool)>, pace: f64, cut: bool) -> Result<()> {
+        let at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
+        let old = format!(
+            "DELETE FROM benedict_embed_pace WHERE {SCOPE} AND seq NOT IN
+            (SELECT seq FROM benedict_embed_pace WHERE {SCOPE} ORDER BY seq DESC LIMIT {PACE_RECORDS})"
+        );
+        self.change(
+            &[
+                &format!(
+                    "INSERT INTO benedict_embed_pace (project, library, seq, at, seconds_per_part, cut)
+                    SELECT :'project', :'library', COALESCE(MAX(seq), 0) + 1, :'at', CAST(:'pace' AS DOUBLE PRECISION),
+                    CAST(:'cut' AS INTEGER) FROM benedict_embed_pace WHERE {SCOPE}"
+                ),
+                &old,
+            ],
+            &[("at", &at), ("pace", &pace.to_string()), ("cut", if cut { "1" } else { "0" })],
+        )?;
+        records.push((pace, cut));
+        if records.len() > PACE_RECORDS {
+            records.remove(0);
+        }
+        Ok(())
+    }
+}
+
+/// A statement for SQLite: psql's :'name' is :name there.
+fn plain(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some((before, after)) = rest.split_once(":'") {
+        let (name, tail) = after.split_once('\'').unwrap_or((after, ""));
+        out.push_str(before);
+        out.push(':');
+        out.push_str(name);
+        rest = tail;
+    }
+    out + rest
 }
 
 /// One request, and one more with the longer wait when the first was cut. A server that does not
 /// answer the second either is left to the next cycle, which starts from the longer records, so a
 /// slow server is waited on long enough and one that never answers is not waited on without end.
 fn embed_batch(
-    db: &rusqlite::Connection,
-    (url, project, key): (&str, &str, &str),
+    store: &mut Store<'_>,
+    url: &str,
     batch: &[String],
-    records: &mut Vec<f64>,
+    records: &mut Vec<(f64, bool)>,
     cuts: &mut usize,
 ) -> Result<std::result::Result<Vec<Vec<f32>>, String>> {
     let parts = batch.len().max(1) as f64;
@@ -109,11 +321,11 @@ fn embed_batch(
         let started = Instant::now();
         match embed::embed(url, batch, wait) {
             Ok(v) => {
-                record_pace(db, project, key, records, started.elapsed().as_secs_f64() / parts, false)?;
+                store.record_pace(records, started.elapsed().as_secs_f64() / parts, false)?;
                 return Ok(Ok(v));
             }
             Err(e) if embed::was_cut(&e) => {
-                record_pace(db, project, key, records, wait.as_secs_f64() / parts, true)?;
+                store.record_pace(records, wait.as_secs_f64() / parts, true)?;
                 *cuts += 1;
                 last = e;
             }
@@ -144,68 +356,38 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     let Some(url) = embed::url() else {
         return Ok(json!({"status":"not_configured"}));
     };
-    let Database::Sqlite(path) = backend()? else {
-        return Ok(json!({"status":"not_configured","reason":"semantic search uses the SQLite database"}));
-    };
     let started = Instant::now();
     let reg = Registry::open(config)?;
     let shelf = reg.shelf_root(key)?;
     let project = project()?;
     let model = embed::model();
-    let mut db = sqlite(&path, true)?;
-    db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
-    if !has_table(&db, "benedict_catalog")? {
+    let Some(mut store) = Store::open(&project, key)? else {
         return Ok(json!({"status":"ok","documents":0,"parts":0}));
-    }
-    db.execute_batch(VECTOR_SCHEMA).map_err(sql_error)?;
-    let identity: Option<String> = {
-        use rusqlite::OptionalExtension as _;
-        db.query_row(
-            "SELECT model FROM benedict_vector_identity WHERE project=?1 AND library=?2",
-            params![project, key],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql_error)?
     };
-    // Vectors from another model are not comparable with this one's.
-    let reset = identity.as_ref().is_some_and(|m| *m != model);
+    let reset = store.identity()?.is_some_and(|(m, _)| m != model);
     if reset {
-        let tx = db.transaction().map_err(sql_error)?;
-        tx.execute("DELETE FROM benedict_vectors WHERE project=?1 AND library=?2", params![project, key])
-            .map_err(sql_error)?;
-        tx.execute(
-            "DELETE FROM benedict_vector_identity WHERE project=?1 AND library=?2",
-            params![project, key],
-        )
-        .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)?;
+        store.forget()?;
     }
-    let catalog: Vec<(String, String, String)> = {
-        let mut stmt = db
-            .prepare("SELECT path, title, hash FROM benedict_catalog WHERE project=?1 AND library=?2 ORDER BY path")
-            .map_err(sql_error)?;
-        stmt.query_map(params![project, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?
-    };
-    let have: HashMap<String, String> = {
-        let mut stmt = db
-            .prepare("SELECT path, hash FROM benedict_vectors WHERE project=?1 AND library=?2 AND part=0")
-            .map_err(sql_error)?;
-        stmt.query_map(params![project, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?
-    };
-    let indexed: HashSet<&str> = catalog.iter().map(|(p, _, _)| p.as_str()).collect();
-    let removed: Vec<&String> = have.keys().filter(|p| !indexed.contains(p.as_str())).collect();
-    let todo: Vec<&(String, String, String)> = catalog
-        .iter()
-        .filter(|(p, _, h)| have.get(p) != Some(h))
+    let catalog: Vec<(String, String, String)> = store
+        .list(&["path", "title", "hash"], "benedict_catalog", "ORDER BY path")?
+        .into_iter()
+        .filter_map(|row| <[String; 3]>::try_from(row).ok())
+        .map(|[path, title, hash]| (path, title, hash))
         .collect();
-    let mut records = paces(&db, &project, key)?;
+    let have = store.pairs(["path", "hash"], "benedict_vectors", "AND part=0")?;
+    // On one's own computer, without a GPU, an original whose passages are indexed is not embedded again as a whole: its
+    // text is in them. On 40 questions to two projects the answer's sentence was shown for 24 with the passages alone and
+    // 25 with both, and the text is embedded once instead of twice.
+    let whole = if crate::care::inside() { crate::passage::originals(catalog.iter().map(|(p, ..)| p.as_str())) } else { HashSet::new() };
+    let wanted: Vec<&(String, String, String)> = catalog.iter().filter(|(p, ..)| !whole.contains(p.as_str())).collect();
+    let indexed: HashSet<&str> = wanted.iter().map(|(p, _, _)| p.as_str()).collect();
+    let removed: Vec<&String> = have.keys().filter(|p| !indexed.contains(p.as_str())).collect();
+    let mut todo: Vec<&(String, String, String)> = wanted.into_iter().filter(|(p, _, h)| have.get(p) != Some(h)).collect();
+    // Whole documents and the beginnings of long ones first: each is then found by meaning before its other passages.
+    todo.sort_by_key(|(path, ..)| crate::passage::parse(path).is_some_and(|(_, first, _)| first > 1));
+    // Inside a room on one's own computer a cycle embeds for its minute (care::embed_for) and leaves the rest to the next.
+    let budget = crate::care::inside().then(crate::care::embed_for);
+    let mut records = store.paces()?;
     let mut cuts = 0usize;
     let mut dim = 0usize;
     let (mut documents, mut done, mut skipped) = (0usize, 0usize, 0usize);
@@ -214,7 +396,10 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     let mut left: Vec<(&str, &str)> = Vec::new();
     let mut cut_in_a_row = 0usize;
     for (doc, title, hash) in &todo {
-        if done >= PER_CYCLE {
+        if match budget {
+            Some(minute) => documents > 0 && started.elapsed() >= minute,
+            None => done >= PER_CYCLE,
+        } {
             break;
         }
         let text = match doc.strip_prefix("shelf:") {
@@ -236,7 +421,7 @@ fn run(config: &Path, key: &str) -> Result<Value> {
         let mut vectors = Vec::with_capacity(texts.len());
         let mut cut = None;
         for batch in texts.chunks(BATCH) {
-            match embed_batch(&db, (&url, &project, key), batch, &mut records, &mut cuts)? {
+            match embed_batch(&mut store, &url, batch, &mut records, &mut cuts)? {
                 Ok(v) => vectors.extend(v),
                 Err(e) if embed::was_cut(&e) => {
                     cut = Some(e);
@@ -265,49 +450,16 @@ fn run(config: &Path, key: &str) -> Result<Value> {
         }
         cut_in_a_row = 0;
         dim = vectors[0].len();
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        tx.execute(
-            "DELETE FROM benedict_vectors WHERE project=?1 AND library=?2 AND path=?3",
-            params![project, key, doc],
-        )
-        .map_err(sql_error)?;
-        for (part, vector) in vectors.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO benedict_vectors (project, library, path, part, hash, vec) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![project, key, doc, part as i64, hash, embed::to_bytes(vector)],
-            )
-            .map_err(sql_error)?;
-        }
-        tx.commit().map_err(sql_error)?;
+        let count = vectors.len();
+        store.put(&[(doc.clone(), hash.clone(), vectors)])?;
         documents += 1;
-        done += vectors.len();
+        done += count;
     }
-    let changed = reset || documents > 0 || !removed.is_empty();
-    {
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        for doc in &removed {
-            tx.execute(
-                "DELETE FROM benedict_vectors WHERE project=?1 AND library=?2 AND path=?3",
-                params![project, key, doc],
-            )
-            .map_err(sql_error)?;
-        }
-        // The room reloads when this changes, once per cycle rather than once per document.
-        if changed {
-            tx.execute(
-                "INSERT INTO benedict_vector_identity (project, library, model, dim, updated_at)
-                VALUES (?1,?2,?3,?4,?5) ON CONFLICT (project, library) DO UPDATE SET
-                model=excluded.model, dim=CASE WHEN excluded.dim > 0 THEN excluded.dim ELSE dim END,
-                updated_at=excluded.updated_at",
-                params![project, key, model, dim as i64, Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)],
-            )
-            .map_err(sql_error)?;
-        }
-        tx.commit().map_err(sql_error)?;
+    for doc in &removed {
+        store.remove(doc)?;
+    }
+    if reset || documents > 0 || !removed.is_empty() {
+        store.name(&model, dim)?;
     }
     let remaining = todo.len() - documents;
     let mut step = json!({"status": if failure.is_some() { "failed" } else if remaining > 0 { "partial" } else { "ok" },
@@ -351,61 +503,26 @@ pub fn import(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value
             otherwise the librarian embeds the documents with {model}"
         ));
     }
-    let Database::Sqlite(path) = backend()? else {
-        return Err("semantic search uses the SQLite database".into());
-    };
     let (key, root) = crate::local::selection(config, key)?;
     let project = project()?;
-    let mut db = sqlite(&path, true)?;
-    db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
-    if !has_table(&db, "benedict_catalog")? {
-        return Err("index the library first: benedict index".into());
-    }
-    db.execute_batch(VECTOR_SCHEMA).map_err(sql_error)?;
-    let identity: Option<(String, i64)> = {
-        use rusqlite::OptionalExtension as _;
-        db.query_row(
-            "SELECT model, dim FROM benedict_vector_identity WHERE project=?1 AND library=?2",
-            params![project, key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error)?
-    };
+    let mut store = Store::open(&project, &key)?.ok_or("index the library first: benedict index")?;
+    let identity = store.identity()?;
     if let Some((kept, _)) = &identity
         && *kept != model
     {
         return Err(format!("the library's vectors come from {kept}; run the librarian once so they follow {model}"));
     }
-    let mut dim = identity.map_or(0, |(_, d)| d.max(0) as usize);
-    let catalog: HashMap<String, String> = {
-        let mut stmt = db
-            .prepare("SELECT path, hash FROM benedict_catalog WHERE project=?1 AND library=?2")
-            .map_err(sql_error)?;
-        stmt.query_map(params![project, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?
-    };
-    let have: HashMap<String, String> = {
-        let mut stmt = db
-            .prepare("SELECT path, hash FROM benedict_vectors WHERE project=?1 AND library=?2 AND part=0")
-            .map_err(sql_error)?;
-        stmt.query_map(params![project, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?
-    };
+    let mut dim = identity.map_or(0, |(_, d)| d);
+    let catalog = store.pairs(["path", "hash"], "benedict_catalog", "")?;
+    let have = store.pairs(["path", "hash"], "benedict_vectors", "AND part=0")?;
     let reader: Box<dyn std::io::BufRead> = if file == "-" {
         Box::new(std::io::BufReader::new(std::io::stdin()))
     } else {
         Box::new(std::io::BufReader::new(std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?))
     };
-    let (mut lines, mut imported, mut not_indexed, mut changed, mut already, mut invalid) = (0, 0, 0, 0, 0, 0usize);
+    let (mut lines, mut not_indexed, mut changed, mut already, mut invalid) = (0, 0, 0, 0, 0usize);
     let mut seen = HashSet::new();
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(sql_error)?;
+    let mut kept: Vec<Embedded> = Vec::new();
     for line in std::io::BufRead::lines(reader) {
         let line = line.map_err(|e| format!("{file}: {e}"))?;
         if line.trim().is_empty() {
@@ -429,7 +546,7 @@ pub fn import(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value
             dim = vector.len();
         }
         if vector.len() != dim {
-            // Nothing is kept: the transaction ends here.
+            // Nothing is kept: the vectors are written after the last line.
             return Err(format!(
                 "line {lines}: a vector of {} numbers, and this library's vectors have {dim}",
                 vector.len()
@@ -451,36 +568,14 @@ pub fn import(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value
             changed += 1;
             continue;
         }
-        tx.execute(
-            "DELETE FROM benedict_vectors WHERE project=?1 AND library=?2 AND path=?3",
-            params![project, key, doc],
-        )
-        .map_err(sql_error)?;
-        tx.execute(
-            "INSERT INTO benedict_vectors (project, library, path, part, hash, vec) VALUES (?1,?2,?3,0,?4,?5)",
-            params![project, key, doc, current, embed::to_bytes(&vector)],
-        )
-        .map_err(sql_error)?;
-        imported += 1;
+        kept.push((doc.to_owned(), current.clone(), vec![vector]));
     }
+    let imported = kept.len();
     if imported > 0 {
-        // The room reloads when this changes.
-        tx.execute(
-            "INSERT INTO benedict_vector_identity (project, library, model, dim, updated_at)
-            VALUES (?1,?2,?3,?4,?5) ON CONFLICT (project, library) DO UPDATE SET
-            model=excluded.model, dim=excluded.dim, updated_at=excluded.updated_at",
-            params![project, key, model, dim as i64, Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false)],
-        )
-        .map_err(sql_error)?;
+        store.put(&kept)?;
+        store.name(&model, dim)?;
     }
-    let with_vectors: i64 = tx
-        .query_row(
-            "SELECT COUNT(DISTINCT path) FROM benedict_vectors WHERE project=?1 AND library=?2",
-            params![project, key],
-            |r| r.get(0),
-        )
-        .map_err(sql_error)?;
-    tx.commit().map_err(sql_error)?;
+    let with_vectors = store.list(&["path"], "benedict_vectors", "AND part=0")?.len();
     Ok(json!({"status":"ok","library":key,"model":model,"dim":dim,"lines":lines,"imported":imported,
         "skipped":{"not_indexed":not_indexed,"changed":changed,"already":already,"invalid":invalid},
         "documents":catalog.len(),"with_vectors":with_vectors}))
@@ -495,15 +590,15 @@ mod tests {
         // No records: the seed, widened for a machine not yet measured.
         assert_eq!(wait_for(16, &[]), Duration::from_secs_f64(16.0 * 0.5 * 2.0 * 8.0));
         // Enough records: twice the slowest recorded pace, whatever its size.
-        let records = [1.0, 1.0, 1.0, 1.0, 4.0];
+        let records = [(1.0, false), (1.0, false), (1.0, false), (1.0, false), (4.0, false)];
         assert_eq!(wait_for(16, &records), Duration::from_secs_f64(16.0 * 4.0 * 2.0));
-        let slow = [30.0; 5];
+        let slow = [(30.0, false); 5];
         assert!(wait_for(16, &slow) > Duration::from_secs(900));
     }
 
     #[test]
     fn a_small_request_waits_for_a_full_batch_of_another_library_ahead_of_it() {
-        let records = [0.08; 5];
+        let records = [(0.08, false); 5];
         let batch_ahead = Duration::from_secs_f64(BATCH as f64 * 0.08);
         let own = Duration::from_secs_f64(2.0 * 0.08);
         assert!(wait_for(2, &records) < batch_ahead, "the old wait cut a request queued behind a batch");
@@ -512,16 +607,32 @@ mod tests {
 
     #[test]
     fn a_cut_is_kept_as_a_lower_bound_and_old_records_age_out() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch(VECTOR_SCHEMA).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&vector_schema(true)).unwrap();
+        let mut store = Store { database: Place::Sqlite(db), project: "p", key: "main" };
         let mut records = Vec::new();
-        record_pace(&db, "p", "main", &mut records, 2.0, true).unwrap();
+        store.record_pace(&mut records, 2.0, true).unwrap();
         assert!(wait_for(16, &records) >= Duration::from_secs_f64(16.0 * 2.0 * 2.0));
         for _ in 0..PACE_RECORDS + 10 {
-            record_pace(&db, "p", "main", &mut records, 0.5, false).unwrap();
+            store.record_pace(&mut records, 0.5, false).unwrap();
         }
-        assert_eq!(paces(&db, "p", "main").unwrap().len(), PACE_RECORDS);
+        assert_eq!(store.paces().unwrap().len(), PACE_RECORDS);
         assert_eq!(records.len(), PACE_RECORDS);
+    }
+
+    #[test]
+    fn cut_after_cut_the_wait_grows_by_adding_not_multiplying() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&vector_schema(true)).unwrap();
+        let mut store = Store { database: Place::Sqlite(db), project: "p", key: "main" };
+        let mut records = Vec::new();
+        let first = wait_for(16, &records);
+        for _ in 0..11 {
+            let wait = wait_for(16, &records);
+            store.record_pace(&mut records, wait.as_secs_f64() / 16.0, true).unwrap();
+        }
+        let last = wait_for(16, &records);
+        assert!(last <= first * 13, "eleven cuts took the wait from {first:?} to {last:?}");
     }
 
     #[test]

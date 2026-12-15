@@ -61,3 +61,27 @@ fn search_lists_earlier_answers_beside_the_hits() {
     assert_eq!(other["asked"], serde_json::json!([]));
 }
 
+/// #188: an answer kept only as a record is found with its number, answer and source; once the librarian files it, the
+/// filed page answers and the record is not listed a second time.
+#[test]
+fn an_unfiled_answer_shows_its_answer_and_a_filed_one_is_not_listed_twice() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    ok(home, &["init", "--demo"]);
+    let _room = common::Room::start(|| command(home));
+    let question = "When can a fictional product be returned?";
+    let saved = ok(home, &["save", question, "Within 14 days.\nAsk the shop first.", "--query", "refund", "--refs", "entities/refund.md"]);
+    let id = saved["record_id"].to_string();
+
+    let text = command(home).args(["search", "--text", "--question", question, "refund"]).output().unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    let line = text.lines().find(|l| l.contains(question)).unwrap_or_else(|| panic!("no asked line: {text}"));
+    assert!(line.contains(&format!("#{id}")), "the record number: {line}");
+    assert!(line.contains("Within 14 days."), "the answer's first line: {line}");
+    assert!(line.contains("entities/refund.md"), "the source: {line}");
+
+    ok(home, &["file", "--id", &id]);
+    let after = ok(home, &["search", "--question", question, "refund"]);
+    assert_eq!(after["asked"], serde_json::json!([]), "a filed answer is its page, not a second listing");
+}

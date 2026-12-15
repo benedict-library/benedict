@@ -43,4 +43,12 @@ CMD ["--help"]
 # The vector tag stays for installations that name it. Semantic search is part of the Rust CLI, so it is the same image.
 FROM lexical AS vector
 
+# The test environment: the Rust toolchain and the tools the tests run beside the library: Git, the ACL utilities and kill.
+#   docker build --target test -t benedict-test .
+#   docker run --rm -v "$PWD":/src benedict-test
+FROM rust:1.93.1-slim-trixie@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956 AS test
+RUN apt-get update && apt-get install -y --no-install-recommends git acl procps && rm -r /var/lib/apt/lists/*
+WORKDIR /src/core
+CMD ["cargo", "test", "--locked"]
+
 FROM lexical

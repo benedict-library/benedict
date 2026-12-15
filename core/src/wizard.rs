@@ -64,6 +64,23 @@ pub fn prompt(step: &str, wiki_found: bool) -> Result<Value, String> {
                 ),
             ],
         ),
+        // A library either starts a new set of libraries or joins one the user already runs.
+        // The installer never looks around the machine for other libraries: it asks.
+        "central" => (
+            "이 도서관을 어디에 둘까요?",
+            vec![
+                choice(
+                    "new",
+                    "새 중앙 도서관으로 두기",
+                    "처음 만드는 도서관입니다. 나중에 세우는 도서관을 이 도서관 아래에 붙일 수 있습니다.",
+                ),
+                choice(
+                    "join",
+                    "이미 쓰는 중앙 도서관 아래에 두기",
+                    "그 중앙 도서관의 창구 주소(HOST:PORT)를 적습니다. 중앙 도서관이 이 도서관을 한 방향으로 읽습니다.",
+                ),
+            ],
+        ),
         // Asked last: a trial library can stay down after a host restart.
         "autostart" => (
             "서버를 다시 켜면 도서관도 저절로 켤까요?",
@@ -82,7 +99,7 @@ pub fn prompt(step: &str, wiki_found: bool) -> Result<Value, String> {
         ),
         _ => {
             return Err(
-                "expected setup question start, database, memory, shelf or autostart".into(),
+                "expected setup question start, database, memory, shelf, central or autostart".into(),
             );
         }
     };
@@ -116,7 +133,7 @@ mod tests {
     #[test]
     fn each_question_fits_the_host_picker() {
         for found in [false, true] {
-            for step in ["start", "database", "memory", "shelf", "autostart"] {
+            for step in ["start", "database", "memory", "shelf", "central", "autostart"] {
                 let p = prompt(step, found).unwrap();
                 let choices = p["choices"].as_array().unwrap();
                 assert!(choices.len() <= 3);
@@ -132,6 +149,10 @@ mod tests {
                 if step == "shelf" {
                     assert_eq!(choices[0]["id"], "folder");
                     assert!(choices.iter().all(|c| c["id"] != "default"));
+                }
+                if step == "central" {
+                    assert_eq!(choices[0]["id"], "new");
+                    assert_eq!(choices[1]["id"], "join");
                 }
                 if step == "autostart" {
                     assert_eq!(choices[0]["id"], "on");

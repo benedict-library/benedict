@@ -4,12 +4,24 @@
 #   curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh -s -- --start example
 #
+# Run it inside a git project and it asks whether that project's documents become the library, found from the first
+# search on; --folder names a folder without a question. The folder is only read.
+#
 # It downloads the release archive and SHA256SUMS, checks the hash, puts benedict and courier in PREFIX/bin
 # (default ~/.local), writes LIBRARY_CONFIG, LIBRARY_DB and LIBRARY_ROOM_SOCKET to ~/.config/benedict/env and sources
 # it from ~/.profile (and ~/.zprofile for zsh, the macOS default; ~/.bash_profile when it exists; skip with
-# --no-profile), and creates the library (empty, or the bundled example with --start example).
-# --autostart also starts the room service at login (systemd user service or launchd agent). --uninstall removes
-# what the installer added and keeps the library folder.
+# --no-profile), and creates the library (of the project you are in, of --folder, empty, or the bundled example with --start example).
+# The room service starts now and at every login (systemd user service or launchd agent); --no-autostart leaves it to
+# you, and an account without its own systemd is told how to start it. --uninstall removes
+# what the installer added and keeps the library folder. A benedict or courier already in PREFIX/bin that an earlier
+# install did not put there is kept as NAME.before-benedict and put back when the last library is removed.
+#
+# When Claude Code or Codex is on the computer, the installer adds the Benedict plugin with that program's own plugin
+# command, so each request arrives with the library's earlier answers (docs/hooks.md). --no-hooks leaves them alone.
+#
+# The room keeps the library itself: it follows what is written in the project, and starts the embedding server for
+# search by meaning (llama.cpp and EmbeddingGemma 2, 330 MB, downloaded once, checked against the hashes below). It
+# listens on this computer only. --semantic off leaves it out; the search then goes by words.
 #
 # More than one library: run it again with --name NAME. Each library gets its own folder, registry, database, room
 # and autostart entry (benedict-room-NAME), and its settings go to ~/.config/benedict/NAME.env instead of the
@@ -18,26 +30,39 @@
 # stops and says why. The account's libraries are listed in ~/.config/benedict/libraries.
 #
 # Options (or the environment variables in brackets):
-#   --version X.Y.Z [BENEDICT_VERSION]    default: the latest release
+#   --version X.Y.Z [BENEDICT_VERSION]    default: the release this installer belongs to (release= below)
 #   --prefix DIR    [BENEDICT_PREFIX]     default: ~/.local
 #   --name NAME     [BENEDICT_NAME]       default: library
 #   --library DIR   [BENEDICT_LIBRARY]    default: ~/.local/share/benedict/NAME
-#   --start empty|example [BENEDICT_START] default: empty
+#   --folder DIR    [BENEDICT_FOLDER]     the library's documents; default: the git project you are in, after you say yes
+#   --start empty|example [BENEDICT_START] an empty or example library instead
+#   --semantic on|off [BENEDICT_SEMANTIC] search by meaning too; default: on when the memory allows it and it is not shared
+#   --embed-url URL [BENEDICT_EMBED_URL]  an embedding server of your own (a GPU, your model) instead of downloading one
+#   --embed-model NAME [BENEDICT_EMBED_MODEL] its model's name; default: embeddinggemma-2
+#   --no-hooks      [BENEDICT_HOOKS=0]    do not add the plugin to Claude Code and Codex
+#   --no-autostart  [BENEDICT_AUTOSTART=0] do not start the room service now and at login
 #   --shared        [BENEDICT_SHARED=1]   a library several people or agents use (sandboxed room)
 #   --archive FILE  [BENEDICT_ARCHIVE]    a release archive already here; SHA256SUMS must sit beside it
 #   --sha256 HEX                          the expected hash instead of SHA256SUMS
 set -eu
 
 repo=benedict-library/benedict
+# The release whose options this installer uses; it moves with the programs' version (core/tests/version.rs checks).
+release=0.5.0
 version=${BENEDICT_VERSION:-}
 prefix=${BENEDICT_PREFIX:-$HOME/.local}
 name=${BENEDICT_NAME:-}
 library=${BENEDICT_LIBRARY:-}
-start=${BENEDICT_START:-empty}
+start=${BENEDICT_START:-}
+folder=${BENEDICT_FOLDER:-}
 archive=${BENEDICT_ARCHIVE:-}
 sha256=
-autostart=${BENEDICT_AUTOSTART:-0}
+autostart=${BENEDICT_AUTOSTART:-1}
 shared=${BENEDICT_SHARED:-0}
+hooks=${BENEDICT_HOOKS:-1}
+semantic=${BENEDICT_SEMANTIC:-}
+embed_url=${BENEDICT_EMBED_URL:-}
+embed_model=${BENEDICT_EMBED_MODEL:-}
 uninstall=0
 profile=1
 while [ $# -gt 0 ]; do
@@ -47,17 +72,52 @@ while [ $# -gt 0 ]; do
         --name) name=$2; shift 2 ;;
         --library) library=$2; shift 2 ;;
         --start) start=$2; shift 2 ;;
+        --folder) folder=$2; shift 2 ;;
         --archive) archive=$2; shift 2 ;;
         --sha256) sha256=$2; shift 2 ;;
         --autostart) autostart=1; shift ;;
+        --no-autostart) autostart=0; shift ;;
         --shared) shared=1; shift ;;
         --no-profile) profile=0; shift ;;
+        --no-hooks) hooks=0; shift ;;
+        --semantic) semantic=$2; shift 2 ;;
+        --embed-url) embed_url=$2; shift 2 ;;
+        --embed-model) embed_model=$2; shift 2 ;;
         --uninstall) uninstall=1; shift ;;
         *) echo "benedict: unknown option $1" >&2; exit 2 ;;
     esac
 done
 say() { echo "benedict: $*"; }
 die() { echo "benedict: $*" >&2; exit 1; }
+# Standard input is this script under "curl | sh", so the answer comes from the terminal. No terminal: no answer.
+terminal=${BENEDICT_TERMINAL:-/dev/tty}
+agreed() {
+    ( : < "$terminal" ) 2>/dev/null || return 2
+    printf 'benedict: %s [Y/n] ' "$*" >&2
+    read -r answer < "$terminal" || return 2
+    case $answer in ''|[Yy]*) return 0 ;; *) return 1 ;; esac
+}
+# The agents' programs read standard input, which is this script under "curl | sh", so they get an empty one.
+has_plugin() {
+    "$1" plugin list </dev/null 2>/dev/null | grep 'benedict@benedict' | grep -qv 'not installed'
+}
+# add_plugin PROGRAM ITS_INSTALL_WORD NAME: a plugin that is already there, also a disabled one, stays as it is.
+add_plugin() {
+    command -v "$1" >/dev/null 2>&1 || return 1
+    has_plugin "$1" && return 1
+    "$1" plugin marketplace add "$repo" </dev/null >/dev/null 2>&1 || true
+    if "$1" plugin "$2" benedict@benedict </dev/null >/dev/null 2>&1; then
+        say "$3 has the Benedict plugin: requests arrive with the library's earlier answers (turn it off: $1 plugin $4 benedict@benedict)"
+    else
+        say "$3 did not take the Benedict plugin; add it later: $1 plugin marketplace add $repo, then $1 plugin $2 benedict@benedict"
+        return 1
+    fi
+}
+remove_plugin() {
+    command -v "$1" >/dev/null 2>&1 && has_plugin "$1" || return 0
+    "$1" plugin "$2" benedict@benedict </dev/null >/dev/null 2>&1 || say "remove the plugin with: $1 plugin $2 benedict@benedict"
+    "$1" plugin marketplace remove benedict </dev/null >/dev/null 2>&1 || true
+}
 # Login shells read different files: sh and bash ~/.profile (bash ~/.bash_profile first when it exists), zsh ~/.zprofile.
 profiles=$HOME/.profile
 [ -f "$HOME/.bash_profile" ] && profiles="$profiles $HOME/.bash_profile"
@@ -72,7 +132,22 @@ esac
 library_given=$library
 [ -n "$library" ] || library=$HOME/.local/share/benedict/$name
 case $library in /*) ;; *) library=$(pwd)/$library ;; esac
-case $start in empty|example) ;; *) die "--start is empty or example" ;; esac
+case $semantic in ''|on|off) ;; *) die "--semantic is on or off" ;; esac
+case $start in ''|empty|example) ;; *) die "--start is empty or example" ;; esac
+[ -z "$start" ] || [ -z "$folder" ] || die "use --start or --folder, not both"
+# The project you are in, unless it is the whole home folder kept in git. It comes in when you say so.
+if [ -z "$start$folder" ] && [ $uninstall = 0 ]; then
+    folder=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -n "$folder" ] && [ "$(cd "$folder" && pwd -P)" = "$(cd "$HOME" && pwd -P)" ]; then folder=; fi
+    if [ -n "$folder" ] && [ ! -f "$library/library.json" ]; then
+        say "this folder is the project $folder. Its .md and .txt documents can be your library. They are only read and stay on"
+        say "this computer; lines that fit a request go with it to the model your agent uses (Anthropic, OpenAI, ...)."
+        if agreed "use its documents?"; then :; else
+            [ $? = 1 ] || say "nobody was there to answer, so they stay out; to use them run this again with --folder $folder"
+            folder=
+        fi
+    fi
+fi
 bin=$prefix/bin
 config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/benedict
 list=$config_dir/libraries
@@ -86,6 +161,8 @@ else
     unit_name=benedict-room-$name.service
     label=library.benedict.room.$name
 fi
+# The embedding server and its model, one for all libraries of the account.
+embedder=${XDG_DATA_HOME:-$HOME/.local/share}/benedict-embedder
 unit=$HOME/.config/systemd/user/$unit_name
 agent=$HOME/Library/LaunchAgents/$label.plist
 
@@ -112,8 +189,17 @@ if [ $uninstall = 1 ]; then
     if [ -s "$list" ]; then
         say "removed the settings of the library in $library and kept the library; the programs stay for the other libraries"
     else
+        remove_plugin claude uninstall
+        remove_plugin codex remove
         rm -f "$bin/benedict" "$bin/courier" "$list"
+        rm -rf "$embedder"
         say "removed benedict and courier from $bin and their settings; the library in $library is kept"
+        for program in benedict courier; do
+            if [ -e "$bin/$program.before-benedict" ]; then
+                mv "$bin/$program.before-benedict" "$bin/$program"
+                say "put back the $program that was in $bin before Benedict"
+            fi
+        done
     fi
     exit 0
 fi
@@ -136,16 +222,13 @@ if [ -n "$archive" ]; then
     sums=$(dirname "$archive")/SHA256SUMS
 else
     command -v curl >/dev/null 2>&1 || die "curl is needed to download the release"
-    if [ -z "$version" ]; then
-        version=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)
-        [ -n "$version" ] || die "could not find the latest release; pass --version"
-    fi
+    [ -n "$version" ] || version=$release
     base=https://github.com/$repo/releases/download/v$version
     archive=$work/benedict-$version-$target.tar.gz
     sums=$work/SHA256SUMS
     say "downloading Benedict $version for $target"
-    curl -fsSL -o "$archive" "$base/benedict-$version-$target.tar.gz"
-    curl -fsSL -o "$sums" "$base/SHA256SUMS"
+    curl -fsSL -o "$archive" "$base/benedict-$version-$target.tar.gz" && curl -fsSL -o "$sums" "$base/SHA256SUMS" ||
+        die "Benedict $version for $target could not be downloaded from $base"
 fi
 archive_name=$(basename "$archive")
 if [ -z "$sha256" ]; then
@@ -160,8 +243,20 @@ say "SHA-256 checked ($actual)"
 tar -xzf "$archive" -C "$work"
 unpacked=$(dirname "$(find "$work" -mindepth 2 -maxdepth 2 -type f -name benedict | head -n 1)")
 [ -x "$unpacked/benedict" ] || die "$archive_name holds no benedict program"
+# An older program lacks options this installer passes it (init --folder, ...): stop before anything is replaced.
+got=$("$unpacked/benedict" --version | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+if awk -v a="$got" -v b="$release" 'BEGIN { split(a, x, "."); split(b, y, "."); for (i = 1; i <= 3; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 } exit 1 }'; then
+    die "this installer is for Benedict $release and $archive_name holds $got; install $got with its own installer: https://raw.githubusercontent.com/$repo/v$got/install.sh"
+fi
 mkdir -p "$bin"
 for program in benedict courier; do
+    # A program of the same name that an earlier install did not put there (another tool's courier, a wrapper of your
+    # own) is kept beside it as NAME.before-benedict; removing the last library puts it back.
+    if [ -e "$bin/$program" ] && [ ! -s "$list" ] && [ ! -e "$bin/$program.before-benedict" ] &&
+        ! cmp -s "$unpacked/$program" "$bin/$program"; then
+        mv "$bin/$program" "$bin/$program.before-benedict"
+        say "kept the $program that was in $bin as $program.before-benedict; --uninstall puts it back"
+    fi
     cp "$unpacked/$program" "$bin/$program.new" && chmod 755 "$bin/$program.new" && mv -f "$bin/$program.new" "$bin/$program"
 done
 
@@ -175,11 +270,27 @@ fi
 mkdir -p "$config_dir"
 touch "$list"
 grep -qxF "$library" "$list" || echo "$library" >> "$list"
+# The courier reads what the environment leaves unset from courier.env, so an agent's shell that skips the login files
+# still gets it (docs/courier.md). The first install writes it with a deny list for common accidents; after that the
+# files are the user's and stay as they are.
+if [ ! -f "$config_dir/courier.env" ]; then
+    [ -f "$config_dir/courier.deny" ] || cat > "$config_dir/courier.deny" <<'DENY'
+# One rule per line, name: regex (case-insensitive). It catches accidents; it is not a security boundary (docs/courier.md).
+rm -rf: \brm\s+-\S*r\S*f
+force push: \bgit\s+push\b.*\s(--force|-f)\b
+disk format: (^|[;&|]\s*)(sudo\s+)?mkfs
+raw disk write: \bdd\b.*\bof=/dev/
+power off: (^|[;&|]\s*)(sudo\s+)?(shutdown|reboot|poweroff|halt)\b
+DENY
+    printf '# courier settings; the environment wins (docs/courier.md)\nCOURIER_DENY=%s\n' "$config_dir/courier.deny" > "$config_dir/courier.env"
+fi
 {
     echo "export LIBRARY_CONFIG=\"$library/library.json\""
     echo "export LIBRARY_DB=\"$library/library.sqlite3\""
     echo "export LIBRARY_ROOM_SOCKET=\"$library/rooms.sock\""
     if [ "$shared" = 1 ]; then echo "export LIBRARY_SHARED=1"; else echo "unset LIBRARY_SHARED"; fi
+    echo "export LIBRARY_CARE=1"
+    echo "unset LIBRARY_EMBED_URL LIBRARY_EMBED_MODEL LIBRARY_EMBED_SERVER"
     echo "case \":\$PATH:\" in *\":$bin:\"*) ;; *) export PATH=\"$bin:\$PATH\" ;; esac"
 } > "$envfile"
 if [ "$name" = library ] && [ $profile = 1 ]; then
@@ -192,11 +303,85 @@ fi
 installed=$("$bin/benedict" --version | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
 if [ -f "$LIBRARY_CONFIG" ]; then
     say "keeping the library in $library"
+    [ -z "$folder" ] || grep -qF "\"$folder\"" "$LIBRARY_CONFIG" || say "$folder is not added to it; for a library of its own run this again with --name NAME --folder $folder"
+elif [ -n "$folder" ]; then
+    made=$("$bin/benedict" init --folder "$folder") || exit 1
+    say "the library in $library reads $(printf %s "$made" | sed -n 's/.*"documents":\([0-9]*\).*/\1/p') document(s) of $folder"
+    say "ask for a past decision of that project: benedict search WORDS; the room follows its changes"
 else
     if [ "$start" = example ]; then "$bin/benedict" init --demo >/dev/null; else "$bin/benedict" init >/dev/null; fi
-    say "created the $start library in $library"
+    say "created the ${start:-empty} library in $library"
 fi
 
+# fetch URL FILE SHA256: a download that stops goes on where it stopped when the installer runs again.
+fetch() {
+    [ -f "$2" ] && [ "$(hash_of "$2")" = "$3" ] && return 0
+    # In a terminal a bar shows the download, which can take minutes; elsewhere it stays quiet.
+    if [ -t 2 ]; then progress=--progress-bar; else progress=-sS; fi
+    curl -fL $progress -C - -o "$2.part" "$1" || return 1
+    if [ "$(hash_of "$2.part")" != "$3" ]; then rm -f "$2.part"; return 1; fi
+    mv -f "$2.part" "$2"
+}
+# The server build of the Docker installation (compose.yaml) and the same model in 8 bits: half the download and a quarter
+# less memory, and the same order of results (docs/embedding.md).
+get_embedder() {
+    [ ! -f "$embedder/server.args" ] || return 0
+    build=b12464
+    case $target in
+        x86_64-unknown-linux-gnu) part=ubuntu-x64 sum=7dd1899af7f0ddda42920d383b7dcda7097c1e5e45fcef582b68ea66badb46de ;;
+        aarch64-unknown-linux-gnu) part=ubuntu-arm64 sum=cdc29168b4a214c5e4c796c8218694b7ece9317ddf1e1641b4325b0f0dd6eaa3 ;;
+        aarch64-apple-darwin) part=macos-arm64 sum=95cb3cf68c5534bebe598c4f95576fcca28444627de2373293512759e3ffa925 ;;
+        *) part=macos-x64 sum=7fea952a34e74a63f7ed6fbc5469be3f50374a8906e849d30459fc57ba01ca56 ;;
+    esac
+    mkdir -p "$embedder"
+    say "downloading the embedding server and its model for search by meaning (330 MB, once)"
+    fetch "https://github.com/ggml-org/llama.cpp/releases/download/$build/llama-$build-bin-$part.tar.gz" "$embedder/server.tar.gz" $sum || return 1
+    fetch https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/embeddinggemma-2-Q8_0.gguf \
+        "$embedder/embeddinggemma-2-Q8_0.gguf" 2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135 || return 1
+    tar -xzf "$embedder/server.tar.gz" -C "$embedder" || return 1
+    server=$(find "$embedder" -type f -name llama-server | head -n 1)
+    # A system too old for the build says so here.
+    [ -n "$server" ] && "$server" --version >/dev/null 2>&1 || return 1
+    {
+        # Behind whatever else the computer does: half of its cores, at a low priority.
+        printf '%s\n' nice -n 10 "$server" -m "$embedder/embeddinggemma-2-Q8_0.gguf" --embedding --pooling mean -c 2048 -b 2048 -ub 2048 --host 127.0.0.1 --port 18439
+        case $target in *darwin) printf '%s\n' -ngl 99 ;; *) printf '%s\n' -t $((($(getconf _NPROCESSORS_ONLN) + 1) / 2)) ;; esac
+    } > "$embedder/server.args.new" && mv -f "$embedder/server.args.new" "$embedder/server.args"
+}
+# By itself it comes when two thirds of the memory hold the 2 GiB the server may take, as in the Docker installation.
+if [ -z "$semantic" ]; then
+    if [ "$(uname -s)" = Darwin ]; then memory=$(($(sysctl -n hw.memsize) / 1024)); else memory=$(awk '/^MemTotal/ {print $2}' /proc/meminfo); fi
+    if [ "$shared" = 1 ]; then semantic=off; say "search goes by words: a shared library's room runs in the sandbox and starts no other program"
+    elif [ -n "$embed_url" ] || [ $((memory * 2 / 3)) -ge 2097152 ]; then semantic=on
+    else semantic=off; say "search goes by words: this computer has too little memory for search by meaning (--semantic on tries it)"; fi
+fi
+if [ $semantic = on ]; then
+    if [ -n "$embed_url" ]; then
+        {
+            echo "export LIBRARY_EMBED_URL=$embed_url"
+            echo "export LIBRARY_EMBED_MODEL=${embed_model:-embeddinggemma-2}"
+        } >> "$envfile"
+        . "$envfile"
+        say "search goes by words and by meaning with the embedding server at $embed_url; the text of the documents and questions goes to it"
+    elif get_embedder; then
+        {
+            echo "export LIBRARY_EMBED_URL=http://127.0.0.1:18439"
+            echo "export LIBRARY_EMBED_MODEL=embeddinggemma-2-Q8_0@6ea3e3a"
+            echo "export LIBRARY_EMBED_SERVER=\"$embedder/server.args\""
+        } >> "$envfile"
+        . "$envfile"
+        say "search goes by words and by meaning; the room reads the documents for it in the background, on this computer only"
+    else
+        semantic=off
+        say "search goes by words: the embedding server could not be set up; run this again to try once more"
+    fi
+fi
+
+# An account without a systemd of its own (a container, WSL without systemd) cannot keep the room running for it.
+if [ $autostart = 1 ] && [ "$(uname -s)" != Darwin ] && ! systemctl --user show-environment >/dev/null 2>&1; then
+    autostart=0
+    say "this account has no systemd of its own, so the room does not start by itself here"
+fi
 if [ $autostart = 1 ]; then
     shared_env=
     [ "$shared" = 1 ] && shared_env=1
@@ -213,6 +398,12 @@ if [ $autostart = 1 ]; then
             echo "<key>LIBRARY_DB</key><string>$library/library.sqlite3</string>"
             echo "<key>LIBRARY_ROOM_SOCKET</key><string>$library/rooms.sock</string>"
             [ -n "$shared_env" ] && echo "<key>LIBRARY_SHARED</key><string>1</string>"
+            echo "<key>LIBRARY_CARE</key><string>1</string>"
+            if [ $semantic = on ]; then
+                echo "<key>LIBRARY_EMBED_URL</key><string>$LIBRARY_EMBED_URL</string>"
+                echo "<key>LIBRARY_EMBED_MODEL</key><string>$LIBRARY_EMBED_MODEL</string>"
+                [ -z "${LIBRARY_EMBED_SERVER:-}" ] || echo "<key>LIBRARY_EMBED_SERVER</key><string>$LIBRARY_EMBED_SERVER</string>"
+            fi
             echo '</dict>'
             echo '<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>'
             echo '</dict></plist>'
@@ -230,6 +421,12 @@ if [ $autostart = 1 ]; then
             echo "Environment=LIBRARY_DB=$library/library.sqlite3"
             echo "Environment=LIBRARY_ROOM_SOCKET=$library/rooms.sock"
             [ -n "$shared_env" ] && echo "Environment=LIBRARY_SHARED=1"
+            echo "Environment=LIBRARY_CARE=1"
+            if [ $semantic = on ]; then
+                echo "Environment=LIBRARY_EMBED_URL=$LIBRARY_EMBED_URL"
+                echo "Environment=LIBRARY_EMBED_MODEL=$LIBRARY_EMBED_MODEL"
+                [ -z "${LIBRARY_EMBED_SERVER:-}" ] || echo "Environment=LIBRARY_EMBED_SERVER=$LIBRARY_EMBED_SERVER"
+            fi
             echo "ExecStart=$bin/benedict room serve"
             echo 'Restart=on-failure'
             echo
@@ -237,9 +434,16 @@ if [ $autostart = 1 ]; then
             echo 'WantedBy=default.target'
         } > "$unit"
         systemctl --user daemon-reload
-        systemctl --user enable --now "$unit_name"
+        systemctl --user enable "$unit_name"
+        # Restart, not start: after an upgrade the room runs the new program.
+        systemctl --user restart "$unit_name"
     fi
-    say "the room service ($name) starts at login"
+    say "the room service ($name) is running and starts at login (--no-autostart to leave it to you)"
+fi
+# The hook finds the first library's settings file, so the plugin comes with that library.
+if [ "$name" = library ] && [ "$hooks" = 1 ]; then
+    add_plugin claude install "Claude Code" uninstall || true
+    if add_plugin codex add Codex remove; then say "Codex runs the hook after you review it: type /hooks in Codex and trust it"; fi
 fi
 say "Benedict $installed is ready in $bin"
 if [ "$name" = library ]; then
@@ -250,4 +454,8 @@ fi
 if [ "$shared" = 1 ]; then
     say "a shared library: its room runs in the sandbox; give each caller a pass with: benedict gate pass add NAME"
 fi
-say "start the room: benedict room serve   then: benedict search WORDS / benedict read PAGE.md"
+if [ $autostart = 1 ]; then
+    say "then: benedict search WORDS / benedict read PAGE.md"
+else
+    say "start the room: benedict room serve   then: benedict search WORDS / benedict read PAGE.md"
+fi

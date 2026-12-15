@@ -1,0 +1,14 @@
+{
+  "name": "benedict",
+  "description": "The Benedict library for Claude Code",
+  "owner": {
+    "name": "Benedict"
+  },
+  "plugins": [
+    {
+      "name": "benedict",
+      "source": "./",
+      "description": "Earlier answers from your library arrive with each request."
+    }
+  ]
+}

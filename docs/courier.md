@@ -73,8 +73,29 @@ unless every old text appears exactly once. When `COURIER_SANDBOX` is set, direc
 | `COURIER_SHOW` | `3000` | Characters shown in full before cutting. |
 | `COURIER_DENY` | not set | Deny file: one rule per line, `name: regex` (case-insensitive); `#` lines are comments. A file that cannot be read or a rule that does not compile is a failure, not an open door. |
 | `COURIER_SANDBOX` | not set | Command prefix every run goes through, e.g. a container exec or a sandbox tool. The footer says `sandbox on` or `sandbox not set`. |
+| `COURIER_LIBRARY` | not set | The library's entry command (e.g. `benedict`). Each run is kept on the session's work through it; see below. |
+| `COURIER_WORK` | not set | A work ID: runs are kept on that work instead of the session's. |
+
+What the environment leaves unset of `COURIER_DENY`, `COURIER_SANDBOX` and `COURIER_SHOW` is read from the settings
+file `~/.config/benedict/courier.env` (`$XDG_CONFIG_HOME/benedict/courier.env` when that is set): one `NAME=value` per
+line, `export`, quotes and a leading `~/` allowed, `#` lines are comments. An agent's shell often reads no login file,
+so the courier reads this file itself. `install.sh` writes it the first time with `COURIER_DENY` pointing at
+`courier.deny` beside it, a list for common accidents; after that both files are yours and a new install keeps them.
 
 Your own rules and prefixes belong in your own files, outside this repository.
+
+## Keep runs on the work
+
+A session's searches and reads already pile into its work. The results of real work (a test run, a count, a diff)
+happen outside the library, so without help only the judgments written by hand reach the work, and the next session
+cannot see what they rest on. Set `COURIER_LIBRARY` to the library's entry command and each run, and each
+`--write`/`--edit`, is handed to `benedict work ran`: the reason, the command, the exit code, the head of what was
+shown and the path of the run file are noted on the session's work (on `COURIER_WORK` when that names one). The
+session is the one the entry gives (`LIBRARY_SESSION`, or what the host's entry sets for the agent's conversation).
+
+The footer says where it went (` · work 42`) or why it did not (` · work not kept: …`); the entry has 15 seconds.
+The run's output and exit code are the same either way. A command that is itself a call of the entry is not handed
+over: the library keeps its own record of searches and reads.
 
 ## Security: a deny list is not a boundary
 

@@ -1,9 +1,13 @@
 mod backup;
+mod bundle;
+mod care;
 mod catalog;
 mod embed;
 mod evaluation;
 mod files;
+mod find;
 mod gate;
+mod hook;
 mod import;
 mod index_store;
 mod install_journal;
@@ -12,22 +16,30 @@ mod links;
 mod local;
 mod passage;
 mod mask;
+mod meeting;
 mod out;
+mod pick;
 mod promote;
 mod records;
 mod redact;
 mod rooms;
 mod sandbox;
 mod setup;
+mod transfer;
 mod search_room;
 mod sections;
 mod shelf;
+mod shelf_git;
+mod shelf_family;
 mod shelf_text;
 mod vectors;
+mod view;
 mod web;
 mod web_fetch;
 mod web_source;
 mod wizard;
+mod worklist;
+mod vars;
 mod work;
 
 use serde_json::json;
@@ -44,72 +56,88 @@ const HELP: &str = "Benedict — a library for agents and personas
   index        rebuild the wiki search index
   search       search a library and the libraries it may read; --question TEXT preserves the user's
                exact words, --web adds the configured web step
+  find         find words across every document that questions bring (--in QUESTION)
   read         read a wiki page or shelf:PATH (original UTF-8 text and SHA-256)
   file         promote an answered room record into the wiki with --id ID
   save         file a question, answer and --refs; --query TEXT keeps the search terms
   work         open, extend or resume a reading-room record
   record       retain a room observation
   recall       retrieve retained evidence
+  activity     list which agent searched, read and saved what, without the words
   librarian    refresh the index and journal a maintenance cycle
+  families     list the shelf originals that are versions or formats of one document, representative first
   evaluate     check search results against known sources
   backup       snapshot or restore the wiki
   mask         mask personal data in a text or JSON Lines file (or standard input)
   room         share tasks, replies and live room observations
+  task         put material into a named meeting-room task once and take it out by task and key
+  mail         keep replies under a topic in the meeting room and read them back
   gate         let agents elsewhere search and read with a pass (--listen HOST:PORT, pass add|list|remove)
+  bundle       the library as one text for the start of a conversation: whole when it fits, else its list
+  hook         what an agent's program runs around a request: it prints the library's earlier answers and
+               pages for it (docs/hooks.md)
   sandbox      run a program inside this library's sandbox: it writes only this library, the account's
                other libraries are hidden (a shared library's room runs this way)
   method       read the library operating guide
   web          search the web for one question, keep the originals on the shelf, file the answer
                (what LIBRARY_WEB_CMD runs for search --web)
   import | web-source   import a skill, wiki page or public source; import vectors keeps vectors
-               another system already computed (docs/embedding.md)
+               another system already computed (docs/embedding.md); import database moves a SQLite database to PostgreSQL
   version      print the installed Benedict version (see CHANGELOG.md)
 
 See README.md for installation with Docker (docs/docker-setup.md) or without it (install.sh, install.ps1).";
 
 fn usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        "init" => "init [--config PATH] [--key KEY] [--name NAME] [--demo]",
+        "init" => "init [--config PATH] [--key KEY] [--name NAME] [--folder PROJECT | --demo]",
         "add" => "add [--config PATH] --key KEY [--name NAME]",
         "index" => "index [--library KEY] [--config PATH]",
         "method" => "method [--lang en|ko]",
         "mask" => "mask [--jsonl] [FILE]  (masked text on stdout, counts on stderr)",
         "search" => {
-            "search [--config PATH] [--library KEY] [--top N] [--question ORIGINAL] [--web] [--session ID] [--all] QUERY"
+            "search [--config PATH] [--library KEY] [--top N] [--question ORIGINAL] [--web] [--session ID] [--all] [--text | --json] QUERY"
         }
+        "find" => "find [--config PATH] [--library KEY] [--top N] --in QUESTION [--in QUESTION ...] PATTERN",
         "read" => {
-            "read [--config PATH] [--library KEY] [--question ORIGINAL] [--pages 3-5] WIKI_PAGE.md|shelf:RELATIVE_PATH"
+            "read [--config PATH] [--library KEY] [--question ORIGINAL] [--pages 3-5] [--lines A-B | --q WORDS | --toc] [--work ID] [--session ID] [--text | --json] (WIKI_PAGE.md | shelf:RELATIVE_PATH | --stdin ABSOLUTE_PATH)"
         }
         "save" => {
-            "save [--config PATH] [--library KEY] [--query SEARCH_TERMS] [--refs SOURCES] QUESTION ANSWER"
+            "save [--config PATH] [--library KEY] [--query SEARCH_TERMS] [--refs SOURCES] [--file] QUESTION ANSWER"
         }
         "file" => "file [--config PATH] [--library KEY] --id RECORD [--as filing|concept]",
         "recall" => "recall [--library KEY] (--id ID | --question ORIGINAL | --query SEARCH_TERMS)",
         "record" => {
             "record --room ROOM [--library KEY] [--question ORIGINAL] [--query SEARCH_TERMS] [--answer TEXT] [--source SOURCE]"
         }
+        "activity" => "activity [--library KEY] [--after ID] [--limit N]",
+        "bundle" => "bundle [--config PATH] [--library KEY] [--chars N]",
+        "task" => "task open NAME (meeting room MN used as TASK) | task add TASK (PATH | --stdin PATH) [--key KEY] [--summary TEXT] | task list TASK | task get TASK KEY [--lines A-B] | task put TASK SLOT (value on standard input) (each with optional --library KEY)",
+        "mail" => "mail put TOPIC [--from WHO] (reply on standard input) | mail get TOPIC | mail list (each with optional --library KEY)",
+        "var" => "var put NAME (value on standard input) | var get NAME | var list | var eval CODE (each with optional --room ROOM --library KEY)",
+        "hook" => "hook  (the hook's JSON on standard input; docs/hooks.md)",
         "work" => {
-            "work open QUESTION INITIAL | work note ID JUDGMENT [SOURCE] | work show ID | work list (optional --library KEY)"
+            "work open QUESTION INITIAL | work note ID JUDGMENT [SOURCE] | work condition ID CONDITION [--quote WORDS [--source PATH|RECORD_ID] | --ask QUESTION | --drop REASON] | work ran [--work ID] REASON COMMAND EXIT_CODE OUTPUT_FILE SHOWN | work show ID | work list (optional --library KEY; open and ran take --session ID)"
         }
         "room" => {
-            "room (serve | ping | memory --room ROOM | task --question ORIGINAL --source SOURCE | open --id ID | reply --id ID --answer TEXT [--source SOURCE] | dispatch --room ROOM --question ORIGINAL | responses --id ID)"
+            "room (serve | ping [--embedding check] [--shelf check] | memory --room ROOM | task --question ORIGINAL --source SOURCE | open --id ID | reply --id ID --answer TEXT [--source SOURCE] | dispatch --room ROOM --question ORIGINAL | responses --id ID)"
         }
         "backup" => {
             "backup snapshot --out ARCHIVE [--config PATH] [--library KEY] | backup restore --archive ARCHIVE --target NEW_DIRECTORY"
         }
         "librarian" => {
-            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR] | librarian --request"
+            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR] | librarian --request | librarian --work-list | librarian --work-round [--interval SECONDS]"
         }
         "evaluate" => {
             "evaluate --golden FILE [--config PATH] [--library KEY] [--k N] [--answers FILE] [--out FILE]"
         }
         "import" => {
-            "import --library KEY [--config PATH] [--approve CONFIRMATION] [--to WIKI_PAGE.md] [--replace] (wiki | skill) SOURCE | import vectors [--library KEY] --model NAME FILE|-"
+            "import --library KEY [--config PATH] [--approve CONFIRMATION] [--to WIKI_PAGE.md] [--replace] (wiki | skill) SOURCE | import vectors [--library KEY] --model NAME FILE|- | import database SQLITE_FILE"
         }
         "web-source" => {
             "web-source [--config PATH] [--library KEY] [--question ORIGINAL] PUBLIC_QUERY SOURCE_URL"
         }
         "web" => "web [--config PATH] (--library KEY QUESTION | KEY QUESTION)  (exit 0 filed, 2 refused, 3 means failed, 4 not filed)",
+        "families" => "families [--config PATH] [--library KEY]",
         _ => return None,
     })
 }
@@ -268,6 +296,17 @@ fn no_adapter(cmd: &str, config: &str) -> String {
     }
 }
 
+/// The add-on program for a command Benedict does not know: `benedict-NAME` beside this program or on the PATH.
+fn add_on(name: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    let file = format!("benedict-{name}");
+    let beside = env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(&file)));
+    let on_path = env::var_os("PATH").into_iter().flat_map(|p| env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join(&file));
+    beside.into_iter().chain(on_path).find(|p| p.is_file())
+}
+
 fn run() -> Result<i32, String> {
     let mut it = env::args().skip(1);
     let cmd = it.next().unwrap_or_else(|| "--help".into());
@@ -310,6 +349,18 @@ fn run() -> Result<i32, String> {
             work::run(&args)?;
             return Ok(0);
         }
+        "var" => {
+            vars::run(&args)?;
+            return Ok(0);
+        }
+        "task" => {
+            meeting::task(&args)?;
+            return Ok(0);
+        }
+        "mail" => {
+            meeting::mail(&args)?;
+            return Ok(0);
+        }
         "room" => {
             rooms::run(&args)?;
             return Ok(0);
@@ -318,17 +369,31 @@ fn run() -> Result<i32, String> {
             gate::run(&args)?;
             return Ok(0);
         }
+        "hook" => return Ok(hook::run()),
         "sandbox" => return sandbox::run(&args),
-        "record" | "recall" => {
+        "record" | "recall" | "activity" => {
             records::run(&cmd, &args)?;
             return Ok(0);
         }
         _ => {}
     }
     if usage(&cmd).is_none() {
+        // An add-on: `benedict NAME …` runs `benedict-NAME` from beside this program or the PATH, so a library can
+        // carry work of its own without it living in Benedict.
+        if let Some(program) = add_on(&cmd) {
+            let status = std::process::Command::new(&program)
+                .args(&args)
+                .status()
+                .map_err(|e| format!("{}: {e}", program.display()))?;
+            return Ok(status.code().unwrap_or(1));
+        }
         return Err(format!("unknown command: {cmd}; run benedict --help"));
     }
     let default_config = env::var("LIBRARY_CONFIG").unwrap_or_else(|_| "library.json".into());
+    if cmd == "find" || cmd == "bundle" {
+        if cmd == "find" { find::run(&args, default_config)? } else { bundle::run(&args, default_config)? }
+        return Ok(0);
+    }
     let configured = args
         .iter()
         .take_while(|v| v.as_str() != "--")
@@ -341,7 +406,7 @@ fn run() -> Result<i32, String> {
     }
     if matches!(
         cmd.as_str(),
-        "file" | "save" | "add" | "init" | "import" | "evaluate" | "web-source" | "web" | "librarian"
+        "file" | "save" | "add" | "init" | "import" | "evaluate" | "web-source" | "web" | "librarian" | "families"
     ) {
         let mut positional = args.clone();
         let config = option(&mut positional, "--config")?.unwrap_or(default_config);
@@ -364,10 +429,15 @@ fn run() -> Result<i32, String> {
                 return web::run(config, &rest);
             }
             "evaluate" => evaluation::run(config, key, &positional)?,
+            "families" => Some((shelf_family::run(config, key)?, 0)),
             "file" => Some((promote::run(config, key, &positional)?, 0)),
             "import" if positional.first().is_some_and(|kind| kind == "vectors") => {
                 Some((vectors::import(config, key, &positional[1..])?, 0))
             }
+            "import" if positional.first().is_some_and(|kind| kind == "database") => match &positional[1..] {
+                [file] => Some((transfer::import(file)?, 0)),
+                _ => return Err("import database takes the SQLite file to copy, for example /data/library.sqlite3".into()),
+            },
             "import" => import::run(config, key.ok_or("import requires --library")?, &positional)?
                 .map(|v| (v, 0)),
             _ => catalog::run(&cmd, config, key, &positional)?.map(|v| (v, 0)),

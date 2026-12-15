@@ -34,17 +34,17 @@ struct Pace<'a> {
     db: &'a rusqlite::Connection,
     project: &'a str,
     key: &'a str,
-    records: Vec<f64>,
+    records: Vec<(f64, bool)>,
     cuts: usize,
 }
 
 impl<'a> Pace<'a> {
     fn load(db: &'a rusqlite::Connection, project: &'a str, key: &'a str) -> Result<Self> {
         let mut stmt = db
-            .prepare("SELECT seconds_per_page FROM benedict_read_pace WHERE project=?1 AND library=?2 ORDER BY seq")
+            .prepare("SELECT seconds_per_page, cut FROM benedict_read_pace WHERE project=?1 AND library=?2 ORDER BY seq")
             .map_err(sql_error)?;
         let records = stmt
-            .query_map(params![project, key], |r| r.get(0))
+            .query_map(params![project, key], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
             .map_err(sql_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(sql_error)?;
@@ -71,7 +71,7 @@ impl<'a> Pace<'a> {
                 params![self.project, self.key, PACE_RECORDS],
             )
             .map_err(sql_error)?;
-        self.records.push(pace);
+        self.records.push((pace, cut));
         if self.records.len() > PACE_RECORDS as usize {
             self.records.remove(0);
         }
@@ -309,24 +309,51 @@ pub(crate) fn text(root: &Path, key: &str, name: &str) -> Result<String> {
     if let Some((original, first, last)) = crate::passage::parse(name) {
         return text(root, key, original).map(|full| crate::passage::text(original, &full, first, last));
     }
-    match crate::shelf::read(root, name) {
-        Ok((text, _)) => Ok(text),
-        Err(e) => {
-            let (db, project) = open().ok_or(e.clone())?;
-            db.query_row(
-                "SELECT text FROM benedict_shelf_text WHERE project=?1 AND library=?2 AND path=?3
-                 AND status IN ('read','private')",
-                params![project, key, name],
-                |r| r.get::<_, String>(0),
-            )
-            .map(|t| document(name, &t))
-            .map_err(|_| e)
-        }
+    text_with(root, name, || stored(key, name))
+}
+
+/// The text the librarian keeps for an original that is not text. It is what the index holds, so a search shows it
+/// without reading the original: on a network shelf an archive of 824 MB was read whole for every search it came up
+/// in, only to find it was not text (a search took 11 s instead of 0.9 s).
+fn stored(key: &str, name: &str) -> Option<String> {
+    let (db, project) = open()?;
+    db.query_row(
+        "SELECT text FROM benedict_shelf_text WHERE project=?1 AND library=?2 AND path=?3
+         AND status IN ('read','private')",
+        params![project, key, name],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .map(|t| document(name, &t))
+}
+
+fn text_with(root: &Path, name: &str, stored: impl FnOnce() -> Option<String>) -> Result<String> {
+    match stored() {
+        Some(text) => Ok(text),
+        None => crate::shelf::read(root, name).map(|(text, _)| text),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stored_text_is_used_without_reading_the_original() {
+        // The original says something else: what comes back shows which was read.
+        let dir = std::env::temp_dir().join(format!("benedict-stored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("big.zip"), "read from the shelf").unwrap();
+        assert_eq!(super::text_with(&dir, "big.zip", || Some("kept".to_string())).unwrap(), "kept");
+    }
+
+    #[test]
+    fn without_a_stored_text_the_original_is_read() {
+        let dir = std::env::temp_dir().join(format!("benedict-unstored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "# note\n").unwrap();
+        assert_eq!(super::text_with(&dir, "note.md", || None).unwrap(), "# note\n");
+        assert!(super::text_with(&dir, "missing.md", || None).is_err());
+    }
+
     #[test]
     fn a_stopped_read_is_recorded_as_a_lower_bound_so_the_next_wait_is_longer() {
         let db = rusqlite::Connection::open_in_memory().unwrap();

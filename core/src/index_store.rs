@@ -4,7 +4,7 @@
 use crate::records::{Database, Fields, backend, pg_failure, pg_variables, project, psql, scope, sqlite};
 use rusqlite::{Connection, params};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufRead, Read, Seek, Write},
     process::Stdio,
     time::Duration,
@@ -61,31 +61,53 @@ pub(crate) enum IndexRow {
     },
 }
 
-/// Vectors live in SQLite only: semantic search is part of the simple setup.
-pub(crate) const VECTOR_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS benedict_vectors (project TEXT NOT NULL,
-        library TEXT NOT NULL, path TEXT NOT NULL, part INTEGER NOT NULL, hash TEXT NOT NULL,
-        vec BLOB NOT NULL, PRIMARY KEY (project, library, path, part)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS benedict_vector_identity (project TEXT NOT NULL, library TEXT NOT NULL,
-        model TEXT NOT NULL, dim INTEGER NOT NULL, updated_at TEXT NOT NULL,
-        PRIMARY KEY (project, library)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS benedict_embed_pace (project TEXT NOT NULL, library TEXT NOT NULL,
-        seq INTEGER NOT NULL, at TEXT NOT NULL, seconds_per_part REAL NOT NULL, cut INTEGER NOT NULL,
-        PRIMARY KEY (project, library, seq)) WITHOUT ROWID;";
+/// The vectors of document parts (32-bit floats, little-endian), the model they come from and how fast it answers.
+pub(crate) fn vector_schema(sqlite: bool) -> String {
+    let (bytes, real, rowid) = if sqlite { ("BLOB", "REAL", " WITHOUT ROWID") } else { ("BYTEA", "DOUBLE PRECISION", "") };
+    format!(
+        "CREATE TABLE IF NOT EXISTS benedict_vectors (project TEXT NOT NULL,
+            library TEXT NOT NULL, path TEXT NOT NULL, part INTEGER NOT NULL, hash TEXT NOT NULL,
+            vec {bytes} NOT NULL, PRIMARY KEY (project, library, path, part)){rowid};
+        CREATE TABLE IF NOT EXISTS benedict_vector_identity (project TEXT NOT NULL, library TEXT NOT NULL,
+            model TEXT NOT NULL, dim INTEGER NOT NULL, updated_at TEXT NOT NULL,
+            PRIMARY KEY (project, library)){rowid};
+        CREATE TABLE IF NOT EXISTS benedict_embed_pace (project TEXT NOT NULL, library TEXT NOT NULL,
+            seq INTEGER NOT NULL, at TEXT NOT NULL, seconds_per_part {real} NOT NULL, cut INTEGER NOT NULL,
+            PRIMARY KEY (project, library, seq)){rowid};"
+    )
+}
 
 /// Index writers wait this long for the room's reads to finish.
 pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(120);
 const TABLES: [&str; 3] = ["benedict_terms", "benedict_lengths", "benedict_catalog"];
-const SCOPE: &str = "project=:'project' AND library=:'library'";
+/// The same tables in PostgreSQL: one row of words for each document (see schema).
+const POSTGRES_TABLES: [&str; 3] = ["benedict_words", "benedict_lengths", "benedict_catalog"];
+pub(crate) const SCOPE: &str = "project=:'project' AND library=:'library'";
 
+/// SQLite keeps a row for each word of each document. PostgreSQL keeps one row for each document, its words and their
+/// counts side by side ("word 3 other 1"): the room reads the whole index when it changes, and a row for each word
+/// made that ten times slower there than in SQLite (6.6 million words: 48 seconds against 5).
 fn schema(sqlite: bool) -> String {
     let rowid = if sqlite { " WITHOUT ROWID" } else { "" };
+    let words = if sqlite {
+        "CREATE TABLE IF NOT EXISTS benedict_terms (project TEXT NOT NULL, library TEXT NOT NULL,
+            word TEXT NOT NULL, path TEXT NOT NULL, freq BIGINT NOT NULL,
+            PRIMARY KEY (project, library, path, word)) WITHOUT ROWID;"
+    } else {
+        // Releases up to 0.4.1 kept a row for each word here too.
+        "CREATE TABLE IF NOT EXISTS benedict_words (project TEXT NOT NULL, library TEXT NOT NULL,
+            path TEXT NOT NULL, words TEXT NOT NULL, PRIMARY KEY (project, library, path));
+        DO $$ BEGIN IF to_regclass('benedict_terms') IS NOT NULL THEN
+            INSERT INTO benedict_words SELECT project, library, path, string_agg(word || ' ' || freq, ' ')
+                FROM benedict_terms GROUP BY project, library, path ON CONFLICT DO NOTHING;
+            DROP TABLE benedict_terms;
+        END IF; END $$;"
+    };
     format!(
         "CREATE TABLE IF NOT EXISTS benedict_catalog (project TEXT NOT NULL, library TEXT NOT NULL,
             path TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, hash TEXT NOT NULL,
             PRIMARY KEY (project, library, path)){rowid};
-        CREATE TABLE IF NOT EXISTS benedict_terms (project TEXT NOT NULL, library TEXT NOT NULL,
-            word TEXT NOT NULL, path TEXT NOT NULL, freq BIGINT NOT NULL,
-            PRIMARY KEY (project, library, path, word)){rowid};
+        {words}
         CREATE TABLE IF NOT EXISTS benedict_lengths (project TEXT NOT NULL, library TEXT NOT NULL,
             path TEXT NOT NULL, length BIGINT NOT NULL, PRIMARY KEY (project, library, path)){rowid};
         CREATE TABLE IF NOT EXISTS benedict_index_state (project TEXT NOT NULL, library TEXT NOT NULL,
@@ -94,13 +116,15 @@ fn schema(sqlite: bool) -> String {
     )
 }
 
-fn postgres_schema() -> String {
+pub(crate) fn postgres_schema() -> String {
     format!(
         "BEGIN;
         DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('benedict_index')); END $$;
         {}
+        {}
         COMMIT;\n",
-        schema(false)
+        schema(false),
+        vector_schema(false)
     )
 }
 
@@ -178,6 +202,9 @@ fn sqlite_state(db: &Connection, project: &str, library: &str) -> Result<Option<
 fn copy_fields(line: &str) -> Vec<String> {
     line.split('\t')
         .map(|field| {
+            if !field.contains('\\') {
+                return field.to_owned();
+            }
             let mut out = String::with_capacity(field.len());
             let mut chars = field.chars();
             while let Some(c) = chars.next() {
@@ -202,7 +229,7 @@ fn copy_fields(line: &str) -> Vec<String> {
 }
 
 /// One line of COPY text input.
-fn copy_line(out: &mut dyn Write, fields: &[&str]) -> std::io::Result<()> {
+pub(crate) fn copy_line(out: &mut dyn Write, fields: &[&str]) -> std::io::Result<()> {
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
             out.write_all(b"\t")?;
@@ -226,7 +253,7 @@ fn copy_line(out: &mut dyn Write, fields: &[&str]) -> std::io::Result<()> {
     out.write_all(b"\n")
 }
 
-fn psql_errors(status: std::process::ExitStatus, mut errors: std::fs::File) -> Result<()> {
+pub(crate) fn psql_errors(status: std::process::ExitStatus, mut errors: std::fs::File) -> Result<()> {
     if status.success() {
         return Ok(());
     }
@@ -237,7 +264,7 @@ fn psql_errors(status: std::process::ExitStatus, mut errors: std::fs::File) -> R
 }
 
 /// Run `sql` (COPY ... TO STDOUT statements) and hand each output row to `row` as it arrives.
-fn postgres_rows(
+pub(crate) fn postgres_rows(
     url: &str,
     fields: &Fields<'_>,
     sql: &str,
@@ -280,8 +307,8 @@ fn postgres_rows(
 
 fn state_row(fields: &[String]) -> Result<IndexState> {
     match fields {
-        [root, shelf_root, indexed_at, documents] => Ok(IndexState {
-            vectors_at: String::new(),
+        [root, shelf_root, indexed_at, documents, vectors_at] => Ok(IndexState {
+            vectors_at: vectors_at.clone(),
             root: root.clone(),
             shelf_root: shelf_root.clone(),
             indexed_at: indexed_at.clone(),
@@ -289,6 +316,24 @@ fn state_row(fields: &[String]) -> Result<IndexState> {
         }),
         _ => Err("invalid index state".into()),
     }
+}
+
+/// When the vectors last changed, beside the index state; empty without vectors.
+const VECTORS_AT: &str = "COALESCE((SELECT v.updated_at FROM benedict_vector_identity v
+    WHERE v.project=:'project' AND v.library=:'library'), '')";
+
+/// A vector from the hexadecimal digits of its bytes.
+fn from_hex(digits: &str) -> Option<Vec<f32>> {
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.as_bytes().chunks(2) {
+        bytes.push(digit(*pair.first()?)? << 4 | digit(*pair.get(1)?)?);
+    }
+    Some(crate::embed::from_bytes(&bytes))
 }
 
 /// The library's current index version; None before its first index.
@@ -306,7 +351,7 @@ pub(crate) fn state(library: &str) -> Result<Option<IndexState>> {
                 &url,
                 &fields,
                 &format!(
-                    "COPY (SELECT root, shelf_root, indexed_at, documents::text
+                    "COPY (SELECT root, shelf_root, indexed_at, documents::text, {VECTORS_AT}
                     FROM benedict_index_state WHERE {SCOPE}) TO STDOUT;\n"
                 ),
                 &mut |row| {
@@ -369,17 +414,12 @@ fn column(library: &str, name: &'static str) -> Result<HashMap<String, String>> 
 pub(crate) fn counts(library: &str) -> Result<(u64, u64)> {
     let project = project()?;
     let fields = scope(library, &project)?;
-    let sql = |scope: &str| {
-        format!(
-            "SELECT (SELECT count(*) FROM benedict_catalog WHERE {scope}),
-            (SELECT count(DISTINCT word) FROM benedict_terms WHERE {scope})"
-        )
-    };
     match backend()? {
         Database::Sqlite(path) => match sqlite_index(&path)? {
             Some(db) => db
                 .query_row(
-                    &sql("project=?1 AND library=?2"),
+                    "SELECT (SELECT count(*) FROM benedict_catalog WHERE project=?1 AND library=?2),
+                    (SELECT count(DISTINCT word) FROM benedict_terms WHERE project=?1 AND library=?2)",
                     params![project, library],
                     |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
                 )
@@ -387,23 +427,30 @@ pub(crate) fn counts(library: &str) -> Result<(u64, u64)> {
             None => Ok((0, 0)),
         },
         Database::Postgres(url) => {
-            let mut counts = (0, 0);
+            let (mut catalog, mut words) = (0, HashSet::new());
             postgres_rows(
                 &url,
                 &fields,
-                &format!("COPY ({}) TO STDOUT;\n", sql(SCOPE)),
-                &mut |row| match row.as_slice() {
-                    [catalog, words] => {
-                        counts = (
-                            catalog.parse().map_err(|_| "invalid index count")?,
-                            words.parse().map_err(|_| "invalid index count")?,
-                        );
-                        Ok(())
+                &format!(
+                    "COPY (SELECT 'c', count(*)::text FROM benedict_catalog WHERE {SCOPE}) TO STDOUT;
+                    COPY (SELECT 't', words FROM benedict_words WHERE {SCOPE}) TO STDOUT;\n"
+                ),
+                &mut |row| {
+                    match row.as_slice() {
+                        [kind, n] if kind == "c" => catalog = n.parse().map_err(|_| "invalid index count")?,
+                        [_, line] => {
+                            for word in line.split(' ').step_by(2) {
+                                if !words.contains(word) {
+                                    words.insert(word.to_owned());
+                                }
+                            }
+                        }
+                        _ => return Err("invalid index count".into()),
                     }
-                    _ => Err("invalid index count".into()),
+                    Ok(())
                 },
             )?;
-            Ok(counts)
+            Ok((catalog, words.len() as u64))
         }
     }
 }
@@ -536,16 +583,9 @@ pub(crate) fn write(
                 let state = produce(&mut |entry| match &entry {
                     IndexEntry::Document(doc) => {
                         let length = doc.length.to_string();
-                        copy_line(
-                            &mut input,
-                            &["c", &doc.path, "", &length, &doc.title, &doc.summary, &doc.hash],
-                        )
-                        .map_err(io_error)?;
-                        for (word, freq) in &doc.terms {
-                            copy_line(&mut input, &["t", &doc.path, word, &freq.to_string(), "", "", ""])
-                                .map_err(io_error)?;
-                        }
-                        Ok(())
+                        let words: Vec<String> = doc.terms.iter().map(|(word, freq)| format!("{word} {freq}")).collect();
+                        let row = ["c", &doc.path, &words.join(" "), &length, &doc.title, &doc.summary, &doc.hash];
+                        copy_line(&mut input, &row).map_err(io_error)
                     }
                     IndexEntry::Removed(path) => {
                         copy_line(&mut input, &["d", path, "", "0", "", "", ""]).map_err(io_error)
@@ -568,7 +608,7 @@ pub(crate) fn write(
                         ("documents", documents.as_str()),
                     ]),
                 );
-                for table in TABLES {
+                for table in POSTGRES_TABLES {
                     tail.push_str(&format!(
                         "DELETE FROM {table} WHERE {SCOPE} AND (:'reset'='1' OR path IN
                         (SELECT path FROM benedict_staged WHERE kind IN ('c','d')));\n"
@@ -579,8 +619,8 @@ pub(crate) fn write(
                     SELECT :'project',:'library',path,title,summary,hash FROM benedict_staged WHERE kind='c';
                     INSERT INTO benedict_lengths (project,library,path,length)
                     SELECT :'project',:'library',path,num FROM benedict_staged WHERE kind='c';
-                    INSERT INTO benedict_terms (project,library,word,path,freq)
-                    SELECT :'project',:'library',word,path,num FROM benedict_staged WHERE kind='t';
+                    INSERT INTO benedict_words (project,library,path,words)
+                    SELECT :'project',:'library',path,word FROM benedict_staged WHERE kind='c' AND word<>'';
                     INSERT INTO benedict_index_state (project,library,root,shelf_root,indexed_at,documents)
                     VALUES (:'project',:'library',:'root',:'shelf_root',:'indexed_at',:'documents'::bigint)
                     ON CONFLICT (project, library) DO UPDATE SET root=EXCLUDED.root,
@@ -676,11 +716,13 @@ pub(crate) fn load(library: &str, row: &mut dyn FnMut(IndexRow) -> Result<()>) -
                 &fields,
                 &format!(
                     "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-                    COPY (SELECT 's', root, shelf_root, indexed_at, documents::text
+                    COPY (SELECT 's', root, shelf_root, indexed_at, documents::text, {VECTORS_AT}
                         FROM benedict_index_state WHERE {SCOPE}) TO STDOUT;
                     COPY (SELECT 'c', path, title, summary, hash FROM benedict_catalog WHERE {SCOPE}) TO STDOUT;
                     COPY (SELECT 'l', path, length::text FROM benedict_lengths WHERE {SCOPE}) TO STDOUT;
-                    COPY (SELECT 't', path, word, freq::text FROM benedict_terms WHERE {SCOPE}) TO STDOUT;
+                    COPY (SELECT 't', path, words FROM benedict_words WHERE {SCOPE}) TO STDOUT;
+                    COPY (SELECT 'v', path, encode(vec, 'hex') FROM (SELECT path, vec FROM benedict_vectors
+                        WHERE {SCOPE} ORDER BY path, part OFFSET 0) v) TO STDOUT;
                     COMMIT;\n"
                 ),
                 &mut |mut fields| {
@@ -705,10 +747,18 @@ pub(crate) fn load(library: &str, row: &mut dyn FnMut(IndexRow) -> Result<()>) -
                             path: next()?,
                             length: next()?.parse().map_err(|_| invalid)?,
                         },
-                        "t" => IndexRow::Term {
+                        "t" => {
+                            let (path, words) = (next()?, next()?);
+                            let mut words = words.split(' ');
+                            while let Some(word) = words.next() {
+                                let freq = words.next().and_then(|n| n.parse().ok()).ok_or(invalid)?;
+                                row(IndexRow::Term { path: path.clone(), word: word.to_owned(), freq })?;
+                            }
+                            return Ok(());
+                        }
+                        "v" => IndexRow::Vector {
                             path: next()?,
-                            word: next()?,
-                            freq: next()?.parse().map_err(|_| invalid)?,
+                            vec: from_hex(&next()?).ok_or(invalid)?,
                         },
                         _ => return Err(invalid.into()),
                     })

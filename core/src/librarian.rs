@@ -152,6 +152,7 @@ fn cycle(
     golden: Option<&str>,
     backup_dir: Option<&str>,
     trigger: Option<&str>,
+    interval: Duration,
 ) -> (Value, i32) {
     let mut row = json!({"library":key,"started":Utc::now().to_rfc3339_opts(SecondsFormat::Micros,false),"steps":{}});
     if let Some(trigger) = trigger {
@@ -169,6 +170,8 @@ fn cycle(
     let work = (|| -> Result<i32> {
         // Originals that are not text are read first, so the index holds what is inside them.
         row["steps"]["shelf_text"] = crate::shelf_text::refresh(config, key);
+        // Versions and formats of one document are grouped from the names and the text just read.
+        row["steps"]["shelf_family"] = crate::shelf_family::refresh(config, key);
         row["steps"]["index"] = local::index(config, key)?;
         if trigger.is_some() {
             row["steps"]["vectors"] = crate::vectors::refresh(config, key);
@@ -189,6 +192,12 @@ fn cycle(
         row["steps"]["transcripts"] = transcripts()?;
         if records::enabled() {
             row["steps"]["records"] = json!({"unfiled":records::unfiled(key)?});
+            // What the agents left in the rooms: code finds it, a judge chooses, an agent writes. A pick that cannot run is a
+            // warning; the rest of the cycle goes on.
+            row["steps"]["pick"] = crate::pick::step(config, key, interval).unwrap_or_else(|e| json!({"error": e}));
+            // Upkeep work found in this library is kept as its work list. A look that cannot run is a warning.
+            row["steps"]["work_list"] =
+                crate::worklist::step(config, key, interval).unwrap_or_else(|e| json!({"error": e}));
         }
         let skip = if named.is_some() {
             None
@@ -236,7 +245,10 @@ fn cycle(
                 &Path::new(dir).join(format!("{key}-{name}.tar")),
             )?;
         }
-        Ok(if vectors_failed { code.max(1) } else { code })
+        let pick_failed = row["steps"]["pick"].get("error").is_some();
+        let list = &row["steps"]["work_list"];
+        let list_failed = list.get("error").is_some() || list["command"].get("error").is_some();
+        Ok(if vectors_failed || pick_failed || list_failed { code.max(1) } else { code })
     })();
     let code = match work {
         Ok(0) => {
@@ -302,6 +314,32 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<i
         println!("{}", json!({"requested":true}));
         return Ok(Some(0));
     }
+    if let Some(i) = flags.iter().position(|v| v == "--work-list") {
+        flags.remove(i);
+        if !flags.is_empty() {
+            return Err("--work-list takes no other librarian options".into());
+        }
+        // The upkeep work the librarian of this library found and has not seen done.
+        let (key, _) = local::selection(config, key)?;
+        println!("{}", crate::worklist::list(&key)?);
+        return Ok(Some(0));
+    }
+    if let Some(i) = flags.iter().position(|v| v == "--work-round") {
+        flags.remove(i);
+        let interval: f64 = option(&mut flags, "--interval")?
+            .unwrap_or_else(|| "86400".into())
+            .parse()
+            .map_err(|_| "invalid interval")?;
+        let wait = Duration::try_from_secs_f64(interval).map_err(|_| "invalid interval")?;
+        if wait.is_zero() || !flags.is_empty() {
+            return Err("--work-round takes only --interval".into());
+        }
+        // Only the work list: look, close what is no longer found, hand open items to be fixed. A round is quick, so
+        // several can run between full cycles.
+        let (key, _) = local::selection(config, key)?;
+        println!("{}", json!({"library": key, "work_list": crate::worklist::step(config, &key, wait)?}));
+        return Ok(Some(0));
+    }
     let watch = watch()?;
     let golden = option(&mut flags, "--golden")?;
     let backup_dir = option(&mut flags, "--backup-dir")?;
@@ -345,12 +383,16 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<i
         let mut failed = false;
         for &i in &due {
             let named = if i == 0 { golden.as_deref() } else { None };
-            let (row, code) = cycle(config, &keys[i], named, backup_dir.as_deref(), trigger);
-            {
+            let (row, code) = cycle(config, &keys[i], named, backup_dir.as_deref(), trigger, wait);
+            if !crate::care::inside() {
                 let mut out = io::stdout().lock();
                 writeln!(out, "{row}")
                     .and_then(|_| out.flush())
                     .map_err(|e| e.to_string())?;
+            } else if row["steps"]["vectors"]["status"] == "partial" {
+                // Inside a room nothing else asks for the documents that still wait for their vectors: the next cycle
+                // comes after the rest.
+                crate::care::after_rest(request);
             }
             outcome = outcome.max(code);
             failed |= code == 2;

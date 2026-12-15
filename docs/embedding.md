@@ -19,7 +19,7 @@ The default model is EmbeddingGemma 2 (768 dimensions). Another model, and vecto
 
 | Choice | How to choose it | Good for |
 | --- | --- | --- |
-| Off | `--semantic off` | Small machines, PostgreSQL installations, or when word search is enough |
+| Off | `--semantic off` | Small machines, or when word search is enough |
 | Embedder container (default when it fits) | nothing, or `--semantic on` | Linux servers; small wikis anywhere |
 | Embedding server on the host | `--embed-url http://HOST:PORT` | Macs and machines with a GPU; large wikis |
 | Embedding server elsewhere | `--embed-url http://HOST:PORT` | Several libraries sharing one GPU machine on your network |
@@ -33,6 +33,21 @@ bin/install-project --embed-url http://HOST:PORT PROJECT         # a server that
 ```
 
 A run with the image that last indexed the project keeps the index. Check the result with `PROJECT/.benedict/library search "a question"`: `engine` is `hybrid-rrf` and `semantic.status` is `ok` when every document has vectors, `partial` while some still wait (the librarian embeds up to 2,000 parts a cycle).
+
+The one-line installers (`install.sh` on Linux and macOS, `install.ps1` on Windows) set up the same server build without Docker, by the same memory rule, for all libraries of the account: in `~/.local/share/benedict-embedder` (`%LOCALAPPDATA%\benedict\embedder`), on `127.0.0.1:18439`, with half of the cores at a low priority, on a Mac on the GPU. The room starts it and it ends with the room. `--semantic off` (`-Semantic off`) leaves it out.
+
+They use the same model in 8 bits (`embeddinggemma-2-Q8_0.gguf`, 310 MB). Over 84 texts and 5 questions its vectors had a cosine of at least 0.9996 with the container's, and 23 of the 25 nearest texts were the same. They also embed a long document of a project by its passages only, not a second time as a whole: on 40 questions to two projects the answer's sentence was shown for 24, with both for 25. A project of 71 documents took:
+
+| | Search by meaning begins | All documents | Memory |
+| --- | --- | --- | --- |
+| Laptop (Intel Core Ultra 5 225H, 4 cores, Linux), as before | 100 s | 538 s | 879 MB |
+| The same laptop, 8 bits and each text once | 34 s | 225 s | 502 MB |
+
+On an Apple silicon Mac (GPU) 21 documents took 7 seconds, on a Windows PC with 24 processors (no GPU) 18 documents 86 seconds. Whole documents and the beginnings of long ones come first, and search uses words for what still waits.
+
+The room embeds for a minute (`LIBRARY_EMBED_SECONDS`, default 60) and, while documents still wait, rests ten minutes (`LIBRARY_EMBED_REST`, default 600) before the next minute, so a large project does not keep the computer busy. On the laptop above a copy of a real library of 449 documents (7 MB, 3,317 parts) took 35 minutes of half its cores to embed everything; after its first minute (124 parts) 12 of 16 questions found the answer in the top three, as after all of it.
+
+An embedding server of your own, on a GPU or with your model, is used instead of downloading one: `--embed-url http://HOST:PORT --embed-model NAME` (`-EmbedUrl`, `-EmbedModel`). Nothing is downloaded, and the text of the documents and questions is sent to that server (see [Another model, and vectors you already have](#another-model-and-vectors-you-already-have)).
 
 ## The embedder container and where it is slow
 
