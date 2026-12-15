@@ -180,6 +180,9 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
     // A library with cards is chosen from by its catalog rows, so the answer document is looked for there too.
     let cards = corpus.has_cards();
     let mut catalog_hits = 0;
+    // Found: among the first k hits or the first k catalog rows. An agent reads the catalog rows first and chooses a
+    // skill there, so a skill question answered in those rows is found although its hit ranks lower.
+    let mut founds = 0;
     // The search room reports the engine of each search; semantic search can fall back to words alone.
     let mut engines = BTreeSet::new();
     let mut semantic = Value::Null;
@@ -198,9 +201,10 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
             .iter()
             .map(|h| h["path"].as_str().ok_or("invalid hit path"))
             .collect::<std::result::Result<_, _>>()?;
+        // A passage (`doc.md#L10-20`) of the answer document finds that document.
         let rank = paths
             .iter()
-            .position(|p| wanted.contains(*p))
+            .position(|p| wanted.contains(*p) || p.split_once('#').is_some_and(|(doc, _)| wanted.contains(doc)))
             .map(|r| r + 1);
         let top = &paths[..paths.len().min(k)];
         for path in top {
@@ -221,6 +225,9 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
             catalog_hits += usize::from(catalog_rank.is_some());
             row["catalog_rank"] = json!(catalog_rank);
         }
+        let found = rank.is_some_and(|r| r <= k) || row["catalog_rank"].as_u64().is_some_and(|r| r as usize <= k);
+        row["found"] = json!(found);
+        founds += usize::from(found);
         for field in ["src", "made_by"] {
             if let Some(value) = g.get(field) {
                 row[field] = value.clone()
@@ -239,7 +246,7 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<(
     let n = result.len();
     let graded = answers.is_some();
     let passed = hits == n && (!graded || passed_keys == n);
-    let mut summary = json!({"n":n,"hit":hits,"k":k,"avg_secs":elapsed/n as f64,
+    let mut summary = json!({"n":n,"hit":hits,"found":founds,"k":k,"avg_secs":elapsed/n as f64,
         "quality_per_sec": if elapsed==0.0{None}else{Some(hits as f64/elapsed)},
         "answer_metric":if graded{"key-coverage-not-semantic-correctness"}else{"not-evaluated"}});
     if graded {

@@ -514,7 +514,7 @@ fn walk_files(
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if exts.iter().any(|e| *e == ext) {
+                if exts.iter().any(|e| e == "*" || *e == ext) {
                     visit(rel, size, modified);
                 }
             }

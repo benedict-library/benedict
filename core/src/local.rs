@@ -52,7 +52,7 @@ impl Registry {
                 return Ok(false);
             }
             if (row["wiki_root"].as_str().unwrap_or("").is_empty() && !obj.contains_key("gate"))
-                || (obj.contains_key("central") && !row["central"].is_boolean())
+                || ["central", "shelf_git", "shelf_passages"].iter().any(|f| obj.get(*f).is_some_and(|v| !v.is_boolean()))
                 || (obj.contains_key("status")
                     && !matches!(row["status"].as_str(), Some("active" | "closed")))
             {
@@ -126,7 +126,7 @@ impl Registry {
         Ok(true)
     }
 
-    fn key<'a>(&'a self, name: Option<&'a str>) -> Result<&'a str> {
+    pub(crate) fn key<'a>(&'a self, name: Option<&'a str>) -> Result<&'a str> {
         if let Some(key) = name {
             return Ok(key);
         }
@@ -213,9 +213,9 @@ pub fn simple(config: &Path) -> Result<bool> {
 
 /// The fields a library row may hold. Rows with other fields (room-backed registries) were served by the Python
 /// compatibility adapter, which Benedict no longer starts.
-const NATIVE_FIELDS: [&str; 14] = [
-    "wiki_root", "shelf_root", "central", "name", "status", "reads", "dirs", "cards", "gate", "sections", "terms",
-    "tools", "maxd", "token",
+const NATIVE_FIELDS: [&str; 17] = [
+    "wiki_root", "shelf_root", "shelf_git", "shelf_passages", "central", "name", "status", "reads", "dirs", "cards", "gate",
+    "sections", "terms", "tools", "maxd", "token", "save_block",
 ];
 
 /// The fields of a registry's rows that only the retired Python compatibility adapter understood, for the error
@@ -443,7 +443,7 @@ fn each_document(
         discover(root, root, &mut seen, unreadable, &mut wiki)?;
     }
     if let Some(shelf) = reg.shelf_root(key)? {
-        let passages = crate::passage::pattern()?;
+        let passages = crate::passage::pattern(&reg.rows[key])?;
         let mut original = |path: String, text: String| {
             if pages.contains(&Sha256::digest(text.as_bytes())) {
                 return Ok(());
@@ -458,7 +458,7 @@ fn each_document(
             }
             visit(path, text)
         };
-        crate::shelf::each(&shelf, &mut original)?;
+        crate::shelf_git::documents(&reg.rows[key], &shelf, &mut original)?;
         crate::shelf_text::each(key, &mut original)?;
     }
     Ok(())
@@ -514,6 +514,13 @@ impl EvaluationCorpus {
     }
 }
 
+/// Every document of a library with its text: wiki pages by their path, shelf originals as `shelf:` paths.
+pub(crate) fn each_page(config: &Path, key: &str, visit: &mut dyn FnMut(String, String) -> Result<()>) -> Result<()> {
+    let registry = Registry::open(config)?;
+    let key = registry.key(Some(key))?.to_owned();
+    each_document(&registry, &key, &registry.root(&key)?, &mut Vec::new(), visit)
+}
+
 /// The catalog row, length and word counts of one document.
 fn indexed(path: String, text: &str, hash: String) -> IndexedDoc {
     let mut counter = BTreeMap::new();
@@ -533,7 +540,7 @@ fn indexed(path: String, text: &str, hash: String) -> IndexedDoc {
 
 /// A document's title: its first level-one heading outside code blocks, otherwise its front matter title. A line
 /// that begins with `# ` inside a code block is a comment of the code, not a heading.
-fn title(text: &str) -> Option<&str> {
+pub(crate) fn title(text: &str) -> Option<&str> {
     let mut front = None;
     let mut body = text;
     if let Some(rest) = text.strip_prefix("---\n")
@@ -719,16 +726,14 @@ pub fn index(config: &Path, key: &str) -> Result<Value> {
 /// A mark of the wiki's folders: each folder's path and modified time. Adding, removing or renaming a page
 /// changes the time of the folder that holds it, so the mark changes without one page being read.
 pub(crate) fn folders(config: &Path, key: &str) -> Result<[u8; 32]> {
-    let root = Registry::open(config)?.root(key)?;
-    let mut hash = Sha256::new();
+    let reg = Registry::open(config)?;
+    let (root, mut hash) = (reg.root(key)?, Sha256::new());
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         let modified = fs::metadata(&dir)
             .and_then(|m| m.modified())
             .map_err(|e| format!("{}: {e}", dir.display()))?;
-        let nanos = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let nanos = modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         hash.update(dir.strip_prefix(&root).unwrap_or(&dir).to_string_lossy().as_bytes());
         hash.update([0]);
         hash.update(nanos.to_le_bytes());
@@ -745,6 +750,7 @@ pub(crate) fn folders(config: &Path, key: &str) -> Result<[u8; 32]> {
         children.sort();
         stack.extend(children.into_iter().rev());
     }
+    crate::shelf_git::mark(&reg.rows[key], reg.shelf_root(key)?.as_deref(), &mut hash)?;
     Ok(hash.finalize().into())
 }
 
@@ -766,13 +772,14 @@ pub fn refresh(config: &Path, key: &str, _page: Option<&Path>) -> Result<()> {
 /// One library's hits, from the search room that holds its index in memory. Without the room
 /// nothing is searched: reading the files here instead would hide that the room is not running.
 /// The gate of a library that runs in another container, from its registry row: its address and the pass to show.
-fn gate<'a>(reg: &'a Registry, key: &str) -> Option<Gate<'a>> {
+fn gate<'a>(reg: &'a Registry, key: &'a str) -> Option<Gate<'a>> {
     let row = reg.rows.get(key)?;
-    Some(Gate { address: row.get("gate")?.as_str()?, token: row.get("token").and_then(Value::as_str) })
+    Some(Gate { key, address: row.get("gate")?.as_str()?, token: row.get("token").and_then(Value::as_str) })
 }
 
 #[derive(Clone, Copy)]
 struct Gate<'a> {
+    key: &'a str,
     address: &'a str,
     token: Option<&'a str>,
 }
@@ -784,8 +791,28 @@ const GATE_DIRECT: std::time::Duration = std::time::Duration::from_secs(130);
 /// How long a central search waits for each library it reads through a gate. A library's search answered in
 /// about two seconds when measured, so ten leaves room without holding the central hits long;
 /// LIBRARY_GATE_TIMEOUT (whole seconds) changes it.
-fn near_wait() -> Result<std::time::Duration> {
+pub(crate) fn near_wait() -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_secs(seconds("LIBRARY_GATE_TIMEOUT", 10)?))
+}
+
+/// The shelf families of a library that runs in another container, asked through its gate; None for a library here.
+pub(crate) fn families_at_gate(config: &Path, key: Option<&str>) -> Result<Option<Value>> {
+    let reg = Registry::open(config)?;
+    let name = reg.key(key)?;
+    match gate(&reg, name) {
+        Some(g) => through_gate(g, "families", Vec::new(), GATE_DIRECT).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// A command for a library that runs in another container (`benedict gate send KEY NAME …`), sent through its gate
+/// as the being the client's signer (LIBRARY_GATE_SIGN_CMD) proves, or with the pass; None for a library here.
+pub(crate) fn send_at_gate(config: &Path, key: &str, cmd: &str, args: Vec<String>) -> Result<Option<Value>> {
+    let reg = Registry::open(config)?;
+    match gate(&reg, key) {
+        Some(g) => through_gate(g, cmd, args, GATE_DIRECT).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn read_args(path: &str, pages: Option<&str>) -> Vec<String> {
@@ -796,7 +823,7 @@ fn read_args(path: &str, pages: Option<&str>) -> Vec<String> {
 
 /// Search one library: here through the search room, or through the gate of its own container. With `vector`
 /// the room also returns the question's vector (`query_vector`) when it made one.
-fn search_in(
+pub(crate) fn search_in(
     reg: &Registry,
     key: &str,
     query: &str,
@@ -825,8 +852,19 @@ fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Durat
         .map_err(|e| fail(&e))?;
     stream.set_read_timeout(Some(wait)).map_err(|e| fail(&e))?;
     let mut request = json!({"cmd":cmd,"args":args});
-    if let Some(token) = gate.token {
-        request["token"] = json!(token);
+    // A signer the operator names (LIBRARY_GATE_SIGN_CMD) may prove a being for this request instead of the pass:
+    // what it answers goes beside the request; with no signer, or no answer from it, the pass is shown.
+    match signed(gate.key, cmd, &request["args"]) {
+        Some(fields) => {
+            for (k, v) in fields {
+                request[k] = v;
+            }
+        }
+        None => {
+            if let Some(token) = gate.token {
+                request["token"] = json!(token);
+            }
+        }
     }
     writeln!(&stream, "{request}").map_err(|e| fail(&e))?;
     let mut line = String::new();
@@ -836,6 +874,19 @@ fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Durat
         return Err(fail(&e));
     }
     Ok(value)
+}
+
+/// What the operator's signer (LIBRARY_GATE_SIGN_CMD) adds to one request for KEY's gate: it reads
+/// `{"library","cmd","args"}` on standard input and prints one JSON object of fields; nothing when it has none.
+fn signed(key: &str, cmd: &str, args: &Value) -> Option<serde_json::Map<String, Value>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let command = std::env::var("LIBRARY_GATE_SIGN_CMD").ok().filter(|c| !c.trim().is_empty())?;
+    let mut child = Command::new("sh").args(["-c", &command]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    child.stdin.take()?.write_all(json!({"library": key, "cmd": cmd, "args": args}).to_string().as_bytes()).ok()?;
+    let out = child.wait_with_output().ok()?;
+    let fields = String::from_utf8_lossy(&out.stdout).lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok())?;
+    fields.as_object().filter(|m| !m.is_empty()).cloned()
 }
 
 fn search_one(reg: &Registry, key: &str, query: &str, top: usize, vector: bool) -> Result<Value> {
@@ -939,6 +990,27 @@ pub(crate) fn read(reg: &Registry, key: &str, path: &str, pages: Option<&str>) -
 }
 
 /// Validate native paths while preserving external URLs, identifiers, and legacy free-form references.
+/// A reference that is only a file name (no folder, no library prefix) is looked for at the wiki's top, then in
+/// queries, entities and concepts, and kept as the path it was found at; the list is then checked as `verify_references` does.
+pub fn resolve_references(config: &Path, key: &str, references: &str) -> Result<String> {
+    let reg = Registry::open(config)?;
+    let mut kept = Vec::new();
+    for item in references.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if item.contains('/') || item.contains(':') || !item.ends_with(".md") {
+            kept.push(item.to_owned());
+            continue;
+        }
+        // A page at the wiki's top keeps its name; otherwise the folders, in this order.
+        let found = std::iter::once(item.to_owned())
+            .chain(["queries", "entities", "concepts"].iter().map(|dir| format!("{dir}/{item}")))
+            .find(|path| read(&reg, key, path, None).is_ok());
+        kept.push(found.ok_or_else(|| format!("invalid local evidence: {item} is not at the top or in queries, entities or concepts"))?);
+    }
+    let joined = kept.join(", ");
+    verify_references(config, key, &joined)?;
+    Ok(joined)
+}
+
 pub fn verify_references(config: &Path, key: &str, references: &str) -> Result<()> {
     let reg = Registry::open(config)?;
     for line in references.lines() {
@@ -951,6 +1023,24 @@ pub fn verify_references(config: &Path, key: &str, references: &str) -> Result<(
             vec![line]
         };
         for value in candidates {
+            // KEY:PATH cites an original of the library KEY: this library itself or one it reads, read there
+            // (through its gate when it runs in another container) so the citation can be checked later.
+            if let Some((other, path)) = value.split_once(':')
+                && reg.rows.contains_key(other)
+                && (path.starts_with("shelf:")
+                    || (path.ends_with(".md") && !path.contains("://") && !Path::new(path).is_absolute()))
+            {
+                let reads = reg.rows[key]["reads"].as_array().is_some_and(|r| r.iter().any(|v| v == other));
+                if other != key && !reads {
+                    return Err(format!("invalid evidence: {key} does not read {other}; add {other} to {key}'s reads to cite it"));
+                }
+                match gate(&reg, other) {
+                    Some(g) => through_gate(g, "read", read_args(path, None), GATE_DIRECT).map(|_| ()),
+                    None => read(&reg, other, path, None).map(|_| ()),
+                }
+                .map_err(|e| format!("invalid evidence in {other}: {e}"))?;
+                continue;
+            }
             if value.starts_with("shelf:")
                 || (value.ends_with(".md")
                     && !value.contains("://")
@@ -973,12 +1063,16 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     let mut lang = "en";
     let mut question = "";
     let mut pages = None;
+    let joined: String;
     let mut pos = Vec::new();
     let mut literal = false;
     let mut web = false;
-    let mut as_text = false;
-    let mut session = std::env::var("LIBRARY_SESSION").ok();
+    // LIBRARY_TEXT=1 makes text the output of search and read; --json asks for JSON again.
+    let mut as_text = std::env::var("LIBRARY_TEXT").is_ok_and(|v| v == "1");
+    let mut session = crate::work::session();
     let mut all = false;
+    let mut view = crate::view::View::default();
+    let (mut work, mut given, mut as_json) = (None, false, false);
     let mut args = args.iter();
     while let Some(s) = args.next() {
         if literal {
@@ -1006,7 +1100,13 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         match (cmd, opt) {
             ("search", "--web") if val.is_none() => web = true,
             ("search" | "read", "--text") if val.is_none() => as_text = true,
-            ("search", "--session") => session = Some(value()?.to_owned()),
+            ("search" | "read", "--json") if val.is_none() => as_json = true,
+            ("search" | "read", "--session") => session = Some(value()?.to_owned()),
+            ("read", "--work") => work = Some(value()?),
+            ("read", "--stdin") if val.is_none() => given = true,
+            ("read", "--lines") => view.lines = Some(crate::view::span(value()?)?),
+            ("read", "--q") => view.words = Some(value()?),
+            ("read", "--toc") if val.is_none() => view.toc = true,
             ("search", "--all") if val.is_none() => all = true,
             ("method", "--lang") => lang = value()?,
             ("index" | "search" | "read", "--config") => config = value()?,
@@ -1037,6 +1137,11 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         );
         return Ok(Some(0));
     }
+    // A question may come as separate words (`benedict search refund window`): they are one question.
+    if cmd == "search" && pos.len() > 1 {
+        joined = pos.join(" ");
+        pos = vec![joined.as_str()];
+    }
     if pos.len() != usize::from(cmd != "index") {
         return Err(format!("wrong number of arguments for {cmd}"));
     }
@@ -1063,6 +1168,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
             .map(|&other| (other, s.spawn(move || search_in(reg, other, query, 3, wait, false))))
             .collect();
         let output = match cmd {
+            "read" if given => outside(name, query)?,
             "read" => match gate(reg, name) {
                 Some(g) => through_gate(g, "read", read_args(query, pages), GATE_DIRECT)?,
                 None => read(reg, name, query, pages)?,
@@ -1083,7 +1189,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                 match handle.join().unwrap_or_else(|_| Err(format!("search of {other} failed"))) {
                     Ok(h) => {
                         let hits = h["hits"].as_array().cloned().unwrap_or_default();
-                        let within = |hit: &Value| maxd.is_none_or(|m| hit["distance"].as_f64().is_none_or(|d| d <= m));
+                        let within = |hit: &Value| crate::passage::has_every_word(query, hit) || maxd.is_none_or(|m| hit["distance"].as_f64().is_none_or(|d| d <= m));
                         row["hits"] = Value::Array(hits.into_iter().filter(within).collect());
                         if let Some(m) = maxd {
                             row["maxd"] = json!(m);
@@ -1116,15 +1222,31 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
             Ok(rows) => output["asked"] = Value::Array(rows),
             Err(e) => output["asked_error"] = json!(e),
         }
+        // What other sessions noted on their work, before the librarian files it.
+        match crate::records::worked(name, question, pos[0], session.as_deref(), 5) {
+            Ok(rows) => output["worked"] = Value::Array(rows),
+            Err(e) => output["worked_error"] = json!(e),
+        }
     }
+    // A file given on standard input is the caller's own: it is recorded masked and printed as it was given.
+    let own = given.then(|| output["text"].clone());
     if cmd != "index" {
         // Mask before the result is recorded or printed, so neither keeps the values.
         crate::redact::value(&mut output);
     }
+    // What the work of a session is opened under: the user's words when the command brought them.
+    let asked = if question.trim().is_empty() { query } else { question };
+    let session = session.as_deref().filter(|s| !s.trim().is_empty());
+    // A session's work is kept where the work commands look without --library, whichever library a page is read from.
+    let home = reg.key(None).unwrap_or("main");
+    if !crate::records::enabled() && work.is_some() {
+        return Err("--work keeps the read on a work record in the room database; configure one with setup".into());
+    }
     if crate::records::enabled() {
         match cmd {
             "read" => {
-                output["record_id"] = crate::records::store(
+                let path = output["path"].as_str().ok_or("missing source")?.to_owned();
+                let kept = crate::records::store(
                     name,
                     "reading",
                     question,
@@ -1133,9 +1255,13 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                         .as_str()
                         .or_else(|| output["note"].as_str())
                         .ok_or("missing text")?,
-                    output["path"].as_str().ok_or("missing source")?,
-                )?["id"]
-                    .clone()
+                    &path,
+                )?;
+                output["record_id"] = kept["id"].clone();
+                let did = if name == home { format!("read {path}") } else { format!("read {path} (library {name})") };
+                if let Some(kept) = crate::work::pile(home, work, session, asked, &did, &path)? {
+                    output["work"] = kept;
+                }
             }
             "search" => {
                 let mut paths = Vec::new();
@@ -1155,6 +1281,10 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                     &serde_json::to_string(&paths).map_err(|e| e.to_string())?,
                 )?["id"]
                     .clone();
+                let record = output["record_id"].to_string();
+                if let Some(kept) = crate::work::pile(home, None, session, asked, &format!("search: {}", pos[0]), &record)? {
+                    output["work"] = kept;
+                }
             }
             _ => {}
         }
@@ -1166,8 +1296,11 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         output["web"] = step;
         code = rc;
     }
-    if as_text {
-        crate::out::print(&text(cmd, reg, name, &output));
+    if let Some(own) = own {
+        output["text"] = own;
+    }
+    if !as_json && (as_text || view.any()) {
+        crate::out::print(&text(cmd, reg, name, &output, &view));
     } else {
         crate::out::line(&output);
     }
@@ -1175,7 +1308,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
 }
 
 /// Whether text output speaks Korean: LIBRARY_LANG beginning with ko.
-fn korean() -> bool {
+pub(crate) fn korean() -> bool {
     std::env::var("LIBRARY_LANG").is_ok_and(|l| l.starts_with("ko"))
 }
 
@@ -1198,6 +1331,8 @@ fn label(key: &str) -> &'static str {
         ("none", false) => "nothing near",
         ("asked", true) => "앞서 물은 질문",
         ("asked", false) => "Asked before",
+        ("worked", true) => "열람실 기록 — 사서 정리 전",
+        ("worked", false) => "Work notes not yet filed",
         ("today", true) => "오늘 들어온 글",
         ("today", false) => "Today's pages",
         ("tasks", true) => "회의실 과제",
@@ -1219,7 +1354,7 @@ fn label(key: &str) -> &'static str {
 /// A hit as one line: its path, and the title from its front matter when it has one. A filed answer says it is one,
 /// what it is when its front matter says so, and which answer corrected it; a document raised because a filed answer
 /// names it says which answer.
-fn hit_line(hit: &Value) -> String {
+pub(crate) fn hit_line(hit: &Value) -> String {
     let path = hit["path"].as_str().unwrap_or("");
     let mut tail: Vec<String> = hit["excerpt"]
         .as_str()
@@ -1254,7 +1389,22 @@ fn hit_line(hit: &Value) -> String {
 }
 
 /// `--text`: the result as lines a person or an agent reads, headed by section.
-fn text(cmd: &str, reg: &Registry, name: &str, out: &Value) -> String {
+/// A file outside the library, given on standard input under its absolute path: code or a document of the caller's
+/// machine that the work reads. A page of the library is never given this way, since its path would vouch for words
+/// the library does not hold.
+fn outside(key: &str, path: &str) -> Result<Value> {
+    let b = path.as_bytes();
+    let drive = b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    if !path.starts_with('/') && !drive {
+        return Err("read --stdin takes the absolute path of a file outside the library; a page of the library is read by its own path".into());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).map_err(|e| e.to_string())?;
+    let text = normalize_newlines(&String::from_utf8_lossy(&bytes));
+    Ok(json!({"library":key, "path":path, "outside":true, "sha256":format!("{:x}", Sha256::digest(&bytes)), "text":text}))
+}
+
+fn text(cmd: &str, reg: &Registry, name: &str, out: &Value, view: &crate::view::View) -> String {
     let mut s = String::new();
     let end = |s: &mut String| {
         if !s.is_empty() && !s.ends_with('\n') {
@@ -1263,8 +1413,17 @@ fn text(cmd: &str, reg: &Registry, name: &str, out: &Value) -> String {
     };
     if cmd == "read" {
         let lib = out["library"].as_str().unwrap_or(name);
-        s += &format!("## {} ({lib}) sha256 {}\n", out["path"].as_str().unwrap_or(""), out["sha256"].as_str().unwrap_or(""));
-        s += out["text"].as_str().or_else(|| out["note"].as_str()).unwrap_or("");
+        let body = out["text"].as_str().or_else(|| out["note"].as_str()).unwrap_or("");
+        s += &format!("## {} ({lib}) sha256 {}", out["path"].as_str().unwrap_or(""), out["sha256"].as_str().unwrap_or(""));
+        if view.any() {
+            let count = body.lines().count();
+            s += &if korean() { format!(" — {count}줄") } else { format!(" — {count} lines") };
+        }
+        if let Some(id) = out["work"]["id"].as_i64() {
+            s += &if korean() { format!(" → 열람실 {id}") } else { format!(" → work {id}") };
+        }
+        s.push('\n');
+        s += &if view.any() { view.show(body, korean()) } else { body.to_owned() };
         end(&mut s);
         return s;
     }
@@ -1302,7 +1461,19 @@ fn text(cmd: &str, reg: &Registry, name: &str, out: &Value) -> String {
     }
     for a in out["asked"].as_array().into_iter().flatten() {
         if let Some(q) = a["question"].as_str().filter(|q| !q.is_empty()) {
-            s += &format!("# {} — {q}\n", label("asked"));
+            // The answer kept only as a record is read here, so its first line and source come with it (#188).
+            let first: String = a["answer"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(160).collect();
+            let source = a["source"].as_str().unwrap_or("").lines().next().unwrap_or("");
+            let source = if source.is_empty() { String::new() } else { format!(" [{source}]") };
+            s += &format!("# {} — #{} {q} → {first}{source}\n", label("asked"), a["id"]);
+        }
+    }
+    if let Some(rows) = out["worked"].as_array().filter(|r| !r.is_empty()) {
+        s += &format!("## {}\n", label("worked"));
+        for r in rows {
+            let topic: String = r["question"].as_str().unwrap_or("").chars().take(40).collect();
+            let first: String = r["answer"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(160).collect();
+            s += &format!("#{} [work {} {topic}] {first}\n", r["id"], r["work"]);
         }
     }
     for part in ["tools", "today", "tasks", "terms"] {
@@ -1362,6 +1533,13 @@ fn text(cmd: &str, reg: &Registry, name: &str, out: &Value) -> String {
             format!("# 안의 근거가 약함 — 공개 자료로 보충(검색어가 밖으로 나가고 몇 분 걸림, 안내만): {w}\n")
         } else {
             format!("# The inside evidence looks thin — fill it from a public source (the terms leave the library and take minutes; a hint only): {w}\n")
+        };
+    }
+    if let Some(id) = out["work"]["id"].as_i64() {
+        s += &if korean() {
+            format!("## 열람실 — {id} (이 세션의 열람실: 이 세션이 찾고 읽는 것이 여기에 쌓인다 · 판단은 benedict work note {id} \"판단\" \"출처\")\n")
+        } else {
+            format!("## Work — {id} (this session's work: what the session searches and reads piles here; note a judgment with benedict work note {id} \"JUDGMENT\" \"SOURCE\")\n")
         };
     }
     s

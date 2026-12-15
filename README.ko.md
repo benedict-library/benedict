@@ -11,25 +11,29 @@
 **윈도우** (PowerShell, WSL 없이)
 
 ```powershell
+cd 내-프로젝트
 irm https://raw.githubusercontent.com/benedict-library/benedict/main/install.ps1 | iex
 ```
 
-**리눅스 · 맥**
+**리눅스 · 맥** — 에이전트가 지난 결정을 알아야 할 프로젝트 폴더 안에서
 
 ```bash
+cd 내-프로젝트
 curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh
 ```
 
-**그다음** 새 터미널에서:
+**그다음** 새 터미널에서(방은 이미 켜져 있습니다):
 
 ```bash
-benedict room serve        # 방을 켭니다(이 창은 열어 둡니다)
-benedict search 낱말       # 다른 창에서 찾기
-benedict read 페이지.md    # 원문 읽기
+benedict search 낱말       # 프로젝트의 지난 결정 찾기
+benedict read 경로         # 검색이 알려 준 원문 읽기
 ```
 
-- **예제 도서관으로 시작:** 리눅스·맥은 줄 끝을 `sh -s -- --start example`로, 윈도우는 먼저 `$env:BENEDICT_START='example'`을 실행합니다.
-- **로그인 때 자동 시작:** `--autostart`를 붙이거나 `BENEDICT_AUTOSTART=1`을 둡니다.
+- **내 프로젝트가 곧 도서관:** 설치기가 먼저 묻고, 그러라고 하면 그 폴더의 `.md`·`.txt` 글이 첫 검색부터 나옵니다. 깃이 무시하는 파일은 빠지고, 폴더는 읽기만 합니다. 글을 고치면 방이 따라가고, 다른 폴더로 하려면 `--folder 폴더`(윈도우는 `$env:BENEDICT_FOLDER`)를 씁니다.
+- **클로드 코드·코덱스:** 리눅스·맥에서는 설치기가 플러그인을 넣어 대화 첫머리에 도서관이, 질문마다 앞선 답과 가까운 문장이 함께 옵니다. 이 글은 질문과 같이 에이전트를 돌리는 회사(앤트로픽·오픈에이아이)의 서버로 갑니다(코덱스는 `/hooks`에서 승인해야 돕니다). 빼려면 `--no-hooks`. [훅 안내](docs/hooks.md)
+- **낱말 검색과 임베딩 검색:** 설치기가 내 컴퓨터 안에 작은 임베딩 서버도 둡니다(한 번 340MB 내려받고, 방이 도는 동안 메모리 0.5~0.7GB). 다른 말이나 다른 언어로 쓴 글도 찾습니다. 낱말 검색은 바로 되고 임베딩 검색은 뒤에서 차츰 채워집니다. 빼려면 `--semantic off`(윈도우는 먼저 `$env:BENEDICT_SEMANTIC='off'`). [임베딩 안내](docs/embedding.ko.md)
+- **아직 글이 없다면 예제 도서관:** 리눅스·맥은 줄 끝을 `sh -s -- --start example`로, 윈도우는 먼저 `$env:BENEDICT_START='example'`을 실행합니다.
+- **방은 저절로 켜집니다:** 설치 때와 로그인할 때마다 켜집니다. 직접 켜려면(`benedict room serve`) `--no-autostart`를 붙입니다(윈도우는 먼저 `$env:BENEDICT_AUTOSTART='0'`). 컨테이너처럼 계정에 systemd가 없으면 직접 켜라고 알려 줍니다.
 - **도서관 하나 더:** `--name work`(윈도우 `-Name work`)로 다시 실행합니다.
 - **여러 사람·에이전트가 함께 쓸 때:** `--shared`(`-Shared`)로 설치하면 방이 운영체제 샌드박스 안에서 돕니다. [입구 안내](docs/gate.md)
 - **지우기:** `--uninstall`(`-Uninstall`). 도서관 폴더는 남깁니다.
@@ -74,7 +78,7 @@ benedict read 페이지.md    # 원문 읽기
 
 ## 도커로 설치하기
 
-사서 일정·의미 검색·PostgreSQL이 필요할 때 씁니다. 준비물은 도커와 jq입니다(윈도우는 [WSL 2](https://docs.docker.com/desktop/features/wsl/)의 우분투).
+사서 일정·임베딩 검색·PostgreSQL이 필요할 때 씁니다. 준비물은 도커와 jq입니다(윈도우는 [WSL 2](https://docs.docker.com/desktop/features/wsl/)의 우분투).
 
 ```bash
 git clone https://github.com/benedict-library/benedict.git
@@ -87,6 +91,7 @@ bin/install-project --start example ~/projects/notes
 - **받은 폴더는 지우지 않습니다:** 프로젝트가 이 폴더의 설정으로 도서관을 엽니다.
 - **내 위키로 시작:** `--start example` 대신 `--wiki 위키_폴더`를 씁니다.
 - **설치 끝:** `room ping`에 `"ready":true`와 버전이 나오면 끝입니다.
+- **올린 뒤:** `room ping --shelf check`가 서가의 원본 수를 보여 줍니다. `"empty":true`면 서가가 붙어 있지 않습니다.
 - **써 보기:** 그 폴더에서 에이전트 세션을 열고 "반품 기한이 며칠인지 근거와 함께 찾아 주고, 다음 세션이 이어서 할 수 있게 남겨 줘."라고 부탁합니다.
 - **고른 값:** 마지막 요약에 보여 줍니다(`--memory`, `--database`, `--shelf`, `--autostart`, `--librarian`, `--semantic`). [임베딩 고르기](docs/embedding.ko.md) · [설치 안내](docs/docker-setup.md)
 - **새 버전으로:** `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"` 뒤 `bin/install-project ~/projects/notes`를 다시 실행합니다.

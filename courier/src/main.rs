@@ -11,6 +11,10 @@
 //!
 //! Settings (environment): COURIER_HOME (state folder, default ~/.local/state/library/courier),
 //! COURIER_DENY (deny file), COURIER_SANDBOX (command prefix), COURIER_SHOW (characters shown in full, default 3000).
+//! COURIER_LIBRARY (the library's entry command, e.g. `benedict`): each run is handed to it and kept on the session's
+//! work (`work ran`), COURIER_WORK naming a work; the footer names the work.
+//! What the environment leaves unset of the last three is read from the settings file
+//! `$XDG_CONFIG_HOME/benedict/courier.env` (default `~/.config/benedict/courier.env`), which install.sh writes once.
 
 use regex::RegexBuilder;
 use std::io::{Read, Write};
@@ -74,7 +78,16 @@ pub fn parse(args: &[String]) -> Args {
     // spaces or quotes reaches the program as it was given (joined bare, they were split again by the shell).
     let rest = &args[i.min(args.len())..];
     let cmd = if rest.len() > 1 { rest.iter().map(|w| sq(w)).collect::<Vec<_>>().join(" ") } else { rest.join(" ") };
-    Args { why: why.trim().to_string(), timeout: timeout.unwrap_or_else(default_timeout), cmd, write, edit, replace }
+    let timeout = timeout.unwrap_or_else(|| if runs_capped(&cmd) { NO_LIMIT } else { default_timeout() });
+    Args { why: why.trim().to_string(), timeout, cmd, write, edit, replace }
+}
+
+/// courier가 capped를 실행하면 상한은 capped가 예측×배수로 정한다 — courier는 제 고정 상한을 걸지 않는다(261210
+/// 상한 결정: 손으로 적은 숫자 대신 예측×배수, 끊기면 하한으로 남기고 이어서). 전에는 capped --expect 420인 일을 300초에 끊었다.
+fn runs_capped(cmd: &str) -> bool {
+    let first = cmd.trim_start().trim_start_matches('\'').split_whitespace().next().unwrap_or("");
+    let first = first.trim_end_matches('\'');
+    first == "capped" || first.ends_with("/capped")
 }
 
 /// The limit when `--timeout` is not given: the limit of the `capped` that runs courier (`CAPPED_LIMIT_SECONDS`,
@@ -128,12 +141,68 @@ fn file_work(a: &Args, dir: &PathBuf, iso: &str, deny: &Option<Vec<(String, Stri
         refuse(&format!("cannot write {path}: {e}"));
     }
     let (was, now) = (before.as_deref().map(file::line_count), file::line_count(&after));
-    ledger(dir, serde_json::json!({"at": iso, "why": a.why, mode: path, "lines_before": was, "lines_after": now}));
-    match was {
-        Some(w) => println!("[courier] {mode} {path} · {now} lines (was {w})"),
-        None => println!("[courier] {mode} {path} · {now} lines (new file)"),
-    }
+    let line = match was {
+        Some(w) => format!("{mode} {path} · {now} lines (was {w})"),
+        None => format!("{mode} {path} · {now} lines (new file)"),
+    };
+    let (work_note, work) = hand_over(&a.why, &format!("{mode} {path}"), 0, &path, &line);
+    ledger(dir, serde_json::json!({"at": iso, "why": a.why, mode: path, "lines_before": was, "lines_after": now, "work": work}));
+    println!("[courier] {line}{work_note}");
     exit(0)
+}
+
+/// How long the library's entry may take to keep a run on the work.
+const HAND_OVER_SECONDS: u64 = 15;
+
+/// Hand one run to the library's entry (`COURIER_LIBRARY`), which keeps it on the session's work with `work ran`;
+/// `COURIER_WORK` names a work instead. Returns the footer part and the ledger value: the work's ID, null when the
+/// library kept nothing (no session and no work), or why it was not kept. A call of the library itself keeps its own
+/// record and is not handed over. Nothing here changes the run's output or exit code.
+fn hand_over(why: &str, cmd: &str, code: i32, file: &str, shown: &str) -> (String, serde_json::Value) {
+    let Some(entry) = setting("COURIER_LIBRARY").filter(|s| !s.trim().is_empty()) else {
+        return (String::new(), serde_json::Value::Null);
+    };
+    let words: Vec<&str> = entry.split_whitespace().collect();
+    let name = |w: &str| std::path::Path::new(w.trim_matches('\'')).file_name().map(|n| n.to_owned());
+    if cmd.split_whitespace().next().map(name) == Some(name(words[0])) {
+        return (String::new(), serde_json::Value::Null);
+    }
+    let mut command = Command::new(words[0]);
+    command.args(&words[1..]).args(["work", "ran"]);
+    if let Some(work) = std::env::var("COURIER_WORK").ok().filter(|w| !w.trim().is_empty()) {
+        command.args(["--work", work.trim()]);
+    }
+    command.args([why, cmd, &code.to_string(), file, shown]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let not_kept = |why: &str| {
+        let why: String = why.lines().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").chars().take(120).collect();
+        (format!(" · work not kept: {}", why.trim()), serde_json::json!({ "not_kept": why.trim() }))
+    };
+    let child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return not_kept(&format!("{}: {e}", words[0])),
+    };
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(Duration::from_secs(HAND_OVER_SECONDS)) {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return not_kept(&e.to_string()),
+        Err(_) => {
+            stop_tree(pid);
+            return not_kept(&format!("no answer in {HAND_OVER_SECONDS}s"));
+        }
+    };
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return not_kept(if stderr.trim().is_empty() { &stdout } else { &stderr });
+    }
+    match serde_json::from_str::<serde_json::Value>(stdout.trim()).ok().map(|v| v["work"]["id"].clone()) {
+        Some(id) if !id.is_null() => (format!(" · work {id}"), id),
+        Some(_) => (String::new(), serde_json::Value::Null),
+        None => not_kept(&format!("unreadable answer: {}", stdout.trim())),
+    }
 }
 
 /// Deny file: one rule per line, `name: regex` (or just `regex`); blank lines and `#` lines are skipped.
@@ -232,6 +301,37 @@ pub fn stamp(secs: u64) -> (String, String) {
     (format!("{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}"), format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z"))
 }
 
+/// One setting: the environment first, else the `NAME=value` line of the settings file (`export`, quotes and a leading
+/// `~/` allowed; `#` lines are comments). An agent's shell often skips the login files, so the file is read here.
+fn setting(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        return Some(v);
+    }
+    let text = std::fs::read_to_string(settings_file()?).ok()?;
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| {
+            let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+            match (v.strip_prefix("~/"), user_home()) {
+                (Some(rest), Some(h)) => h.join(rest).to_string_lossy().into_owned(),
+                _ => v.to_string(),
+            }
+        })
+}
+
+fn user_home() -> Option<PathBuf> {
+    // Windows sets USERPROFILE rather than HOME.
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+}
+
+fn settings_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| user_home().map(|h| h.join(".config")))?;
+    Some(base.join("benedict").join("courier.env"))
+}
+
 fn home_state() -> PathBuf {
     if let Ok(h) = std::env::var("COURIER_HOME") {
         return PathBuf::from(h);
@@ -317,15 +417,15 @@ fn main() {
     let cmd_short: String = a.cmd.chars().take(300).collect();
 
     // deny list (optional): not set is shown as "not set", a broken file is a failure
-    let deny = match std::env::var("COURIER_DENY") {
-        Ok(p) => match std::fs::read_to_string(&p) {
+    let deny = match setting("COURIER_DENY") {
+        Some(p) => match std::fs::read_to_string(&p) {
             Ok(t) => Some(deny_rules(&t)),
             Err(e) => refuse(&format!("COURIER_DENY {p}: {e}")),
         },
-        Err(_) => None,
+        None => None,
     };
     if a.write.is_some() || a.edit.is_some() {
-        if std::env::var_os("COURIER_SANDBOX").is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+        if setting("COURIER_SANDBOX").is_some_and(|v| !v.trim().is_empty()) {
             ledger(&dir, serde_json::json!({"at": iso, "why": a.why, "refused":"host file mode disabled under COURIER_SANDBOX"}));
             refuse("direct file mode is unavailable under COURIER_SANDBOX; run the file operation inside the configured sandbox");
         }
@@ -341,8 +441,8 @@ fn main() {
             Err(e) => refuse(&e),
         }
     }
-    let sandbox = std::env::var("COURIER_SANDBOX").ok().filter(|s| !s.trim().is_empty());
-    let show_all = std::env::var("COURIER_SHOW").ok().and_then(|s| s.parse().ok()).unwrap_or(3000usize);
+    let sandbox = setting("COURIER_SANDBOX").filter(|s| !s.trim().is_empty());
+    let show_all = setting("COURIER_SHOW").and_then(|s| s.parse().ok()).unwrap_or(3000usize);
 
     let t0 = Instant::now();
     let mut child = match own_group(
@@ -408,9 +508,10 @@ fn main() {
     let preview_source = if std::env::var_os("COURIER_ROOM_PREVIEW").is_some() { "private host log" } else { &fp };
     let show = shown(&out, preview_source, show_all);
     let (n_out, n_show) = (out.chars().count(), show.chars().count());
+    let (work_note, work) = hand_over(&a.why, &cmd_short, code, &fp, &show);
     ledger(&dir, serde_json::json!({"at": iso, "why": a.why, "cmd": cmd_short, "code": code, "ms": ms,
                                     "out_chars": n_out, "shown_chars": n_show, "full": fp,
-                                    "sandbox": sandbox.is_some(), "deny": deny.is_some()}));
+                                    "sandbox": sandbox.is_some(), "deny": deny.is_some(), "work": work}));
     print!("{show}");
     if !show.is_empty() && !show.ends_with('\n') {
         println!();
@@ -422,7 +523,7 @@ fn main() {
         _ => String::new(),
     };
     let sandbox_note = if sandbox.is_some() { "sandbox on" } else { "sandbox not set" };
-    println!("[courier] exit {code} · {:.1}s · shown {n_show} of {n_out} chars · {sandbox_note}{timeout_note}", ms as f64 / 1000.0);
+    println!("[courier] exit {code} · {:.1}s · shown {n_show} of {n_out} chars · {sandbox_note}{timeout_note}{work_note}", ms as f64 / 1000.0);
     exit(code)
 }
 
@@ -432,6 +533,19 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn under_capped_no_own_limit() {
+        // capped가 예측×배수로 상한을 정하므로, capped를 실행하는 courier는 자기 고정 상한을 걸지 않는다(261210 상한 결정).
+        let a = parse(&v(&["--why", "w", "capped", "--expect", "420", "bash", "-c", "sleep 1"]));
+        assert_eq!(a.timeout, NO_LIMIT);
+        let b = parse(&v(&["--why", "w", "--", "capped --expect 60 ssh 24 true"]));
+        assert_eq!(b.timeout, NO_LIMIT);
+        let c = parse(&v(&["--why", "w", "/home/x/.local/bin/capped", "--expect", "5", "true"]));
+        assert_eq!(c.timeout, NO_LIMIT);
+        let d = parse(&v(&["--why", "w", "--timeout", "9", "capped", "--expect", "5", "true"]));
+        assert_eq!(d.timeout, 9);
     }
 
     #[test]

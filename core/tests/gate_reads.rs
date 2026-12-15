@@ -183,6 +183,8 @@ fn a_central_maxd_keeps_only_near_hits_within_that_vector_distance() {
     let remote = json!({"library":"harbor","hits":[
         {"path":"entities/ferry.md","excerpt":"---\ntitle: Ferry times\n---\n","distance":0.12},
         {"path":"entities/samsung.md","distance":0.41},
+        {"path":"entities/party.md","title":"Refund party","distance":0.31},
+        {"path":"entities/older.md","excerpt":"A refund rule kept by another library","distance":0.35},
         {"path":"entities/tide.md"}]});
     let (address, _) = gate(remote);
     central(data, &address);
@@ -194,8 +196,9 @@ fn a_central_maxd_keeps_only_near_hits_within_that_vector_distance() {
     let _room = common::Room::start(|| cmd(data));
     let found = run(data, &["search", "refund"]);
     let hits: Vec<&str> = found["near"][0]["hits"].as_array().unwrap().iter().map(|h| h["path"].as_str().unwrap()).collect();
-    // A hit farther than maxd is left out; a hit whose library measured no distance cannot be judged and stays.
-    assert_eq!(hits, ["entities/ferry.md", "entities/tide.md"], "{found}");
+    // A hit farther than maxd is left out; a hit whose library measured no distance cannot be judged and stays, and a
+    // hit whose title or excerpt holds every word of the question as written stays whatever its distance.
+    assert_eq!(hits, ["entities/ferry.md", "entities/party.md", "entities/older.md", "entities/tide.md"], "{found}");
     assert_eq!(found["near"][0]["maxd"], 0.24);
     let out = cmd(data).env("LIBRARY_LANG", "ko").args(["search", "--text", "refund"]).output().unwrap();
     let ko = String::from_utf8(out.stdout).unwrap();

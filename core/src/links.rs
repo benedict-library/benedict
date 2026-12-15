@@ -20,7 +20,7 @@ fn stem(path: &str) -> &str {
 }
 
 /// A wiki page that is a page of knowledge: not a shelf original and not a filed answer.
-fn page(path: &str) -> bool {
+pub(crate) fn page(path: &str) -> bool {
     !path.starts_with("shelf:") && !path.starts_with("queries/")
 }
 

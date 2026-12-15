@@ -24,6 +24,7 @@ fn options(args: &[String]) -> Result<BTreeMap<&str, &str>, String> {
                 | "--shelf-volume"
                 | "--shelf-subpath"
                 | "--autostart"
+                | "--central"
                 | "--transcript-days"
                 | "--semantic"
                 | "--embed-url"
@@ -73,6 +74,15 @@ fn host_path(value: &str) -> Result<&Path, String> {
         return Err("use the resolved absolute path on the host".into());
     }
     Ok(path)
+}
+
+/// A gate address HOST:PORT, as `benedict gate --listen` and `BENEDICT_GATE` take it.
+fn gate_address(value: &str) -> bool {
+    value.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && !host.chars().any(|c| c.is_whitespace() || c.is_control() || "/@".contains(c))
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+    })
 }
 
 fn apply_answers(
@@ -159,6 +169,16 @@ fn apply_answers(
         (Some("folder" | "other"), _) => require(false, "--shelf", "shelf")?,
         _ => return Err(conflict("shelf")),
     }
+    // Answers recorded before this question have no central choice; overlay asks it then.
+    match (answers.get("central").map(String::as_str), opts.get("--central").copied()) {
+        (None, _) => (),
+        (Some("new"), None | Some("new")) => {
+            opts.insert("--central", "new");
+        }
+        (Some("join" | "other"), Some(gate)) if gate != "new" => (),
+        (Some("join" | "other"), _) => require(false, "--central HOST:PORT", "central")?,
+        _ => return Err(conflict("central")),
+    }
     // Answers recorded before this question have no autostart choice; overlay asks it then.
     match (answers.get("autostart").map(String::as_str), opts.get("--autostart").copied()) {
         (None, _) => (),
@@ -211,6 +231,7 @@ fn overlay(args: &[String]) -> Result<(String, Value), String> {
             ("--database", "database"),
             ("--memory", "memory"),
             ("--shelf", "shelf"),
+            ("--central", "central"),
             ("--autostart", "autostart"),
         ] {
             let volume = option == "--shelf" && opts.contains_key("--shelf-volume");
@@ -230,6 +251,12 @@ fn overlay(args: &[String]) -> Result<(String, Value), String> {
         "off" => "no",
         _ => return Err("--autostart must be on or off".into()),
     };
+    // A library under a central library keeps that library's gate address; the example is a central library of its own.
+    let central = match opts.get("--central").copied().unwrap_or("new") {
+        "new" => None,
+        gate if gate_address(gate) => Some(gate),
+        _ => return Err("--central must be new or the HOST:PORT of the central library's gate".into()),
+    };
     let transcripts = opts.get("--transcript-days").copied().unwrap_or("keep");
     if transcripts != "keep" && !transcripts.parse::<u64>().is_ok_and(|d| d > 0) {
         return Err("--transcript-days must be keep or a number of days".into());
@@ -248,10 +275,10 @@ fn overlay(args: &[String]) -> Result<(String, Value), String> {
         (Some("off"), Some(_)) => return Err("--embed-url needs semantic search on".into()),
         _ => return Err("--semantic must be on or off".into()),
     };
-    if semantic && opts.get("--database").copied() == Some("postgres") {
-        return Err("--semantic on needs the SQLite database".into());
-    }
     let mut env = json!({"LIBRARY_PROJECT":project, "LIBRARY_DB":"/data/library.sqlite3", "LIBRARY_CONFIG":"/data/library.json", "LIBRARY_ROOM_SOCKET":"/data/rooms.sock", "LIBRARY_TRANSCRIPT_DAYS":transcripts});
+    if let Some(gate) = central {
+        env["LIBRARY_CENTRAL_GATE"] = json!(gate);
+    }
     if semantic {
         // The embedder service of compose.yaml; the model name changes when its pinned file does.
         env["LIBRARY_EMBED_URL"] = json!(external.unwrap_or(EMBED_URL));
@@ -366,7 +393,7 @@ fn overlay(args: &[String]) -> Result<(String, Value), String> {
     if let Some(file) = secret_file {
         profile["secrets"] =
             json!({"library_db_url":{"file":file.to_string_lossy().replace('$',"$$")}});
-        for svc in ["library", "room"] {
+        for svc in ["library", "room", "librarian"] {
             let service = &mut profile["services"][svc];
             service["secrets"] = json!(["library_db_url"]);
             service["environment"]["LIBRARY_DB_URL_FILE"] = "/run/secrets/library_db_url".into();
@@ -385,13 +412,14 @@ const COMMON_SKILL: &[u8] = include_bytes!("../../docs/skills/benedict-library/S
 // SHA-256 of the bundled skill page. A test fails when the page changes, so the old value
 // moves to PREVIOUS_SKILLS in the same change.
 #[cfg(test)]
-const CURRENT_SKILL: &str = "43bdb14fbf9159d152fb230c8e3a5db45c2dbad75c8ea874e993988b95d0d5cb";
+const CURRENT_SKILL: &str = "ed32ecdb7c98d3dd12e4601c3e4a95890f9f86c3dfff1b0b322c7c92d3693fe1";
 // SHA-256 of the bundled skill page as earlier releases wrote it. An upgrade replaces
 // an untouched earlier page; a page someone edited is left alone.
 const PREVIOUS_SKILLS: &[&str] = &[
-    "8bdb125594bb8ab8dd90381824ce5b6e96d02d4f3f84087bb84ecdc6dc3dacd9",
+    "43bdb14fbf9159d152fb230c8e3a5db45c2dbad75c8ea874e993988b95d0d5cb", "8bdb125594bb8ab8dd90381824ce5b6e96d02d4f3f84087bb84ecdc6dc3dacd9",
     "48d763b1b48362b3b706ee865dd3c73eb7bcfe1e8490e73fddf0d47590a619ce",
     "456407ac70b2a7402f62fc2b6185b2a2e993c567d0b453949672238d63819b99",
+    "c602df43dae6df4a0d87ce95d82084be1d527ad308880e0a832806b151ad6d02",
 ];
 const EDITED_SKILL: &str = "entities/skill_benedict-library.md was edited after installation; \
     move your version to another name (for example entities/skill_benedict-library.local.md) \
@@ -747,7 +775,7 @@ fn shelves(args: &[String]) -> Result<(), String> {
 mod shelf_tests {
     use super::*;
     fn installed(shelf: &[&str]) -> Value {
-        let mut all: Vec<String> = ["--project", "a", "--output", "x", "--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--autostart", "on"]
+        let mut all: Vec<String> = ["--project", "a", "--output", "x", "--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--central", "new", "--autostart", "on"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -847,7 +875,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if args == ["--help"] || args.is_empty() {
         println!(
-            "setup --project NAME --output FILE [--memory 1g] [--database sqlite|postgres] [--database-secret-file /host/secret] [--answers INTERVIEW.json] [--start empty|example] [--wiki /host/wiki] [--shelf /host/shelf | --shelf-volume NAME [--shelf-subpath DIR]] [--autostart on|off] [--semantic on|off] [--embed-url http://HOST:PORT [--embed-model NAME]]\nsetup --activate\nsetup --recommend-memory --pages N --bytes N --docker-memory N\nsetup --shelves PROFILE [--add NAME=/host/dir] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME|unnamed]"
+            "setup --project NAME --output FILE [--memory 1g] [--database sqlite|postgres] [--database-secret-file /host/secret] [--answers INTERVIEW.json] [--start empty|example] [--wiki /host/wiki] [--shelf /host/shelf | --shelf-volume NAME [--shelf-subpath DIR]] [--autostart on|off] [--central new|HOST:PORT] [--semantic on|off] [--embed-url http://HOST:PORT [--embed-model NAME]]\nsetup --activate\nsetup --recommend-memory --pages N --bytes N --docker-memory N\nsetup --shelves PROFILE [--add NAME=/host/dir] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME|unnamed]"
         );
         return Ok(());
     }
@@ -945,6 +973,8 @@ mod tests {
             "/tmp/b",
             "--memory",
             "512m",
+            "--central",
+            "new",
             "--autostart",
             "on",
         ]))
@@ -996,7 +1026,8 @@ mod tests {
             profile["secrets"]["library_db_url"]["file"],
             "/secrets/postgres"
         );
-        for name in ["library", "room"] {
+        // The librarian writes the index and the vectors, so it reaches the same database.
+        for name in ["library", "room", "librarian"] {
             let service = &profile["services"][name];
             assert_eq!(service["secrets"], json!(["library_db_url"]));
             assert_eq!(
@@ -1009,7 +1040,6 @@ mod tests {
             profile["services"]["library"]["environment"]["LIBRARY_START"],
             "example"
         );
-        assert!(profile["services"]["librarian"].get("secrets").is_none());
     }
 
     #[test]
@@ -1078,7 +1108,7 @@ mod tests {
         let mut opts = args(&["--project", "a", "--output", path.to_str().unwrap()]);
         assert!(run(&opts).unwrap_err().contains("어떤 자료로 시작할까요?"));
         assert!(!path.exists());
-        opts.extend(args(&["--start", "empty", "--database", "sqlite", "--memory", "512m", "--shelf", "none", "--autostart", "off"]));
+        opts.extend(args(&["--start", "empty", "--database", "sqlite", "--memory", "512m", "--shelf", "none", "--central", "new", "--autostart", "off"]));
         run(&opts).unwrap();
         let first = fs::read(&path).unwrap();
         run(&opts).unwrap();
@@ -1107,7 +1137,8 @@ mod tests {
             (&["--database", "sqlite"], "컨테이너 하나가 쓸 메모리 상한을 어떻게 정할까요?"),
             (&["--database", "sqlite", "--memory", "512m"], "서가 원본은 어디에서 읽을까요?"),
             (&["--memory", "512m", "--shelf", "none"], "각 실의 기록을 어디에 저장할까요?"),
-            (&["--database", "sqlite", "--memory", "512m", "--shelf", "none"], "서버를 다시 켜면 도서관도 저절로 켤까요?"),
+            (&["--database", "sqlite", "--memory", "512m", "--shelf", "none"], "이 도서관을 어디에 둘까요?"),
+            (&["--database", "sqlite", "--memory", "512m", "--shelf", "none", "--central", "new"], "서버를 다시 켜면 도서관도 저절로 켤까요?"),
         ];
         for (given, question) in cases {
             let mut all = wiki.to_vec();
@@ -1120,7 +1151,7 @@ mod tests {
     }
     #[test]
     fn own_material_never_receives_the_example_shelf() {
-        let answered = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--autostart", "on"];
+        let answered = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--central", "new", "--autostart", "on"];
         let mut folder = answered.to_vec();
         folder.extend(["--shelf", "/srv/originals"]);
         let (_, v) = overlay(&base(&folder)).unwrap();
@@ -1146,7 +1177,7 @@ mod tests {
     }
     #[test]
     fn a_network_storage_volume_becomes_the_read_only_shelf() {
-        let answered = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--autostart", "on"];
+        let answered = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--central", "new", "--autostart", "on"];
         let mut volume = answered.to_vec();
         volume.extend(["--shelf-volume", "originals", "--shelf-subpath", "team/docs"]);
         let (_, v) = overlay(&base(&volume)).unwrap();
@@ -1221,7 +1252,7 @@ mod tests {
     }
     #[test]
     fn autostart_answer_sets_restart_for_long_running_services() {
-        let own = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--shelf", "none"];
+        let own = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--shelf", "none", "--central", "new"];
         for (answer, policy) in [("on", "unless-stopped"), ("off", "no")] {
             let mut all = own.to_vec();
             all.extend(["--autostart", answer]);
@@ -1245,8 +1276,42 @@ mod tests {
         assert!(apply_answers(&mut conflict, &answers("off")).is_err());
     }
     #[test]
-    fn semantic_on_adds_the_embedder_and_its_address() {
+    fn central_answer_records_the_central_library_gate() {
         let own = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--shelf", "none", "--autostart", "on"];
+        let mut new = own.to_vec();
+        new.extend(["--central", "new"]);
+        let (_, v) = overlay(&base(&new)).unwrap();
+        for service in ["library", "room", "librarian"] {
+            assert!(v["services"][service]["environment"].get("LIBRARY_CENTRAL_GATE").is_none(), "{service}");
+        }
+        let mut join = own.to_vec();
+        join.extend(["--central", "central-library:8740"]);
+        let (_, v) = overlay(&base(&join)).unwrap();
+        for service in ["library", "room", "librarian"] {
+            assert_eq!(v["services"][service]["environment"]["LIBRARY_CENTRAL_GATE"], "central-library:8740", "{service}");
+        }
+        // The example keeps its one-line start: it is a central library of its own.
+        let (_, v) = overlay(&base(&["--start", "example"])).unwrap();
+        assert!(v["services"]["room"]["environment"].get("LIBRARY_CENTRAL_GATE").is_none());
+        let answers = |choice: &str| -> BTreeMap<String, String> {
+            [("start", "wiki"), ("database", "sqlite"), ("memory", "default"), ("shelf", "none"), ("central", choice), ("autostart", "on")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        let mut opts = BTreeMap::from([("--wiki", "/srv/wiki")]);
+        apply_answers(&mut opts, &answers("new")).unwrap();
+        assert_eq!(opts["--central"], "new");
+        let mut opts = BTreeMap::from([("--wiki", "/srv/wiki")]);
+        assert!(apply_answers(&mut opts, &answers("join")).is_err());
+        let mut opts = BTreeMap::from([("--wiki", "/srv/wiki"), ("--central", "central-library:8740")]);
+        apply_answers(&mut opts, &answers("join")).unwrap();
+        let mut conflict = BTreeMap::from([("--wiki", "/srv/wiki"), ("--central", "central-library:8740")]);
+        assert!(apply_answers(&mut conflict, &answers("new")).is_err());
+    }
+    #[test]
+    fn semantic_on_adds_the_embedder_and_its_address() {
+        let own = ["--wiki", "/srv/wiki", "--database", "sqlite", "--memory", "512m", "--shelf", "none", "--central", "new", "--autostart", "on"];
         let mut on = own.to_vec();
         on.extend(["--semantic", "on"]);
         let (_, v) = overlay(&base(&on)).unwrap();
@@ -1259,9 +1324,13 @@ mod tests {
         assert!(v["services"].get("embedder").is_none());
         assert!(v["services"]["room"]["environment"].get("LIBRARY_EMBED_URL").is_none());
         let mut postgres = args(&["--project", "a", "--output", "x", "--wiki", "/srv/wiki"]);
-        postgres.extend(args(&["--memory", "512m", "--shelf", "none", "--autostart", "on"]));
+        postgres.extend(args(&["--memory", "512m", "--shelf", "none", "--central", "new", "--autostart", "on"]));
         postgres.extend(args(&["--database", "postgres", "--database-secret-file", "/secrets/db", "--semantic", "on"]));
-        assert!(overlay(&postgres).is_err());
+        let (_, v) = overlay(&postgres).unwrap();
+        for service in ["library", "room", "librarian"] {
+            assert_eq!(v["services"][service]["environment"]["LIBRARY_DB_URL_FILE"], "/run/secrets/library_db_url", "{service}");
+            assert_eq!(v["services"][service]["environment"]["LIBRARY_EMBED_URL"], EMBED_URL, "{service}");
+        }
         // An embedding server that already runs elsewhere: its address, no embedder service.
         let mut external = own.to_vec();
         external.extend(["--embed-url", "http://embeddings.example:8080", "--embed-model", "eg2"]);
@@ -1300,6 +1369,9 @@ mod tests {
             &["--memory", "1g", "--memory", "2g"],
             &["--start", "example", "--autostart", "maybe"],
             &["--start", "example", "--semantic", "maybe"],
+            &["--start", "example", "--central", "nohost"],
+            &["--start", "example", "--central", "host:port"],
+            &["--start", "example", "--central", "host:0"],
         ] {
             let mut all = args(&["--project", "a", "--output", "x"]);
             all.extend(args(extra));

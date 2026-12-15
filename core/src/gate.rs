@@ -1,4 +1,4 @@
-//! A narrow entrance for agents in other containers: search and read only.
+//! A narrow entrance for agents in other containers: search, read and the list of shelf families only.
 //!
 //! `benedict gate --listen ADDRESS` accepts one JSON line per connection,
 //! `{"cmd":"search","args":["refund window"]}`, runs that command with this same
@@ -9,6 +9,10 @@
 //! Every request shows a pass (`"token"`) that the library's owner issued with `benedict gate pass add NAME`; a
 //! request without one is refused before anything else is read. The library keeps only each pass's SHA-256, in
 //! `gate-passes` beside its registry, and `benedict gate pass remove NAME` takes a pass back at once.
+//!
+//! Beside the passes, a request may prove a being instead: the gate hands such a request to an outside verifier the
+//! operator names (`LIBRARY_GATE_VERIFY_CMD`) and lets it run as the being the verifier names. Without a verifier the
+//! gate takes passes only.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,18 +38,56 @@ fn options(cmd: &str) -> Option<&'static [&'static str]> {
     match cmd {
         "search" => Some(&["--top", "--question", "--library"]),
         "read" => Some(&["--pages", "--question", "--library"]),
+        // The families of the shelf: names only, what a search already shows, for a file explorer.
+        "families" => Some(&["--library"]),
         _ => None,
     }
 }
 
+/// The commands the operator adds at this gate (LIBRARY_GATE_COMMANDS, `NAME=WORD,WORD;NAME=WORD`): each runs as
+/// `benedict NAME WORD …`, which an add-on program `benedict-NAME` answers, and only the named first words pass.
+fn added(cmd: &str) -> Option<Vec<String>> {
+    let spec = std::env::var("LIBRARY_GATE_COMMANDS").ok()?;
+    spec.split(';').find_map(|part| {
+        let (name, words) = part.split_once('=')?;
+        (name.trim() == cmd).then(|| words.split(',').map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect())
+    })
+}
+
+fn added_args(cmd: &str, words: &[String], args: &[Value]) -> Result<Vec<String>> {
+    if args.is_empty() || args.len() > MAX_ARGS {
+        return Err(format!("args must hold 1 to {MAX_ARGS} values"));
+    }
+    let mut out = vec![cmd.to_owned()];
+    for v in args {
+        let s = v.as_str().ok_or("args must be text")?;
+        if s.contains(['\n', '\r', '\0']) {
+            return Err("args must be one line each".into());
+        }
+        if s.starts_with('-') {
+            return Err(format!("option {s} is not available here"));
+        }
+        out.push(s.to_owned());
+    }
+    if !words.iter().any(|w| *w == out[1]) {
+        return Err(format!("{cmd} takes {} here", words.join(", ")));
+    }
+    Ok(out)
+}
+
 /// The check every request passes before anything runs.
 pub fn allowed(request: &Value) -> Result<Vec<String>> {
-    let cmd = request["cmd"]
-        .as_str()
-        .ok_or("cmd must be search or read")?;
-    let known = options(cmd).ok_or("cmd must be search or read")?;
+    const KNOWN: &str = "cmd must be search, read, families or a command this gate adds";
+    let cmd = request["cmd"].as_str().ok_or(KNOWN)?;
     let args = request["args"].as_array().ok_or("args must be a list")?;
-    if args.is_empty() || args.len() > MAX_ARGS {
+    if options(cmd).is_none()
+        && let Some(words) = added(cmd)
+    {
+        return added_args(cmd, &words, args);
+    }
+    let known = options(cmd).ok_or(KNOWN)?;
+    let listing = cmd == "families";
+    if (args.is_empty() && !listing) || args.len() > MAX_ARGS {
         return Err(format!("args must hold 1 to {MAX_ARGS} values"));
     }
     let mut out = vec![cmd.to_owned()];
@@ -71,7 +113,10 @@ pub fn allowed(request: &Value) -> Result<Vec<String>> {
             out.push(s.to_owned());
         }
     }
-    if !positional {
+    if listing && positional {
+        return Err("families takes no query".into());
+    }
+    if !positional && !listing {
         return Err("give a query or a page to read".into());
     }
     Ok(out)
@@ -112,20 +157,75 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// Whether passes still open the gate: open (the default), closed (only proven beings), or limited (search and read
+/// only, while the roster or the quorum way is being repaired). Kept in `gate-pass-mode` beside the registry.
+fn pass_mode_file() -> std::path::PathBuf {
+    crate::rooms::data_dir().join("gate-pass-mode")
+}
+
+fn pass_mode() -> String {
+    std::fs::read_to_string(pass_mode_file()).unwrap_or_default().trim().to_string()
+}
+
 /// A request passes when it shows the text of a pass the library still keeps. The passes are read for every
-/// request, so a removed pass stops working at once.
-fn admitted(request: &Value) -> Result<()> {
+/// request, so a removed pass stops working at once. Returns the pass's name: the record names that caller.
+fn admitted(request: &Value) -> Result<String> {
+    if request["being"].is_object() || request["lease"].is_object() {
+        let v = verifier(request)?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(e.into());
+        }
+        let caller = v["caller"].as_str().filter(|c| !c.is_empty()).ok_or("the verifier named nobody")?;
+        return Ok(match v.get("lease").filter(|l| l.is_object()) {
+            Some(lease) => format!("{caller}\u{0}{lease}"),
+            None => caller.to_string(),
+        });
+    }
+    match pass_mode().as_str() {
+        "closed" => return Err("passes are closed at this gate: prove the being through the gate's verifier".into()),
+        // What the operator added stays open to passes while the gate is limited.
+        "limited"
+            if !matches!(request["cmd"].as_str(), Some("search" | "read"))
+                && !request["cmd"].as_str().is_some_and(|c| options(c).is_none() && added(c).is_some()) =>
+        {
+            return Err("passes allow search, read and the commands this gate adds only while this gate is limited".into());
+        }
+        _ => {}
+    }
     let kept = passes();
     if kept.is_empty() {
         return Err(NO_PASSES.into());
     }
     let shown = request["token"].as_str().ok_or(NEED_PASS)?;
     let hash = digest(shown);
-    if kept.iter().any(|(_, h)| same(h, &hash)) {
-        Ok(())
-    } else {
-        Err(NEED_PASS.into())
+    kept.into_iter().find(|(_, h)| same(h, &hash)).map(|(name, _)| name).ok_or(NEED_PASS.into())
+}
+
+/// The outside verifier the operator names (LIBRARY_GATE_VERIFY_CMD) for a request that proves a being instead of
+/// showing a pass: the gate writes the request on its standard input and reads one JSON answer — `{"reply": X}` is sent
+/// back as it is, `{"caller": NAME, "lease"?: L}` lets the request run as NAME (with L beside the answer), and
+/// `{"error": E}` refuses it. The gate itself keeps no list of beings and checks no signature.
+fn verifier(request: &Value) -> Result<Value> {
+    let command = std::env::var("LIBRARY_GATE_VERIFY_CMD")
+        .ok()
+        .filter(|c| !c.trim().is_empty())
+        .ok_or("this gate takes passes only: no verifier is set for beings (LIBRARY_GATE_VERIFY_CMD)")?;
+    let mut child = Command::new("sh")
+        .args(["-c", &command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("the verifier could not start: {e}"))?;
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(request.to_string().as_bytes()).map_err(|e| format!("the verifier did not take the request: {e}"))?;
     }
+    let out = child.wait_with_output().map_err(|e| format!("the verifier did not answer: {e}"))?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<Value>(l).ok().filter(Value::is_object))
+        .ok_or_else(|| "the verifier gave no answer".into())
 }
 
 /// 256 random bits as hex, from the operating system's random source.
@@ -183,27 +283,34 @@ fn pass(args: &[String]) -> Result<()> {
             save_passes(&kept)?;
             crate::out::line(json!({"removed":name}));
         }
+        [cmd] if cmd == "close" || cmd == "reopen" => {
+            let mode = if cmd == "close" { "closed" } else { "limited" };
+            std::fs::write(pass_mode_file(), mode).map_err(|e| format!("cannot keep the pass mode: {e}"))?;
+            crate::out::line(json!({"passes": mode}));
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
 }
 
-const USAGE: &str = "usage: benedict gate --listen HOST:PORT | gate pass add NAME | gate pass list | gate pass remove NAME";
+const USAGE: &str = "usage: benedict gate --listen HOST:PORT | gate pass add NAME | gate pass list | gate pass remove NAME \
+| gate pass close | gate pass reopen | gate send KEY NAME [ARG…]";
 
 fn answer(stream: &mut TcpStream, value: &Value) {
     let _ = writeln!(stream, "{value}");
 }
 
-fn run_one(args: &[String]) -> Value {
+fn run_one(args: &[String], caller: &str) -> Value {
     let Ok(program) = std::env::current_exe() else {
         return json!({"error": "gate cannot find its program"});
     };
-    run_program(&program, args)
+    run_program(&program, args, caller)
 }
 
-fn run_program(program: &std::path::Path, args: &[String]) -> Value {
+fn run_program(program: &std::path::Path, args: &[String], caller: &str) -> Value {
     let child = Command::new(program)
         .args(args)
+        .env("LIBRARY_AGENT", caller)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -261,8 +368,26 @@ fn handle(mut stream: TcpStream) {
         Ok(v) => v,
         Err(_) => return answer(&mut stream, &json!({"error": "send one JSON line"})),
     };
-    let reply = match admitted(&request).and_then(|_| allowed(&request)) {
-        Ok(args) => run_one(&args),
+    // A being's own steps (a challenge, its memory head, an alarm, who signed a request) are the verifier's to answer.
+    if matches!(request["cmd"].as_str(), Some("challenge" | "memory" | "alarm" | "who")) {
+        let reply = match verifier(&request) {
+            Ok(v) => v.get("reply").cloned().unwrap_or_else(|| json!({ "error": v["error"].as_str().unwrap_or("the verifier gave no reply") })),
+            Err(e) => json!({ "error": e }),
+        };
+        return answer(&mut stream, &reply);
+    }
+    let reply = match admitted(&request).and_then(|caller| Ok((allowed(&request)?, caller))) {
+        Ok((args, caller)) => match caller.split_once('\u{0}') {
+            // A quorum entry that asked for a visit gets the lease beside the command's answer.
+            Some((caller, lease)) => {
+                let mut v = run_one(&args, caller);
+                if v.is_object() {
+                    v["lease"] = serde_json::from_str(lease).unwrap_or(Value::Null);
+                }
+                v
+            }
+            None => run_one(&args, &caller),
+        },
         Err(e) => json!({ "error": e }),
     };
     answer(&mut stream, &reply);
@@ -276,6 +401,17 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         [flag, address] if flag == "--listen" => listen(address),
         [cmd, rest @ ..] if cmd == "pass" => pass(rest),
+        // A command for a library that runs elsewhere, sent through its gate (its pass, or the client's signer).
+        [cmd, key, name, rest @ ..] if cmd == "send" => {
+            let config = std::env::var("LIBRARY_CONFIG").unwrap_or_else(|_| "library.json".into());
+            match crate::local::send_at_gate(std::path::Path::new(&config), key, name, rest.to_vec())? {
+                Some(answer) => {
+                    crate::out::line(answer);
+                    Ok(())
+                }
+                None => Err(format!("{key} has no gate in {config}")),
+            }
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -296,7 +432,7 @@ pub fn open_beside_room() {
 
 fn listen(address: &str) -> Result<()> {
     let listener = TcpListener::bind(address).map_err(|e| format!("gate {address}: {e}"))?;
-    eprintln!("gate ready on {address}: search and read only, for callers with a pass");
+    eprintln!("gate ready on {address}: search and read only, for callers with a pass or a proven being");
     let running = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         if running.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {
@@ -339,21 +475,35 @@ mod tests {
             ok(json!({"cmd":"read","args":["entities/refund.md"]})),
             ["read", "entities/refund.md"]
         );
+        assert_eq!(ok(json!({"cmd":"families","args":[]})), ["families"]);
+        assert_eq!(ok(json!({"cmd":"families","args":["--library","main"]})), ["families", "--library", "main"]);
     }
 
     #[test]
     fn a_result_larger_than_the_pipe_buffer_comes_back_whole() {
         let script =
             r#"printf '{"text":"'; head -c 200000 /dev/zero | tr '\0' x; printf '"}'"#.to_owned();
-        let reply = run_program(std::path::Path::new("sh"), &["-c".into(), script]);
+        let reply = run_program(std::path::Path::new("sh"), &["-c".into(), script], "");
         assert_eq!(reply["text"].as_str().map(str::len), Some(200_000));
     }
 
     #[test]
     fn a_refused_command_returns_its_own_error() {
         let script = r#"printf '{"error":"empty shelf path"}' >&2; exit 2"#.to_owned();
-        let reply = run_program(std::path::Path::new("sh"), &["-c".into(), script]);
+        let reply = run_program(std::path::Path::new("sh"), &["-c".into(), script], "");
         assert_eq!(reply["error"], "empty shelf path");
+    }
+
+
+    #[test]
+    fn a_being_request_goes_to_the_verifier_and_a_pass_request_the_pass_way() {
+        // No verifier in a test's environment unless set: a being request is refused for want of one.
+        if std::env::var_os("LIBRARY_GATE_VERIFY_CMD").is_none() {
+            let err = admitted(&json!({"being":{"name":"nobody-here","signature":"00","session_signature":"00"},"cmd":"search","args":["x"]})).unwrap_err();
+            assert!(err.contains("passes only"), "{err}");
+        }
+        let err = admitted(&json!({"token":"x","cmd":"search","args":["x"]})).unwrap_err();
+        assert!(!err.contains("verifier"), "{err}");
     }
 
     #[test]
@@ -367,6 +517,8 @@ mod tests {
             json!({"cmd":"search","args":["--","x"]}),
             json!({"cmd":"search","args":["-h"]}),
             json!({"cmd":"search","args":[]}),
+            json!({"cmd":"families","args":["x"]}),
+            json!({"cmd":"families","args":["--config","/etc/passwd"]}),
             json!({"cmd":"search","args":["a\nb"]}),
             json!({"cmd":"search","args":[1]}),
             json!({"cmd":"search"}),

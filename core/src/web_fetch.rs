@@ -63,7 +63,7 @@ fn outbound() -> &'static [(&'static str, Regex)] {
     })
 }
 
-fn rule_hits(rules: Option<&Value>, text: &str) -> Result<Vec<String>> {
+pub(crate) fn rule_hits(rules: Option<&Value>, text: &str) -> Result<Vec<String>> {
     let mut hits = Vec::new();
     for (name, pattern) in rules.and_then(Value::as_object).into_iter().flatten() {
         let pattern = pattern.as_str().ok_or_else(|| format!("rule {name} is not a pattern"))?;

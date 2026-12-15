@@ -74,6 +74,33 @@ pub fn probe_wiki(root: &Path) -> Result<()> {
     probe.close().map_err(io)
 }
 
+/// The access ACL as Linux keeps it in the `system.posix_acl_access` attribute: version 2, then entries of tag,
+/// permissions and id, sorted by tag. Writing it ourselves needs no `setfacl` (package acl) on the host.
+#[cfg(target_os = "linux")]
+const ACL_XATTR: &str = "system.posix_acl_access";
+
+#[cfg(target_os = "linux")]
+fn wiki_acl(uid: u32) -> Vec<u8> {
+    const UNDEFINED: u32 = u32::MAX;
+    // USER_OBJ rw-, USER uid rw-, GROUP_OBJ ---, MASK rw-, OTHER ---
+    let entries = [(0x01u16, 6u16, UNDEFINED), (0x02, 6, uid), (0x04, 0, UNDEFINED), (0x10, 6, UNDEFINED), (0x20, 0, UNDEFINED)];
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    acl
+}
+
+#[cfg(target_os = "linux")]
+fn grant_wiki_access(path: &Path, uid: u32) -> Result<()> {
+    rustix::fs::setxattr(path, ACL_XATTR, &wiki_acl(uid), rustix::fs::XattrFlags::empty()).map_err(|e| {
+        format!("cannot grant the host user access to the wiki page ({e}); check filesystem ACL support")
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
 fn grant_wiki_access(path: &Path, uid: u32) -> Result<()> {
     let status = std::process::Command::new("setfacl")
         .args([
@@ -152,10 +179,21 @@ pub fn no_link(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// The ACL entries of a file as (tag, permissions, id), read from the kernel without `getfacl`.
+    fn acl_entries(p: &Path) -> Vec<(u16, u16, u32)> {
+        let mut buf = vec![0u8; 256];
+        let n = rustix::fs::getxattr(p, ACL_XATTR, &mut buf[..]).unwrap();
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 2);
+        buf[4..n]
+            .chunks(8)
+            .map(|e| (u16::from_le_bytes([e[0], e[1]]), u16::from_le_bytes([e[2], e[3]]), u32::from_le_bytes([e[4], e[5], e[6], e[7]])))
+            .collect()
+    }
 
     #[test]
     fn shared_filing_access_survives_replacement_and_settings_stay_private() {
@@ -166,27 +204,16 @@ mod tests {
         } else {
             12345
         };
-        let acl = |p: &Path| {
-            let out = std::process::Command::new("getfacl")
-                .args(["-cpn", "--"])
-                .arg(p)
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-            String::from_utf8(out.stdout).unwrap()
-        };
         write_atomic(&page, b"first", false, Some(uid)).unwrap();
-        let first = acl(&page);
-        for entry in [
-            format!("user:{uid}:rw-"),
-            "group::---".into(),
-            "other::---".into(),
-        ] {
-            assert!(first.lines().any(|line| line == entry));
-        }
+        let first = acl_entries(&page);
+        assert!(first.contains(&(0x02, 6, uid)), "user {uid} rw-: {first:?}");
+        assert!(first.iter().any(|e| e.0 == 0x04 && e.1 == 0), "group ---: {first:?}");
+        assert!(first.iter().any(|e| e.0 == 0x20 && e.1 == 0), "other ---: {first:?}");
+        // The kernel took the ACL: the group bits now show its mask (rw-) and others have nothing.
+        assert_eq!(page.metadata().unwrap().permissions().mode() & 0o777, 0o660);
         write_atomic(&page, b"second", false, Some(uid)).unwrap();
         assert_eq!(fs::read(&page).unwrap(), b"second");
-        assert_eq!(acl(&page), first);
+        assert_eq!(acl_entries(&page), first);
         let settings = dir.path().join("settings");
         atomic(&settings, b"private", true).unwrap();
         assert_eq!(

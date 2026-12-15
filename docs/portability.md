@@ -4,7 +4,7 @@
 
 Docker starts the Rust `benedict` command. Activation creates the registry, wiki and database. `record` writes an entry for the named room, `room memory` reads its working records, and `recall` retrieves a durable entry by ID. Agents supply the question when they record a task. A search command alone does not archive a conversation. `file` turns a selected record into a Markdown page. See the [installation settings](docker-setup.md) and [handoff checks](verification.md).
 
-A library can opt into a shelf with its own `shelf_root`. Search indexes its Markdown and text originals. Use `read shelf:relative/path` to open the original and obtain its SHA-256 digest. Reindex after changing an original. Keep separate registries and volumes for libraries whose contents or names must remain private.
+A library can opt into a shelf with its own `shelf_root`. Search indexes its Markdown and text originals; with `"shelf_git": true`, set by `benedict init --folder PROJECT` for a folder in a git work tree, only those git tracks or does not ignore. With `"shelf_passages": true`, also set by `--folder`, each part of a long original (about 400 characters) is found on its own beside the whole, at its lines; the index is then about three times as large. Use `read shelf:relative/path` to open the original and obtain its SHA-256 digest. Reindex after changing an original. Keep separate registries and volumes for libraries whose contents or names must remain private.
 
 The librarian (and `benedict index`) writes each library's index to the database: a catalog record per document
 (path, title, summary from its front matter title and description or its first line, and SHA-256 hash, without the
@@ -33,15 +33,15 @@ with the vector ranking (best part per document, reciprocal rank fusion with k =
 carry `engine` (`lexical-bm25` or `hybrid-rrf`) and `semantic.status`: `not_configured` without a server,
 `partial` while documents still wait for vectors, and `failed` with the reason when the server does not answer; then
 the word results are still printed and the exit status is 1. A failed embedding step makes the librarian cycle a
-warning; it does not stop the cycle. PostgreSQL installations search by words only; vectors are kept in SQLite
-installations.
+warning; it does not stop the cycle. SQLite and PostgreSQL installations keep
+the same vectors and search the same way.
 
 ## Registry and local files
 
 `benedict` reads an explicit JSON registry (`--config`, else `LIBRARY_CONFIG`, else `./library.json`) and the selected
 Markdown root. It does not load hidden room settings or invoke SSH. `index` and the librarian build the index; external
 edits require `index` or the next librarian cycle. A registry row holds only the fields below (`wiki_root`,
-`shelf_root`, `central`, `name`, `status`, `reads`, `dirs`, `cards`, `gate`, `token` (a gate row's pass), `sections`, `terms`, `tools`,
+`shelf_root`, `shelf_git`, `shelf_passages`, `central`, `name`, `status`, `reads`, `dirs`, `cards`, `gate`, `token` (a gate row's pass), `sections`, `terms`, `tools`,
 `maxd`); a row with any other field is refused with an error that names it.
 
 ```json

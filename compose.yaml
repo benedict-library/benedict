@@ -4,6 +4,9 @@ x-runtime: &runtime
   build: .
   user: "10001:10001"
   mem_limit: ${LIBRARY_MEMORY_LIMIT:-1g}
+  # benedict runs as process 1, which ignores SIGTERM: without an init the container waits out the stop timeout and is
+  # killed. Measured 261215 on a busy host: 23.7 s to stop without, 7.5 s with.
+  init: true
 
 x-library-mounts: &library-mounts
   - library_data:/data

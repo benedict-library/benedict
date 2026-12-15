@@ -12,10 +12,15 @@ Run the following commands through the installation's library entry point.
 
 1. Search for earlier decisions, relevant skills and originals with
    `benedict search --question "original task" "search terms"`.
+   When the hits do not hold the answer, look inside the documents ranked below them:
+   `benedict find "word|word" --in "question"` finds the words in up to a hundred documents that question brings. Use other words, or a second `--in`, until the lines answer.
    Open relevant hits with `benedict read "relative/path.md"`. For a shelf hit, keep its `shelf:` prefix. Record the source identifier and hash when the revision matters.
+   For a long page, `--toc` lists its headings, `--lines A-B` shows those lines and `--q "words"` the lines that hold a word.
    When records are kept, `asked` lists up to three earlier saved answers beside the hits: with `same: true` the same question was answered before, so read that answer and its sources first; the others share words with yours.
    For a new session, follow the sources in the handoff and check what still applies.
-2. Work alone in the reading room. For a joint decision use `benedict room task`
+2. Work alone in the reading room. With the conversation named in `LIBRARY_SESSION`, its searches and reads are
+   noted on one work record, which each reply names under `work`; keep each judgment and its reason there with
+   `benedict work note ID "judgment" "source"`. For a joint decision use `benedict room task`
    with the question and source. Give collaborators in this library the task ID.
    Use `benedict room --help` for opening and replying to a task.
    Keep the conversation as it happens: `benedict room append --room reading --session ID --request ID --role user|agent|tool --text TEXT`.

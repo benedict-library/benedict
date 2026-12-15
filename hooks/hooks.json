@@ -1,0 +1,28 @@
+{
+  "description": "Each request arrives with the library's earlier answers and pages for it, and a conversation begins with the library itself, whole or as its list of documents.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/library.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/library.sh\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

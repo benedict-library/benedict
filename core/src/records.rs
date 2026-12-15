@@ -25,10 +25,12 @@ const TABLE_COLUMNS: &str = "
     turns TEXT NOT NULL DEFAULT '',
     at TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT '',
-    filed_at TEXT NOT NULL DEFAULT ''";
-/// Columns added in 0.3; older tables gain them with empty values.
-const ADDED_COLUMNS: [&str; 5] = ["session", "turns", "at", "kind", "filed_at"];
-const COLUMNS: &str = "id,project,library,room,question,query,answer,source,session,turns,at,kind,filed_at";
+    filed_at TEXT NOT NULL DEFAULT '',
+    agent TEXT NOT NULL DEFAULT ''";
+/// Columns added in 0.3 and 0.5 (agent); older tables gain them with empty values.
+const ADDED_COLUMNS: [&str; 6] = ["session", "turns", "at", "kind", "filed_at", "agent"];
+const COLUMNS: &str =
+    "id,project,library,room,question,query,answer,source,session,turns,at,kind,filed_at,agent";
 
 /// Session, transcript range and kind of a stored row.
 pub struct Extra<'a> {
@@ -41,6 +43,31 @@ pub const EVENT: Extra<'static> = Extra {
     turns: "",
     kind: "event",
 };
+
+/// Who is asking: LIBRARY_AGENT, the name the caller's environment gives the agent. The gate sets it to the name of the
+/// pass it was shown. Without it the record names no one.
+fn agent() -> Result<String, String> {
+    let name = match env::var("LIBRARY_AGENT") {
+        Ok(name) => name.trim().to_owned(),
+        Err(env::VarError::NotPresent) => String::new(),
+        Err(e) => return Err(format!("LIBRARY_AGENT: {e}")),
+    };
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err("LIBRARY_AGENT is a name of up to 64 characters on one line".into());
+    }
+    Ok(name)
+}
+
+/// The library a record command means when it names none: the registry's one central library, as search and read
+/// choose it. Without a registry (LIBRARY_CONFIG, else library.json here) or without exactly one central row it is
+/// `main`.
+pub(crate) fn default_library() -> String {
+    let config = env::var("LIBRARY_CONFIG").unwrap_or_else(|_| "library.json".into());
+    crate::local::Registry::open(std::path::Path::new(&config))
+        .ok()
+        .and_then(|registry| registry.key(None).ok().map(str::to_owned))
+        .unwrap_or_else(|| "main".into())
+}
 
 pub(crate) type Fields<'a> = BTreeMap<&'a str, &'a str>;
 
@@ -387,17 +414,19 @@ pub fn store_with(
     source: &str,
     extra: &Extra<'_>,
 ) -> Result<Value, String> {
+    let agent = agent()?;
     if let Some(socket) = crate::rooms::socket_path() {
         return crate::rooms::request(
             &socket,
             json!({"op":"store","project":project()?, "library":library,"room":room,
             "question":question,"query":query,"answer":answer,"source":source,
-            "session":extra.session,"turns":extra.turns,"kind":extra.kind}),
+            "session":extra.session,"turns":extra.turns,"kind":extra.kind,"agent":agent}),
         );
     }
-    persist(library, room, question, query, answer, source, extra)
+    persist(library, room, question, query, answer, source, extra, &agent)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn persist(
     library: &str,
     room: &str,
@@ -406,6 +435,7 @@ pub(crate) fn persist(
     answer: &str,
     source: &str,
     extra: &Extra<'_>,
+    agent: &str,
 ) -> Result<Value, String> {
     if room.trim().is_empty()
         || [question, query, answer, source]
@@ -431,14 +461,15 @@ pub(crate) fn persist(
         ("at", &at),
         ("kind", extra.kind),
         ("filed_at", ""),
+        ("agent", agent),
     ]);
     let id = match backend()? {
         Database::Sqlite(path) => {
             let db = sqlite(&path, true)?;
             db.execute(
                 "INSERT INTO benedict_room_records
-                (project,library,room,question,query,answer,source,session,turns,at,kind)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                (project,library,room,question,query,answer,source,session,turns,at,kind,agent)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     project,
                     library,
@@ -450,7 +481,8 @@ pub(crate) fn persist(
                     extra.session,
                     extra.turns,
                     at,
-                    extra.kind
+                    extra.kind,
+                    agent
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -458,9 +490,9 @@ pub(crate) fn persist(
         }
         Database::Postgres(url) => {
             let sql = format!("{}\nINSERT INTO benedict_room_records
-                (project,library,room,question,query,answer,source,session,turns,at,kind) VALUES
+                (project,library,room,question,query,answer,source,session,turns,at,kind,agent) VALUES
                 (:'project',:'library',:'room',:'question',:'query',:'answer',:'source',
-                :'session',:'turns',:'at',:'kind') RETURNING id;", postgres_schema());
+                :'session',:'turns',:'at',:'kind',:'agent') RETURNING id;", postgres_schema());
             postgres(&url, &sql, &fields)?
                 .trim()
                 .parse()
@@ -479,7 +511,7 @@ pub(crate) fn recall(library: &str, field: &str, lookup: &str) -> Result<Value, 
         "id" if lookup.parse::<i64>().unwrap_or(0) <= 0 => {
             return Err("--id must be a positive integer".into());
         }
-        "id" | "question" | "query" | "recent_work" => (),
+        "id" | "question" | "query" | "source" | "session" | "recent_work" => (),
         _ => return Err("unknown record lookup".into()),
     }
     params.insert("lookup", lookup);
@@ -544,7 +576,7 @@ fn same_text(text: &str) -> String {
 /// Saved answers (`save` records with an answer) beside a search: the same question first, then
 /// answers whose question or search words share at least two words with this one (all of them when it
 /// has fewer). They are listed apart from the ranked hits, so earlier answers never take a place from
-/// the documents; the librarian files the ones worth keeping.
+/// the documents; the librarian files the ones worth keeping, and a filed one is not listed again.
 pub(crate) fn asked(library: &str, question: &str, query: &str, limit: usize) -> Result<Vec<Value>, String> {
     const ANSWER_CHARS: usize = 300;
     let text = if question.trim().is_empty() { query } else { question };
@@ -556,7 +588,8 @@ pub(crate) fn asked(library: &str, question: &str, query: &str, limit: usize) ->
     let project = project()?;
     let params = scope(library, &project)?;
     // First only the questions, so a long record history stays cheap; then the chosen rows in full.
-    let filter = "kind='record' AND answer<>''";
+    // A filed answer is its page among the hits; only the ones still kept as records are listed (#188).
+    let filter = "kind='record' AND answer<>'' AND filed_at=''";
     let heads: Vec<(i64, String, String)> = match backend()? {
         Database::Sqlite(ref path) => {
             if !path.exists() {
@@ -604,6 +637,87 @@ pub(crate) fn asked(library: &str, question: &str, query: &str, limit: usize) ->
             "at":row["at"],"filed":row["filed_at"].as_str().is_some_and(|s| !s.is_empty()),"same":same}));
     }
     Ok(out)
+}
+
+/// What sessions noted on their reading-room work and the librarian has not filed: judgments and courier runs whose
+/// words, with the work's question, share at least two words with this search (all of them when it has fewer). Notes
+/// that only say a search or a read happened are left out, as are notes on the asking session's own work, so the next
+/// session finds what others concluded before anything is filed. Newest of the latest rows first, best match first.
+pub(crate) fn worked(
+    library: &str,
+    question: &str,
+    query: &str,
+    session: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    const ANSWER_CHARS: usize = 300;
+    const LATEST: &str = "3000";
+    let mine: BTreeSet<String> = crate::local::words(question).chain(crate::local::words(query)).collect();
+    let need = mine.len().min(2);
+    if need == 0 || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let project = project()?;
+    let mut params = scope(library, &project)?;
+    params.insert("count", LATEST);
+    // A note's query is work/<ID of its work>; the work row carries the question and the session that opened it.
+    type Row = (i64, i64, String, String, String, String, String, String);
+    let rows: Vec<Row> = match backend()? {
+        Database::Sqlite(ref path) => {
+            if !path.exists() {
+                return Ok(Vec::new());
+            }
+            let db = sqlite(path, true)?;
+            let mut stmt = db
+                .prepare(
+                    "SELECT o.id, w.id, w.question, w.session, o.answer, o.source, o.at, o.agent
+                FROM benedict_room_records o JOIN benedict_room_records w ON w.project=o.project
+                AND w.library=o.library AND w.room='reading' AND w.query='work/open' AND o.query='work/' || w.id
+                WHERE o.project=?1 AND o.library=?2 AND o.room='reading' AND o.query LIKE 'work/%' AND o.filed_at=''
+                ORDER BY o.id DESC LIMIT ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![project, library, LATEST], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        }
+        Database::Postgres(ref url) => {
+            let sql = format!(
+                "{}\nSELECT json_build_array(o.id, w.id, w.question, w.session, o.answer, o.source, o.at, o.agent)
+                FROM benedict_room_records o JOIN benedict_room_records w ON w.project=o.project
+                AND w.library=o.library AND w.room='reading' AND w.query='work/open' AND o.query='work/' || w.id::text
+                WHERE o.project=:'project' AND o.library=:'library' AND o.room='reading' AND o.query LIKE 'work/%'
+                AND o.filed_at='' ORDER BY o.id DESC LIMIT :'count'::bigint;",
+                postgres_schema()
+            );
+            postgres(url, &sql, &params)?
+                .lines()
+                .map(|line| serde_json::from_str::<Row>(line).map_err(|e| e.to_string()))
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let mut found: Vec<(usize, Value)> = Vec::new();
+    for (id, work, work_question, work_session, answer, source, at, agent) in rows {
+        if answer.starts_with("search: ") || answer.starts_with("read ") {
+            continue;
+        }
+        if session.is_some_and(|s| !s.trim().is_empty() && s == work_session) {
+            continue;
+        }
+        let theirs: BTreeSet<String> = crate::local::words(&work_question).chain(crate::local::words(&answer)).collect();
+        let shared = mine.intersection(&theirs).count();
+        if shared >= need {
+            let answer: String = answer.chars().take(ANSWER_CHARS).collect();
+            found.push((shared, json!({"id":id,"work":work,"question":work_question,"answer":answer,
+                "source":source,"at":at,"agent":agent})));
+        }
+    }
+    // Rows arrive newest first and the sort is stable.
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(found.into_iter().take(limit).map(|(_, v)| v).collect())
 }
 
 fn row_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -679,6 +793,166 @@ pub(crate) fn unfiled(library: &str) -> Result<u64, String> {
     count.parse().map_err(|_| "invalid record count".into())
 }
 
+/// Saved answers the librarian has neither filed nor judged, oldest first.
+pub(crate) fn unjudged(library: &str, limit: usize) -> Result<Vec<Value>, String> {
+    rows_where(
+        library,
+        "o.kind='record' AND o.filed_at='' AND o.question<>'' AND o.answer<>'' AND NOT EXISTS (
+            SELECT 1 FROM benedict_room_records d WHERE d.project=o.project AND d.library=o.library
+            AND d.room='librarian' AND d.query='librarian/pick' AND d.question='record ' || o.id)",
+        "",
+        limit,
+    )
+}
+
+/// Reading-room workplaces with notes, none of them at or after `before` (the lookup), that were not handed to an
+/// agent since their last note. Oldest first.
+pub(crate) fn quiet_work(library: &str, before: &str, limit: usize) -> Result<Vec<Value>, String> {
+    rows_where(
+        library,
+        "o.room='reading' AND o.query='work/open' AND EXISTS (
+            SELECT 1 FROM benedict_room_records n WHERE n.project=o.project AND n.library=o.library
+            AND n.query='work/' || o.id) AND NOT EXISTS (
+            SELECT 1 FROM benedict_room_records n WHERE n.project=o.project AND n.library=o.library
+            AND n.query='work/' || o.id AND n.at>=LOOKUP) AND NOT EXISTS (
+            SELECT 1 FROM benedict_room_records h WHERE h.project=o.project AND h.library=o.library
+            AND h.room='librarian' AND h.query='librarian/agent' AND h.question='work ' || o.id
+            AND h.at>=(SELECT max(n.at) FROM benedict_room_records n WHERE n.project=o.project
+                AND n.library=o.library AND n.query='work/' || o.id))",
+        before,
+        limit,
+    )
+}
+
+/// Every record the librarian room holds under one `query`, oldest first: what the librarian keeps there itself.
+pub(crate) fn in_librarian_room(library: &str, query: &str) -> Result<Vec<Value>, String> {
+    rows_where(library, "o.room='librarian' AND o.query=LOOKUP", query, i64::MAX as usize)
+}
+
+/// Rows of this library that meet `filter`, oldest first. The filter names the row `o` and its one value LOOKUP,
+/// which is bound, never written into the SQL.
+fn rows_where(library: &str, filter: &str, lookup: &str, limit: usize) -> Result<Vec<Value>, String> {
+    let project = project()?;
+    let count = limit.to_string();
+    let mut params = scope(library, &project)?;
+    params.insert("lookup", lookup);
+    params.insert("count", &count);
+    match backend()? {
+        Database::Sqlite(path) if !path.exists() => Ok(Vec::new()),
+        Database::Sqlite(path) => {
+            let db = sqlite(&path, true)?;
+            let mut stmt = db
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM benedict_room_records o WHERE o.project=?1 AND o.library=?2 AND {}
+                    ORDER BY o.id ASC LIMIT ?4",
+                    filter.replace("LOOKUP", "?3")
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![project, library, lookup, limit as i64], row_json)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+        }
+        Database::Postgres(url) => {
+            let sql = format!(
+                "{}\nSELECT row_to_json(r) FROM (SELECT {COLUMNS} FROM benedict_room_records o
+                WHERE o.project=:'project' AND o.library=:'library' AND {} ORDER BY o.id ASC
+                LIMIT :'count'::bigint) r;",
+                postgres_schema(),
+                filter.replace("LOOKUP", ":'lookup'")
+            );
+            postgres(&url, &sql, &params)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Who used what: one row per record after `after`, oldest first, without the words of questions and answers. `did` is
+/// search, read, save or the room's name; `sources` are the pages found, read or cited. Continue with `last`.
+fn activity(library: Option<&str>, after: i64, limit: usize) -> Result<Value, String> {
+    let project = project()?;
+    let (after_text, limit_text) = (after.to_string(), limit.to_string());
+    let one = library.unwrap_or("");
+    let columns = "id,at,agent,library,room,kind,query,source";
+    let filter = |p: &str, l: &str, a: &str, n: &str| {
+        format!("project={p} AND ({l}='' OR library={l}) AND id>{a} ORDER BY id LIMIT {n}")
+    };
+    let rows: Vec<Value> = match backend()? {
+        Database::Sqlite(path) if !path.exists() => Vec::new(),
+        Database::Sqlite(path) => {
+            let db = sqlite(&path, true)?;
+            let mut stmt = db
+                .prepare(&format!(
+                    "SELECT {columns} FROM benedict_room_records WHERE {}",
+                    filter("?1", "?2", "?3", "?4")
+                ))
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![project, one, after, limit as i64], |r| {
+                    let mut row = json!({"id": r.get::<_, i64>(0)?});
+                    for (i, name) in columns.split(',').enumerate().skip(1) {
+                        row[name] = json!(r.get::<_, String>(i)?);
+                    }
+                    Ok(row)
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        }
+        Database::Postgres(url) => {
+            let params = Fields::from([
+                ("project", project.as_str()),
+                ("library", one),
+                ("after", after_text.as_str()),
+                ("count", limit_text.as_str()),
+            ]);
+            let sql = format!(
+                "{}
+SELECT row_to_json(r) FROM (SELECT {columns} FROM benedict_room_records WHERE {}) r;",
+                postgres_schema(),
+                filter(":'project'", ":'library'", ":'after'::bigint", ":'count'::bigint")
+            );
+            postgres(&url, &sql, &params)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        }
+    };
+    let last = rows.last().and_then(|r| r["id"].as_i64()).unwrap_or(after);
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let text = |key: &str| r[key].as_str().unwrap_or("");
+            let did = match (text("room"), text("kind")) {
+                (_, "record") => "save",
+                ("reading", _) if text("query").is_empty() => "read",
+                ("reading", _) => "work",
+                (room, _) => room,
+            };
+            json!({"id":r["id"],"at":r["at"],"agent":r["agent"],"library":r["library"],"did":did,
+                "sources":sources(did, text("source"))})
+        })
+        .collect();
+    Ok(json!({"rows":rows,"last":last}))
+}
+
+/// The pages a record names: a search keeps its hits as a JSON list, a reading one page, a saved answer its references.
+fn sources(did: &str, source: &str) -> Vec<String> {
+    match did {
+        "search" => serde_json::from_str::<Vec<Value>>(source)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|hit| hit["path"].as_str().map(str::to_owned))
+            .collect(),
+        "read" => vec![source.to_owned()],
+        "save" => source.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn execute(cmd: &str, args: &[String]) -> Result<Value, String> {
     match cmd {
         "record" => {
@@ -688,7 +962,7 @@ fn execute(cmd: &str, args: &[String]) -> Result<Value, String> {
             )?;
             let value = |k| fields.get(k).copied().unwrap_or("");
             store(
-                fields.get("library").copied().unwrap_or("main"),
+                fields.get("library").copied().unwrap_or(&default_library()),
                 value("room"),
                 value("question"),
                 value("query"),
@@ -704,16 +978,27 @@ fn execute(cmd: &str, args: &[String]) -> Result<Value, String> {
                 return Err("supply exactly one record lookup".into());
             }
             recall(
-                fields.get("library").copied().unwrap_or("main"),
+                fields.get("library").copied().unwrap_or(&default_library()),
                 field,
                 lookup,
             )
         }
-        _ => Err("expected record or recall".into()),
+        "activity" => {
+            let fields = options(args, &["library", "after", "limit"])?;
+            let number = |key: &str, default: i64, least: i64| match fields.get(key) {
+                None => Ok(default),
+                Some(text) => (text.parse::<i64>().ok())
+                    .filter(|n| *n >= least)
+                    .ok_or_else(|| format!("--{key} must be a whole number of at least {least}")),
+            };
+            let limit = number("limit", 500, 1)?.min(5000) as usize;
+            activity(fields.get("library").copied(), number("after", 0, 0)?, limit)
+        }
+        _ => Err("expected record, recall or activity".into()),
     }
 }
 
 pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
-    println!("{}", execute(cmd, args)?);
+    crate::out::line(execute(cmd, args)?);
     Ok(())
 }

@@ -9,6 +9,22 @@ local data directory. Never substitute a production root while testing.
 
 Start with the [setup interview](docker-setup.md). In the activated project use `benedict search` to find documents, `benedict read shelf:river-field-note.md` to open the sample original, and `benedict file --id RECORD` to file an answered observation with its evidence. A librarian agent compares sources and records the synthesis with `benedict record --room librarian --question TITLE --answer SYNTHESIS --source REFERENCES`. Publish its encyclopedia page with `benedict file --id RECORD --as concept`. Use the same library for both commands. The maintenance command refreshes the index and reports retrieval checks. Without `--library`, `benedict search` also lists under `near` the top hits of each library the central library `reads`. Results list under `catalog` up to three catalog records whose title or summary matches the words, apart from the ranked `hits`: open them first when the question asks what something is. When records are kept, `asked` lists up to three answers saved earlier with `save` in the same library, apart from the ranked `hits` so they never take a place from the documents: first an answer to the same question (`same: true`; spacing and letter case do not count), then answers whose question or search words share at least two words with this one. Each shows the question, the first 300 characters of the answer, its sources and whether the librarian has filed it. Search answers from the search room; a library without an index fails with `run index or librarian`. `--web` adds the deployment's web step after the inside results ([portability](portability.md)). [External work and the courier](courier.md)
 
+## Which agent did what
+
+Give each agent its name in `LIBRARY_AGENT` (one line, up to 64 characters). Every record it leaves then carries that
+name, and `recall` shows it. A caller at the [gate](gate.md) is recorded under the name of its pass instead.
+
+```bash
+export LIBRARY_AGENT=mira
+benedict search refund
+benedict activity --after 0
+# {"rows":[{"id":1,"at":"…","agent":"mira","library":"main","did":"search","sources":["entities/refund.md"]}],"last":1}
+```
+
+`activity` is for a program that shows how a library is used. It lists rows oldest first, 500 at a time (`--limit`, at most
+5000); pass the `last` it returned as the next `--after`. Questions, search words and answers are not in it. The sources
+are page names, and a page name can itself tell something, so keep the list with the library's owner.
+
 ## Working without Docker
 
 The same commands run from the one-line installers or a build of `core/` ([README](../README.md)). The installers set
@@ -49,6 +65,72 @@ benedict work note WORK_ID "The policy says 14 days" entities/refund.md
 benedict room task --question "Does the synthetic answer match entities/refund.md?" --source entities/refund.md
 ```
 
+Material several agents read goes into a named task once; a request then names only the task and key:
+
+```bash
+benedict task add refund_261211 /path/policy.md --key policy --summary "refund policy"
+benedict task get refund_261211 policy --lines 1-40
+echo "14 days" | benedict task put refund_261211 answer_a
+echo "done, see answer_a" | benedict mail put refund_261211 --from helper-1
+benedict mail get refund_261211
+```
+
+A library can carry work of its own without it living in Benedict. `benedict NAME …` runs an add-on program
+`benedict-NAME` found beside `benedict` or on the PATH, with the same environment, and `benedict gate send KEY NAME …`
+sends it to a library that runs elsewhere, through that library's gate (docs/gate.md §6).
+
+
+An agent fills what a task leaves open: a number, a default, an approval step. Its tests come from the same thought, so
+they pass. List such conditions before building, each with the words that carry it:
+
+```bash
+benedict work condition WORK_ID "Returns are possible for 14 days" --quote "within 14 days" --source entities/refund.md
+benedict work condition WORK_ID "Opened boxes are not returned" --ask "May an opened box be returned?"
+benedict work show WORK_ID
+```
+
+- `--quote` alone: the words must be in the task as it was opened, so open the work with the user's own words.
+- `--source PATH`: the words must be in the page as this work read it. `--source RECORD_ID`: in a saved answer.
+- `--ask`: there are no such words. The reply lists `asked_before`, answers already given to a question like it. Keep the
+  user's answer with `benedict save`, then quote it with its record ID, or take the condition out with `--drop REASON`.
+- `work show` lists the conditions as `based`, `unbased`, `to_ask` and `dropped`; `open` counts the middle two.
+
+One rule per condition. Words that only name the subject do not say the rule: "a discount" does not say when it applies
+or how it is rounded. Build the parts that do not depend on an open condition, and wait with the rest.
+
+## A session's work
+
+Give a conversation one name in `LIBRARY_SESSION` (or `--session ID` on `search`, `read` and `work open`). Its first
+search or read opens a work record under the words it asked, and each later search and read of the session is noted on
+it. The next session then finds what this one looked for and read, without the agent keeping a list. A work the
+session opens itself with `work open` takes over from then on. Each reply names the work under `work`
+(`{"id":7,"opened":true}`) and the text output shows its line. The work stays in the central library, whichever
+library a page is read from. `read --work ID` keeps one read on a work whatever the session.
+
+A search also shows, apart from the ranked hits, what other sessions noted on their work and the librarian has not
+filed yet: judgments (`work note`) and courier runs (`work ran`) that share two words with the search (`worked`, text
+"Work notes not yet filed"). So the next session goes on from what others concluded before anything is filed.
+
+```bash
+export LIBRARY_SESSION=mira-4821 LIBRARY_TEXT=1
+benedict search refund          # ends with: ## Work — 7 (this session's work: …)
+benedict read --q "14 days" entities/refund.md
+benedict read --stdin /home/mira/shop/cart.rs < /home/mira/shop/cart.rs
+benedict work note 7 "The cart does not check the 14 days" /home/mira/shop/cart.rs
+```
+
+- `read --lines A-B` shows those lines with their numbers, `--q WORDS` the lines that hold one of the words with the
+  line before and after each, and `--toc` the contents: where each heading starts and how much stands under it.
+- `read --stdin ABSOLUTE_PATH` reads a file outside the library from standard input, such as code on the agent's
+  machine. It is recorded masked under that path, like a page that was read, and printed as it was given. A page of
+  the library is not accepted this way.
+- `LIBRARY_TEXT=1` makes text the output of `search` and `read`; `--json` asks for JSON again.
+- A `work`, `var`, `record`, `recall` or `room` command that names no `--library` means the registry's one central
+  library, as `search` and `read` do, and `main` when the registry has none.
+
+The library compares letters. Whether the quoted words support the condition is for its reader to judge, and a condition
+nobody lists is not seen.
+
 Give collaborators in the same library only the task ID; `benedict room --help` lists opening a task and replying to
 it. Meeting replies are task state, not proof that a human approved a change. Keep question, input, status and reply
 in the shared room instead of relying on private conversation memory.
@@ -66,6 +148,20 @@ benedict librarian --library main --golden examples/golden.jsonl --iterations 1
 the index (and the vectors when `LIBRARY_EMBED_URL` is set), evaluates, and journals actual outcomes. A missing golden
 file is a warning; cycle failures are failures. `--backup-dir` explicitly enables a local backup step and requires Git.
 
+### Versions and formats of one document
+
+Each cycle the librarian groups the shelf originals that are versions or formats of one document: a draft and its
+final, the HWP and the PDF printed from it. In one folder, two names are one document when they are the same once the
+version words are taken out (final, draft, v2, a date, a copy's "(1)", 최종, 초안, 수정본 and the like); only document
+formats join by name, so a program and its log stay apart. `LIBRARY_FAMILY_ID` names a document number pattern (for
+example `[A-Z]{2}\d{4}-\d{3}`): two names in one folder that carry the same number are one document whatever else they
+say. Originals whose read text is the same join in any folder. The representative is the newest original a person
+edits; a PDF, a picture or a web page is a copy and comes after it.
+
+A search shows a family once, at its representative, with `versions` and the `other_versions` it saw. Every
+original stays on the shelf and can still be read. `benedict families --library KEY` lists the families,
+representative first, for a file explorer that folds each family into one line.
+
 The native Rust librarian reads `golden/LIBRARY.jsonl` next to `library.json` when `--golden` and `LIBRARY_GOLDEN`
 are not given. `benedict file --id` adds one line there for each filed question with wiki sources. A missing file
 is reported as `not_configured` with a `hint` naming the file to put and its line form, and an unreadable line as
@@ -78,11 +174,39 @@ A catalog row ranks every word of the title and whole description and shows the 
 Each cycle also counts saved records not yet filed (`records.unfiled`) and removes shelf transcript days older than
 `LIBRARY_TRANSCRIPT_DAYS` (unset or `keep` removes nothing).
 
+Without Docker the room is the librarian: with `LIBRARY_CARE=1`, which the installers set, `benedict room serve` runs the
+same cycles beside its requests, and also follows a project folder (`benedict init --folder`): a document that is
+written, changed or deleted there is found without a command.
+
 While it waits, the librarian looks at the wiki folders every `LIBRARY_WATCH_SECONDS` (default 30, `0` turns it
 off). A page that another tool adds, removes or renames starts a cycle then, so a page written outside Benedict is
 found within about half a minute. A tool that writes a page and needs it found at once runs `benedict librarian
 --request` in the room; the librarian starts within a second. Such a cycle updates the index and vectors only and
 its row has `"trigger":"watch"` or `"trigger":"request"`; the full cycle runs on the schedule.
+
+The scheduled cycle also picks what goes into the filing. Agents keep finished answers with `benedict save`; only the
+librarian files them. With `LIBRARY_JUDGE_COMMAND` set, each saved answer not yet filed or judged goes to that command
+as JSON on standard input (`question`, `options` `file`/`keep`, `basis`, `reference`); the last line it prints is
+JSON with `choice` `file` or `keep`. A `file` is filed as `benedict file --id` would, and every choice is kept in
+the librarian room (`librarian/pick`), so an answer is judged once. Without the command the answers wait and the
+cycle row counts them. With `LIBRARY_AGENT_COMMAND` set, a reading-room workplace with no note during the last interval
+goes to that command (`work_id`, `question`, `notes`, `how`), which chooses who writes its finished answer with
+`benedict save`; it is handed over again only after new notes (`librarian/agent`). `LIBRARY_PICK_LIMIT` (default 20)
+and `LIBRARY_AGENT_LIMIT` (default 1) cap each cycle, `LIBRARY_PICK_BASIS` replaces what the judge weighs, and a
+command gets `LIBRARY_PICK_SECONDS` (default: the interval) to answer.
+With `LIBRARY_PICK_COURIER=1` and no command set, the librarian asks through the courier instead: it leaves one
+request in its room per question (`judge record ID` or `write work ID`, the input JSON in its answer), a host runs
+`courier handoff` for it, and a later cycle reads the delivered answer; a failed answer leaves a new request.
+The scheduled cycle also keeps the library's work list in its librarian room (`librarian/work-list`). Code finds a
+page whose `[[link]]` names no document by its path, file name or title (`broken_link`) and pages that share one title
+(`same_title`); with `LIBRARY_CHECK_COMMAND` set, that command reads `{"library", "wiki"}` on standard input and
+prints as its last line `{"items": [{"kind", "target", "detail"}]}`, every item it finds now. A new find opens an
+item, a find with other details is kept again, and an item no longer found is closed; an item the command reported
+closes only on an answer of the command. `benedict librarian --work-list` prints the open items, oldest first.
+Open items then go to be fixed: to `LIBRARY_WORK_COMMAND` as `{"task", "library", "wiki", "item", "how"}` on
+standard input, or with `LIBRARY_PICK_COURIER=1` as one `fix item ID` request for the courier. `LIBRARY_WORK_LIMIT`
+(default 1) caps each cycle. The next look checks the fix; an item still open is handed again after three intervals.
+`benedict librarian --work-round` runs only this step, without the index, vectors and evaluation of a full cycle.
 
 ```bash
 benedict evaluate --library main --golden examples/golden.jsonl

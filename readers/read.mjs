@@ -1,6 +1,6 @@
 // Reads the requested pages of a shelf original for `benedict read --pages`.
 // Usage: node read.mjs <original> <pages> <output.md>
-// Text comes from kordoc, with OCR for pages that have no text layer. Slides (PPTX) also get the
+// Text comes from kordoc, with OCR for pages that have no text layer (a PDF only when most of them have none). Slides (PPTX) also get the
 // text in their pictures: kordoc leaves pictures out of slide text, so each picture on a requested
 // slide is read with OCR and added under the slide's number. On failure the reason is written to
 // standard error as one JSON line and the exit status is 2.
@@ -40,6 +40,26 @@ function pageList(spec) {
     for (let n = a; n <= b; n++) out.push(n);
   }
   return out;
+}
+
+// A PDF is read from its text layer first. Reading its pages as pictures takes about ten times as long (a report's
+// first 20 pages: 4 s from the text layer, 36 s with OCR), so OCR runs only when most requested pages have no text.
+function needsOcr(result, pages) {
+  const warnings = (result.warnings || []).filter((w) => w.code === 'NEEDS_OCR');
+  // A PDF without text on any page gets one warning for the whole document.
+  if (warnings.some((w) => w.page == null)) return true;
+  const count = result.metadata?.pageCount ?? Infinity;
+  const asked = pageList(pages).filter((n) => n <= count);
+  const empty = new Set(
+    warnings.filter((w) => asked.includes(w.page)).map((w) => w.page),
+  );
+  return empty.size * 2 > Math.max(asked.length, 1);
+}
+
+async function parsePdf(bytes, pages) {
+  const first = await parse(bytes, { ocr: false, pages });
+  if (!first.success || !needsOcr(first, pages)) return first;
+  return parse(bytes, { ocr: true, pages });
 }
 
 async function slidePictures(bytes, pages) {
@@ -126,7 +146,9 @@ async function archive(path, pages) {
     } else if (['txt', 'md', 'csv'].includes(ext)) {
       text = entry.getData().toString('utf8');
     } else {
-      const r = await parse(entry.getData(), { ocr: true, pages: INNER_PAGES, ...(ext === 'pptx' ? { images: false } : {}) });
+      const r = ext === 'pdf'
+        ? await parsePdf(entry.getData(), INNER_PAGES)
+        : await parse(entry.getData(), { ocr: true, pages: INNER_PAGES, ...(ext === 'pptx' ? { images: false } : {}) });
       if (!r.success && r.code === 'MISSING_DEPENDENCY') fail(r.code, r.error);
       text = r.success ? (r.markdown || '').trim() : `(not read: ${r.code || 'FAILED'})`;
     }
@@ -150,7 +172,9 @@ const slides = input.toLowerCase().endsWith('.pptx');
 let result;
 try {
   // Slide pictures are read below; leaving them out of kordoc keeps large decks under its unzip limit.
-  result = await parse(bytes, { ocr: true, pages, ...(slides ? { images: false } : {}) });
+  result = input.toLowerCase().endsWith('.pdf')
+    ? await parsePdf(bytes, pages)
+    : await parse(bytes, { ocr: true, pages, ...(slides ? { images: false } : {}) });
 } catch (e) {
   fail('THROW', e);
 }

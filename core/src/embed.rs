@@ -18,6 +18,8 @@ const CONNECT: Duration = Duration::from_secs(2);
 pub(crate) const QUERY_WAIT: Duration = Duration::from_secs(2);
 /// The words that mark a request cut because the wait ran out while the server was still working.
 const CUT: &str = "no answer within";
+/// The words that mark a server this place cannot connect to.
+const UNREACHABLE: &str = "cannot connect";
 
 /// The embedding server's address, when semantic search is configured.
 pub(crate) fn url() -> Option<String> {
@@ -40,6 +42,13 @@ pub(crate) fn document_text(title: &str, part: &str) -> String {
     format!("title: {title} | text: {part}")
 }
 
+/// A text is data, never a model instruction: a page that quotes a control token such as `<|image|>` or
+/// `<start_of_turn>` would otherwise be read as one by the server, which then rejects the whole batch.
+/// A space after the opening bracket keeps the words and breaks the token.
+fn plain_words(text: &str) -> String {
+    text.replace("<|", "< |").replace("<start_of_", "< start_of_").replace("<end_of_", "< end_of_")
+}
+
 /// One unit-length vector for each text, in order.
 pub(crate) fn embed(url: &str, texts: &[String], wait: Duration) -> Result<Vec<Vec<f32>>> {
     let rest = url
@@ -57,10 +66,14 @@ pub(crate) fn embed(url: &str, texts: &[String], wait: Duration) -> Result<Vec<V
         }
         _ => format!("embedding server {host}: {e}"),
     };
-    let mut stream = TcpStream::connect_timeout(&address, wait.max(CONNECT)).map_err(io)?;
+    // A connection that does not open is a server that cannot be reached (down, or a firewall between), not one
+    // still working: it is not a cut, so the wait is not lengthened for it.
+    let mut stream = TcpStream::connect_timeout(&address, wait.max(CONNECT))
+        .map_err(|e| format!("embedding server {host}: {UNREACHABLE}: {e}"))?;
     stream.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(wait)).map_err(|e| e.to_string())?;
-    let body = json!({"input": texts}).to_string();
+    let plain: Vec<String> = texts.iter().map(|t| plain_words(t)).collect();
+    let body = json!({"input": plain}).to_string();
     let request = format!(
         "POST /v1/embeddings HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -108,6 +121,27 @@ pub(crate) fn embed(url: &str, texts: &[String], wait: Duration) -> Result<Vec<V
 /// Whether an error from `embed` means the wait ran out, rather than a server that is down or wrong.
 pub(crate) fn was_cut(error: &str) -> bool {
     error.contains(CUT)
+}
+
+/// Whether the embedding server can be reached from here: a connection within CONNECT, nothing embedded.
+pub(crate) fn reach(url: &str) -> Value {
+    let tried = (|| -> Result<()> {
+        let rest = url.strip_prefix("http://").ok_or("LIBRARY_EMBED_URL must start with http://")?;
+        let host = rest.split('/').next().unwrap_or(rest);
+        let address = host
+            .to_socket_addrs()
+            .map_err(|e| format!("embedding server {host}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("embedding server {host}: no address"))?;
+        TcpStream::connect_timeout(&address, CONNECT)
+            .map(drop)
+            .map_err(|e| format!("embedding server {host}: {UNREACHABLE}: {e}"))
+    })();
+    match tried {
+        Ok(()) => json!({"url":url,"reachable":true}),
+        Err(e) => json!({"url":url,"reachable":false,"error":e,
+            "note":format!("the room cannot reach the embedding server {url} ({e}); search goes by words until the path is open, for example a firewall rule for this library's network")}),
+    }
 }
 
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>> {
@@ -188,6 +222,19 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_cannot_be_reached_is_not_a_cut() {
+        // Nothing listens: the server is not slow, it is not there, and waiting longer will not help.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let e = embed(&format!("http://{address}"), &["a".into()], Duration::from_millis(300)).unwrap_err();
+        assert!(!was_cut(&e), "{e}");
+        // A network that drops the connection (a firewall) is not a cut either.
+        let e = embed("http://10.255.255.1:9", &["a".into()], Duration::from_millis(300)).unwrap_err();
+        assert!(!was_cut(&e), "{e}");
+    }
+
+    #[test]
     fn a_request_past_its_wait_is_reported_as_cut() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -209,4 +256,24 @@ mod tests {
         let v = vec![0.25f32, -1.5, 3.0];
         assert_eq!(from_bytes(&to_bytes(&v)), v);
     }
+    #[test]
+    fn control_token_text_is_sent_as_plain_words() {
+        // A page that quotes a model's control token (for example `<|image|>`) made the server reject the whole batch.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = vec![0; 8192];
+            let n = s.read(&mut buf).unwrap();
+            tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).unwrap();
+            let body = r#"{"data":[{"index":0,"embedding":[1,0]}]}"#;
+            s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+        });
+        embed(&format!("http://{address}"), &["사진 <|image|> 토큰과 <start_of_turn>".into()], QUERY_WAIT).unwrap();
+        let sent = rx.recv().unwrap();
+        assert!(!sent.contains("<|image|>"), "control token reached the server: {sent}");
+        assert!(sent.contains("image"), "the word itself was lost: {sent}");
+    }
+
 }

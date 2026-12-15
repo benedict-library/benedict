@@ -48,8 +48,6 @@ pub(crate) struct Index {
 const RRF_K: f64 = 3.0;
 /// Each ranking contributes this many candidates before fusion.
 const CANDIDATES: usize = 50;
-/// The lines a search shows from inside its hits.
-const LINES: usize = 5;
 /// The first hits that also show the lines of their part nearest the question in meaning, and how many of those
 /// lines each shows. Lines chosen by shared words miss an answer worded unlike the question: on a 16-question
 /// answer set over a 238-document library the answering document was in the top three for 10 questions, yet for 5 of
@@ -58,7 +56,7 @@ const MEANING_HITS: usize = 3;
 const MEANING_LINES: usize = 6;
 /// A document that a filed answer among the ranked names as a source scores at least this share of the answer's
 /// score, so the original an answer was made from ranks near the answer instead of out of sight. Simulated on the
-/// 33-question crew answer set over 21,010 documents: answers in the top three 30 without it, 30 with 0.5 and 0.6,
+/// 33-question answer set over 21,010 documents: answers in the top three 30 without it, 30 with 0.5 and 0.6,
 /// 32 with 0.7, 31 with 0.8 and 0.9, 28 with 1.0 (sources then push other hits down).
 const CITED: f64 = 0.7;
 
@@ -374,29 +372,44 @@ impl Index {
         (text, false)
     }
 
-    /// The document a filed answer's source names: its path, its shelf path, or its file name when only one
-    /// document has that name.
-    fn named(&self, source: &str) -> Option<u32> {
+    /// The document a filed answer's source names: its path, its shelf path, or its file name. When several
+    /// documents share the file name, the one the question's words score highest (`words`), then by path; none when
+    /// the words score none of them. Naming none of them dropped the source: in a large library 1,607 of 31,440
+    /// sources in filed answers were names several documents share, most of them a law kept in two folders, so the
+    /// law an answer was made from did not come up beside the answer.
+    fn named(&self, source: &str, words: &dyn Fn(u32) -> f64) -> Option<u32> {
         for path in [source.to_owned(), format!("shelf:{source}")] {
             if let Ok(at) = self.paths.binary_search(&path) {
                 return Some(at as u32);
             }
         }
-        match self.names.get(file_name(source)).map(Vec::as_slice) {
-            Some(&[doc]) => Some(doc),
-            _ => None,
+        let docs = self.names.get(file_name(source))?;
+        if let [doc] = docs.as_slice() {
+            return Some(*doc);
         }
+        docs.iter()
+            .map(|&doc| (words(doc), doc))
+            .filter(|&(score, _)| score > 0.0)
+            .min_by(|a, b| b.0.total_cmp(&a.0).then(self.paths[a.1 as usize].cmp(&self.paths[b.1 as usize])))
+            .map(|(_, doc)| doc)
     }
 
     /// The ranking with the sources of its filed answers: each document a filed answer names (`cited`) scores at
     /// least CITED times the answer's score. Also, for each document whose score that raised, the answer citing it.
     /// `cited` gives a filed answer's sources and the later answer that corrected it, when one did: a corrected
     /// answer keeps CORRECTED times its score, and the answer that corrects it scores at least what it scored.
+    /// `found` are the question's words, which choose among documents that share a named file name.
     fn cite(
         &self,
         ranked: Vec<(f64, u32)>,
+        found: &[Found<'_>],
         cited: &mut dyn FnMut(u32) -> (Vec<String>, Option<String>),
     ) -> (Vec<(f64, u32)>, HashMap<u32, u32>) {
+        let scores: std::cell::OnceCell<HashMap<u32, f64>> = std::cell::OnceCell::new();
+        let words = |doc: u32| {
+            let scores = scores.get_or_init(|| self.rank(found, usize::MAX).into_iter().map(|(s, d)| (d, s)).collect());
+            scores.get(&doc).copied().unwrap_or(0.0)
+        };
         let mut best: HashMap<u32, f64> = ranked.iter().map(|&(score, doc)| (doc, score)).collect();
         let mut by = HashMap::new();
         let mut lowered = Vec::new();
@@ -408,7 +421,7 @@ impl Index {
             let mut score = score;
             if let Some(correction) = correction {
                 lowered.push(answer);
-                if let Some(doc) = self.named(&correction).filter(|&doc| doc != answer) {
+                if let Some(doc) = self.named(&correction, &words).filter(|&doc| doc != answer) {
                     let now = best.entry(doc).or_insert(0.0);
                     if score > *now {
                         *now = score;
@@ -417,7 +430,7 @@ impl Index {
                 score *= CORRECTED;
             }
             for source in sources {
-                let Some(doc) = self.named(&source).filter(|&doc| doc != answer) else {
+                let Some(doc) = self.named(&source, &words).filter(|&doc| doc != answer) else {
                     continue;
                 };
                 let now = best.entry(doc).or_insert(0.0);
@@ -454,7 +467,7 @@ impl Index {
         if covered.is_empty() {
             return (self.rank(found, top), "lexical-bm25", json!({"status":"partial","documents":0}), Vec::new(), None);
         }
-        let status = if covered.len() == self.paths.len() { "ok" } else { "partial" };
+        let status = if crate::passage::covered(&self.paths, &covered) { "ok" } else { "partial" };
         let failed = |e: String| json!({"status":"failed","error":e,"documents":covered.len()});
         let question = match embed::embed(&url, &[embed::query_text(query)], embed::QUERY_WAIT) {
             Ok(mut v) => v.remove(0),
@@ -497,7 +510,7 @@ impl Index {
         let (ranked, engine, semantic, nearest, question) = self.ranked(query, &found, top.saturating_mul(3));
         // A filed answer brings the documents it was made from; their text is read once.
         let mut texts: HashMap<usize, (String, bool)> = HashMap::new();
-        let (ranked, cited_by) = self.cite(ranked, &mut |answer| {
+        let (ranked, cited_by) = self.cite(ranked, &found, &mut |answer| {
             let answer = answer as usize;
             let (text, changed) = self.original(reg, key, shelf.as_deref(), answer);
             let cited = sources(&self.paths[answer], &text);
@@ -509,6 +522,8 @@ impl Index {
         // Shelf originals among the hits that changed since the index.
         let mut stale: Vec<Value> = Vec::new();
         let mut families: HashMap<String, usize> = HashMap::new();
+        // The families the librarian grouped on the shelf, for originals without family front matter.
+        let shelf_families = crate::shelf_family::lookup(key);
         // The text of each hit, for the lines nearest the question.
         let mut kept: Vec<(usize, String)> = Vec::new();
         // One original shows its two nearest passages at most.
@@ -524,7 +539,12 @@ impl Index {
             }
             let (mut text, mut changed) =
                 texts.remove(&doc).unwrap_or_else(|| self.original(reg, key, shelf.as_deref(), doc));
-            let version = family(&text);
+            let version = family(&text).or_else(|| {
+                let path = &self.paths[doc];
+                let original = crate::passage::parse(path).map_or(path.as_str(), |(o, _, _)| o);
+                shelf_families.get(original).cloned()
+            })
+            .or_else(|| record_family(&text, &shelf_families));
             if let Some((latest, _)) = &version
                 && let Some(&at) = families.get(latest)
             {
@@ -593,15 +613,15 @@ impl Index {
         let texts: Vec<&str> = kept.iter().map(|(_, text)| text.as_str()).collect();
         let mut placed: BTreeSet<(String, usize)> = BTreeSet::new();
         let mut lines: Vec<Value> = Vec::new();
-        for (at, line) in crate::passage::lines(query, &texts, LINES * 2) {
+        for (at, line) in crate::passage::lines(query, &texts, crate::passage::shown_lines(top) * 2) {
             let path = &self.paths[kept[at].0];
             let (path, number) = match crate::passage::parse(path) {
                 Some((original, first, _)) if line > 2 => (original.to_owned(), first + line - 3),
                 Some(_) => continue,
                 None => (path.clone(), line),
             };
-            if lines.len() < LINES && placed.insert((path.clone(), number)) {
-                let shown: String = texts[at].lines().nth(line - 1).unwrap_or("").trim().chars().take(200).collect();
+            if lines.len() < crate::passage::shown_lines(top) && placed.insert((path.clone(), number)) {
+                let shown = crate::passage::shown(query, texts[at].lines().nth(line - 1).unwrap_or(""));
                 lines.push(json!({"path":path,"line":number,"text":shown}));
             }
         }
@@ -609,9 +629,9 @@ impl Index {
         // with one vector longer than a part carries an imported whole-document vector, which names no place.
         if let Some(question) = question.as_deref() {
             for (doc, text) in kept.iter().take(MEANING_HITS) {
-                if crate::passage::parse(&self.paths[*doc]).is_some() {
-                    continue;
-                }
+                // A passage's lines are its original's, after the two of its heading.
+                let passage = crate::passage::parse(&self.paths[*doc]).map(|(original, first, _)| (original, first));
+                let (path, first) = passage.unwrap_or((&self.paths[*doc], 3));
                 let parts: Vec<&Vec<f32>> =
                     self.vectors.iter().filter(|(d, _)| *d as usize == *doc).map(|(_, v)| v).collect();
                 if parts.is_empty() || (parts.len() == 1 && text.chars().count() > crate::vectors::PART) {
@@ -621,10 +641,10 @@ impl Index {
                 let best = (0..parts.len()).max_by(|&a, &b| similarity(parts[a]).total_cmp(&similarity(parts[b])));
                 let Some(best) = best else { continue };
                 for line in crate::passage::part_lines(text, crate::vectors::PART, best, MEANING_LINES) {
-                    let path = self.paths[*doc].clone();
-                    if placed.insert((path.clone(), line)) {
-                        let shown: String = text.lines().nth(line - 1).unwrap_or("").trim().chars().take(200).collect();
-                        lines.push(json!({"path":path,"line":line,"text":shown}));
+                    let heading = passage.is_some() && line <= 2;
+                    if !heading && placed.insert((path.to_owned(), line + first - 3)) {
+                        let shown = crate::passage::shown(query, text.lines().nth(line - 1).unwrap_or(""));
+                        lines.push(json!({"path":path,"line":line + first - 3,"text":shown}));
                     }
                 }
             }
@@ -1204,6 +1224,11 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// A bibliographic record names its original in `shelf:`; the families the librarian grouped know that original.
+fn record_family(text: &str, families: &HashMap<String, (String, u64)>) -> Option<(String, u64)> {
+    families.get(&front(text, "shelf")?).cloned()
+}
+
 fn family(text: &str) -> Option<(String, u64)> {
     let rest = text.strip_prefix("---\n")?;
     let head = &rest[..rest.find("\n---")?];
@@ -1290,15 +1315,36 @@ mod tests {
             assert_eq!(doc, 1, "only a filed answer is asked for its sources");
             (vec!["original.md".to_owned(), "twin.md".to_owned(), "not-in-the-library.md".to_owned()], None)
         };
-        let (ranked, by) = index.cite(ranked, &mut cited);
+        let (ranked, by) = index.cite(ranked, &[], &mut cited);
         let order: Vec<u32> = ranked.iter().map(|(_, doc)| *doc).collect();
         assert_eq!(order, [1, 2, 0], "the original follows the answer that names it");
         assert_eq!(by.get(&2), Some(&1));
         assert!(by.get(&0).is_none(), "a document no answer raised names no answer");
-        // A file name two documents share names neither.
-        assert_eq!(index.named("twin.md"), None);
-        assert_eq!(index.named("z/twin.md"), Some(4));
-        assert_eq!(index.named("research/talk/original.md"), Some(2));
+        // A file name two documents share names the one the question's words score highest, neither when they
+        // score none of them, and the first path when they score both alike.
+        let none = |_: u32| 0.0;
+        assert_eq!(index.named("twin.md", &none), None);
+        assert_eq!(index.named("twin.md", &|doc| if doc == 4 { 2.0 } else { 1.0 }), Some(4));
+        assert_eq!(index.named("twin.md", &|_| 1.0), Some(3));
+        assert_eq!(index.named("z/twin.md", &none), Some(4));
+        assert_eq!(index.named("research/talk/original.md", &none), Some(2));
+    }
+
+    #[test]
+    fn a_name_two_copies_share_raises_the_copy_the_question_words_score() {
+        let paths = ["entities/laws/rule.md", "laws/w/rule.md", "queries/answer.md"];
+        let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
+        let n = paths.len();
+        let parts = [vec![String::new(); n], vec![String::new(); n], vec![String::new(); n]];
+        let postings = BTreeMap::from([("meeting".to_owned(), vec![(1, 2), (2, 1)])]);
+        let index = Index::from_parts(IndexState::default(), paths, parts, vec![1; n], postings);
+        let words = BTreeSet::from(["meeting".to_owned()]);
+        let found = index.found(&words);
+        // The answer names the rule by its file name alone, which two copies share; only one holds the word.
+        let (ranked, by) = index.cite(vec![(0.5, 2)], &found, &mut |_| (vec!["rule.md".to_owned()], None));
+        let order: Vec<u32> = ranked.iter().map(|(_, doc)| *doc).collect();
+        assert_eq!(order, [2, 1], "the copy the question's words score follows the answer");
+        assert_eq!(by.get(&1), Some(&2));
     }
 
     #[test]
@@ -1325,7 +1371,7 @@ mod tests {
             assert_eq!(doc, 2);
             (vec!["source.md".to_owned()], Some("queries/new.md".to_owned()))
         };
-        let (ranked, by) = index.cite(ranked, &mut cited);
+        let (ranked, by) = index.cite(ranked, &[], &mut cited);
         assert_eq!(ranked[0], (0.5, 1), "the correction shows where the corrected answer was");
         assert_eq!(ranked[1], (0.25, 2), "the corrected answer stays, below it");
         assert_eq!(ranked[2].1, 0);
@@ -1361,5 +1407,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, ["x\"é😀", "None", "12"]);
+    }
+}
+
+#[cfg(test)]
+mod record_family_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_finds_the_family_of_its_original() {
+        let families = HashMap::from([("shelf:a/x.pdf".to_owned(), ("shelf:a/x.hwp".to_owned(), 2))]);
+        assert_eq!(record_family("---\nshelf: \"shelf:a/x.pdf\"\n---\nbody", &families), Some(("shelf:a/x.hwp".to_owned(), 2)));
+        assert_eq!(record_family("---\ntitle: x\n---\n", &families), None);
     }
 }

@@ -2,7 +2,9 @@
 
 A library runs in its own container. Agents that work in other containers (for example one container per
 person) cannot run `.benedict/library`, because that needs Docker on the host. The gate gives them a narrow
-entrance: **search and read only**, and only with a **pass** the library's owner issued. Results are masked and
+entrance: **search, read and the list of shelf families only**, and only with a **pass** the library's owner issued.
+`benedict families` through the gate gives the names of the shelf originals that are versions or formats of one
+document, so a file explorer in the agent's container can fold each family into one line. Results are masked and
 recorded exactly as on the command line. Other commands, `--config`, `--web` and unknown options are refused, and
 a request without a valid pass is refused before anything else is read.
 
@@ -30,7 +32,7 @@ seconds; `docker logs "$PROJECT-room-1"` says why.
 ## 2. Issue a pass to each caller
 
 Every caller shows a pass. Issue one per caller (an agent's container, a central library, a person), so you can take
-one back without touching the others:
+one back without touching the others, and the library's records name that caller (`benedict activity`):
 
 ```bash
 docker exec "$PROJECT-room-1" benedict gate pass add central     # Docker installation
@@ -109,3 +111,38 @@ own container and does not read the central library. When a gate does not answer
 (`LIBRARY_GATE_TIMEOUT`, whole seconds), `near` says so for that library and the central hits come back as usual.
 The central library's container must reach the address: put both on one network (step 3), or publish the gate's port on
 a host address that only the central library's host can reach.
+
+A record kept in the central library may cite an original of a library it reads: `benedict save --refs harbor:entities/ferry.md ...`
+reads that page through the gate before keeping the record, and a later reader opens it with `read --library harbor PATH`.
+Nothing is written in the library behind the gate.
+
+## 6. Commands the operator adds, and beings proven by an outside verifier
+
+The operator can open more commands at the gate, each answered by an add-on program `benedict-NAME` (docs/agent-usage.md):
+
+```bash
+LIBRARY_GATE_COMMANDS='notes=list,show'
+```
+
+`{"cmd":"notes","args":["list", …]}` then runs `benedict notes list …` as the caller (LIBRARY_AGENT), also while the
+gate is limited. Only the first words named pass, and no option does; another library sends one with
+`benedict gate send KEY notes list`.
+
+A gate can also let in a request that proves a being instead of showing a pass, when the operator names an outside
+verifier for it. The gate itself keeps no list of beings and checks no signature: it writes the request on the
+verifier's standard input and acts on one JSON answer.
+
+```bash
+LIBRARY_GATE_VERIFY_CMD='/path/to/your-verifier'
+```
+
+- A request carrying `"being"` or `"lease"` goes to the verifier. `{"caller": "being:NAME"}` lets it run as that
+  being (the records name the caller so); `{"caller": …, "lease": L}` also puts L beside the command's answer;
+  `{"error": E}` refuses it.
+- `{"cmd":"challenge"|"memory"|"alarm"|"who", …}` is the verifier's to answer: `{"reply": X}` goes back as it is.
+- Without a verifier the gate takes passes only. `benedict gate pass close` leaves only the verifier's way;
+  `benedict gate pass reopen` lets passes back for search, read and the commands the gate adds.
+
+A library that calls another library's gate can prove a being the same way: a signer the operator names
+(`LIBRARY_GATE_SIGN_CMD`) reads `{"library","cmd","args"}` on its standard input for each request and prints one JSON
+object of fields to add to it; with no signer, or an empty answer, the library shows its pass.

@@ -1,0 +1,8 @@
+{
+  "name": "benedict",
+  "description": "Work from your Benedict library: earlier answers arrive with each request, and a skill shows how to search, read and save.",
+  "homepage": "https://github.com/benedict-library/benedict",
+  "repository": "https://github.com/benedict-library/benedict",
+  "license": "MIT",
+  "skills": "./docs/skills/"
+}

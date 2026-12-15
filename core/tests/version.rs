@@ -28,6 +28,11 @@ fn every_crate_the_changelog_and_the_cli_name_one_version() {
         .find(|l| l.starts_with("## [") && !l.starts_with("## [Unreleased]"))
         .unwrap();
     assert!(newest.starts_with(&format!("## [{version}] - ")), "newest release in CHANGELOG.md: {newest}");
+    // The one-line installers fetch this release, so their options and the programs they install agree.
+    let sh = fs::read_to_string(repo.join("install.sh")).unwrap();
+    assert!(sh.lines().any(|l| l == format!("release={version}")), "install.sh release=");
+    let ps = fs::read_to_string(repo.join("install.ps1")).unwrap();
+    assert!(ps.lines().any(|l| l == format!("$Release = '{version}'")), "install.ps1 $Release");
     let out = Command::new(env!("CARGO_BIN_EXE_benedict")).arg("version").output().unwrap();
     assert!(out.status.success());
     let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

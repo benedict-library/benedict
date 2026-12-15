@@ -74,15 +74,20 @@ fn change_registry(cmd: &str, config: &Path, args: &mut Vec<String>) -> Result<V
     let key = option(args, "--key")?
         .or_else(|| (cmd == "init").then(|| "main".into()))
         .ok_or("add needs --key")?;
+    let folder = if cmd == "init" { option(args, "--folder")? } else { None };
+    let home = std::path::absolute(config).map_err(io)?;
+    let project = folder.map(|f| crate::shelf_git::project(&f, &home)).transpose()?;
     let name = option(args, "--name")?.unwrap_or_else(|| {
-        if cmd == "init" {
+        if let Some((_, name, _)) = &project {
+            name.clone()
+        } else if cmd == "init" {
             "Example library".into()
         } else {
             key.clone()
         }
     });
     let demo = cmd == "init" && args.as_slice() == ["--demo"];
-    if (!args.is_empty() && !demo) || !validate_key(&key) || name.trim().is_empty() {
+    if (!args.is_empty() && !demo) || (demo && project.is_some()) || !validate_key(&key) || name.trim().is_empty() {
         return Err("invalid library arguments, key or name".into());
     }
     let config = std::path::absolute(config).map_err(io)?;
@@ -103,6 +108,10 @@ fn change_registry(cmd: &str, config: &Path, args: &mut Vec<String>) -> Result<V
     no_link(&root)?;
     no_link(&config)?;
     let mut row = json!({"name":name.trim(),"wiki_root":directory});
+    // The project's documents are the library's shelf, which it only reads; what the library keeps goes to its wiki.
+    if let Some((_, _, shelf)) = &project {
+        row.as_object_mut().unwrap().extend(shelf.as_object().unwrap().clone());
+    }
     let mut reg = if cmd == "init" {
         if config.exists() || root.exists() {
             return Err("init needs an empty registry and wiki destination".into());
@@ -172,7 +181,9 @@ fn change_registry(cmd: &str, config: &Path, args: &mut Vec<String>) -> Result<V
         cmd == "init",
     )?;
     local::index(&config, &key)?;
-    Ok(if cmd == "init" {
+    Ok(if let Some((folder, _, shelf)) = project {
+        json!({"config":config,"library":key,"folder":folder,"documents":crate::shelf_git::count(&shelf, &folder)?})
+    } else if cmd == "init" {
         json!({"config":config,"library":key,"demo":demo})
     } else {
         json!({"config":config,"central":central,"library":key,"wiki_root":root,"created":true,
@@ -248,6 +259,7 @@ fn save(config: &Path, key: Option<&str>, args: &mut Vec<String>) -> Result<Valu
     let refs = option(args, "--refs")?.unwrap_or_default();
     let query = option(args, "--query")?.unwrap_or_default();
     let session = option(args, "--session")?.unwrap_or_default();
+    let file_now = take_flag(args, "--file");
     let turns = match option(args, "--turns")? {
         Some(text) => turns(&text)?,
         None => String::new(),
@@ -265,14 +277,25 @@ fn save(config: &Path, key: Option<&str>, args: &mut Vec<String>) -> Result<Valu
         return Err("save keeps a record in the room database; configure one with setup".into());
     }
     let key = local::selection(config, key)?.0;
-    local::verify_references(config, &key, &refs)?;
+    // The library's save rules (registry row save_block: name → pattern) hold for every saved answer.
+    let registry = local::Registry::open(config)?;
+    let hits = crate::web_fetch::rule_hits(registry.rows.get(&key).and_then(|row| row.get("save_block")), &format!("{question}\n{answer}\n{refs}"))?;
+    if !hits.is_empty() {
+        return Err(format!("save refused by the {key} library's save rules: {}", hits.join("|")));
+    }
+    let refs = local::resolve_references(config, &key, &refs)?;
     let extra = records::Extra {
         session: &session,
         turns: &turns,
         kind: "record",
     };
     let record = records::store_with(&key, "librarian", question, &query, answer, &refs, &extra)?;
-    Ok(json!({"saved":true,"library":key,"record_id":record["id"],"kind":"record"}))
+    let mut out = json!({"saved":true,"library":key,"record_id":record["id"],"kind":"record"});
+    // --file: a library whose librarian does not pick files the answer at once.
+    if file_now {
+        out["filed"] = crate::promote::run(config, Some(&key), &["--id".into(), record["id"].to_string()])?;
+    }
+    Ok(out)
 }
 
 /// Write or update the filing page for a question. `file --id` and archival
@@ -433,4 +456,11 @@ pub fn run(cmd: &str, config: &Path, key: Option<&str>, args: &[String]) -> Resu
         return save(config, key, &mut args).map(Some);
     }
     change_registry(cmd, config, &mut args).map(Some)
+}
+
+
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    let before = args.len();
+    args.retain(|a| a != name);
+    args.len() != before
 }
