@@ -144,6 +144,8 @@ rm -f "$home/.local/bin/courier"
 rm -rf "$home/.local/share/benedict"
 work=$home/river-app
 mkdir -p "$work/docs" "$work/src"
+# macOS: /tmp is /private/tmp, and the installer names the project as the system resolves it.
+work=$(cd "$work" && pwd -P)
 printf '# Storage\nWe chose SQLite over Redis because one file is enough.\n' > "$work/docs/storage.md"
 git -C "$work" init -q
 before=$(git -C "$work" status --porcelain)
@@ -155,8 +157,7 @@ for answer in "$home/no" "$home/nobody"; do
     sh "$here/install.sh" --uninstall >/dev/null
     rm -rf "$home/.local/share/benedict"
 done
-# macOS: /tmp is /private/tmp, and the installer names the folder as the system resolves it.
-case $said in *"--folder $work"*|*"--folder $(cd "$work" && pwd -P)"*) ;; *) fail "nothing says how the project comes in later: $said" ;; esac
+case $said in *"--folder $work"*) ;; *) fail "nothing says how the project comes in later: $said" ;; esac
 stand_in
 said=$(cd "$work/src" && BENEDICT_SEMANTIC=on BENEDICT_TERMINAL=$home/yes sh "$here/install.sh" --archive "$archive") || fail "install inside a project: $said"
 case $said in *"the model your agent uses"*) ;; *) fail "nothing says where lines of the project go: $said" ;; esac
