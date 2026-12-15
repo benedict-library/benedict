@@ -225,7 +225,7 @@ mod ipc {
         }
         let listener = Listener::bind("127.0.0.1:0").map_err(err)?;
         let addr = listener.local_addr().map_err(err)?;
-        let token = random() + &random();
+        let token = random() + random().as_str();
         crate::files::atomic(path, format!("{MARK} {addr} {token}\n").as_bytes(), true)?;
         Ok((listener, token))
     }
