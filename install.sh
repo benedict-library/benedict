@@ -98,8 +98,10 @@ agreed() {
     case $answer in ''|[Yy]*) return 0 ;; *) return 1 ;; esac
 }
 # The agents' programs read standard input, which is this script under "curl | sh", so they get an empty one.
+# Codex lists one marketplace with -m; without it, it also reaches the remote marketplaces and can wait for minutes.
 has_plugin() {
-    "$1" plugin list </dev/null 2>/dev/null | grep 'benedict@benedict' | grep -qv 'not installed'
+    case $1 in codex) only="-m benedict" ;; *) only= ;; esac
+    "$1" plugin list $only </dev/null 2>/dev/null | grep 'benedict@benedict' | grep -qv 'not installed'
 }
 # add_plugin PROGRAM ITS_INSTALL_WORD NAME: a plugin that is already there, also a disabled one, stays as it is.
 add_plugin() {
