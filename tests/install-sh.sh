@@ -16,7 +16,8 @@ release=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/core/Cargo.toml" | head -n
 export HOME="$home" SHELL=/bin/zsh
 # A runner may point XDG folders at its own home; the installer must write under the new one.
 unset XDG_CONFIG_HOME XDG_DATA_HOME
-# Like the real ones, the stand-ins read standard input, which is the installer itself under "curl | sh".
+# Like the real ones, the stand-ins read standard input, which is the installer itself under "curl | sh". Codex lists
+# one marketplace with -m; without it, it reaches the remote marketplaces too and can wait for minutes.
 mkdir -p "$home/programs"
 for p in claude codex; do
     cat > "$home/programs/$p" <<'STANDIN'
@@ -25,7 +26,7 @@ cat >/dev/null
 me=$(basename "$0")
 echo "$*" >> "$HOME/$me.asked"
 case "$*" in
-    "plugin list") if [ -e "$HOME/$me.has" ]; then echo "benedict@benedict  installed, enabled"; else echo "benedict@benedict  not installed"; fi ;;
+    "plugin list"|"plugin list -m benedict") if [ -e "$HOME/$me.has" ]; then echo "benedict@benedict  installed, enabled"; else echo "benedict@benedict  not installed"; fi ;;
     "plugin install benedict@benedict"|"plugin add benedict@benedict") touch "$HOME/$me.has" ;;
     "plugin uninstall benedict@benedict"|"plugin remove benedict@benedict") rm -f "$HOME/$me.has" ;;
 esac
@@ -106,6 +107,7 @@ case $said in *"is ready in"*) ;; *) fail "a program read the rest of the instal
 grep -qx 'plugin marketplace add benedict-library/benedict' "$home/claude.asked" || fail "Claude Code did not get the marketplace"
 [ -e "$home/claude.has" ] && [ -e "$home/codex.has" ] || fail "the plugin was not installed: $said"
 case $said in *"/hooks"*) ;; *) fail "nothing says that Codex runs the hook after a review: $said" ;; esac
+! grep -qx 'plugin list' "$home/codex.asked" || fail "Codex was asked for the plugins of every marketplace, which can wait for minutes"
 : > "$home/claude.asked"
 sh "$here/install.sh" --archive "$archive" >/dev/null
 ! grep -q 'add\|install' "$home/claude.asked" || fail "a second install changed a plugin that is there"
