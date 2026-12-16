@@ -5,6 +5,10 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `install.md` leads an installing agent to the one-line installer with the project's own folder (`--folder`), and keeps the Docker steps for when the user asks for Docker, the librarian's schedule, PostgreSQL or a separate shelf. It asked for Docker and jq first and offered only the example, an empty library or a wiki, so an agent stopped at the Docker check or set up a library without the project's documents. README's "Ask an agent" now sits with the one-line install.
+
 ## [0.5.0] - 2026-12-15
 
 What a session did and decided waits for the next one, records name the agent that left them, a library keeps its own shelf in order and can live in PostgreSQL, search by meaning comes with the installer, and a library can grow by add-on programs while its gate hands callers to an outside verifier.

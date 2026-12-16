@@ -30,6 +30,7 @@ benedict read PATH         # read the original the search names
 ```
 
 - **Your project is the library:** the installer asks first; then its `.md` and `.txt` documents are found from the first search on, without what git ignores. The folder is only read. The room follows what you write there; `--folder DIR` (Windows: `$env:BENEDICT_FOLDER`) takes another folder.
+- **Ask an agent:** "install Benedict for this project" follows [install.md](install.md): this one-line install, and Docker only when you ask for it.
 - **Claude Code · Codex:** on Linux and macOS the installer adds a plugin that begins a conversation with the library and brings its earlier answers and the sentences nearest each request; they go with the request to the model your agent uses (Codex asks you to trust it in `/hooks`). Leave it out with `--no-hooks`. [Hooks](docs/hooks.md)
 - **Search by words and by meaning:** the installer also sets up a small embedding server on your computer (340 MB once, 0.5 to 0.7 GB of memory while the room runs), so a question finds a document that says it in other words or another language. Words work at once; meaning follows in the background. Leave it out with `--semantic off` (Windows: `$env:BENEDICT_SEMANTIC='off'` first). [Embedding](docs/embedding.md)
 - **No documents yet:** try the example library. Linux · macOS end the line with `sh -s -- --start example`; Windows runs `$env:BENEDICT_START='example'` first.
@@ -95,6 +96,5 @@ bin/install-project --start example ~/projects/notes
 - **Try it:** open an agent session in that folder and ask, "Find the return window with its source, and leave it so the next session can continue."
 - **Choices** are shown in the summary (`--memory`, `--database`, `--shelf`, `--autostart`, `--librarian`, `--semantic`). [Embedding choices](docs/embedding.md) · [Installation guide](docs/docker-setup.md)
 - **Upgrade:** `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"`, then `bin/install-project ~/projects/notes`.
-- **Ask an agent:** "install Benedict for this project" follows [install.md](install.md).
 
 [Runtime and storage](docs/portability.md) · [Room commands](docs/agent-usage.md) · [Verification](docs/verification.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

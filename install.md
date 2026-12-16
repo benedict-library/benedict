@@ -2,13 +2,41 @@
 
 This file is for the agent that installs Benedict for a user. Read it to the end before running any installation command.
 
-OBJECTIVE: Install a Benedict library into the user's project folder while asking the user as little as possible: one question about where to start, one about where the originals live when the user brings their own wiki, one about the database only when PostgreSQL already runs there, one about embeddings only when you find some that already exist, and another only if the installer finds something the user must decide.
+OBJECTIVE: Make the user's project folder a Benedict library, so that a question about the project finds its earlier decisions, while asking the user as little as possible. Use the one-line installer: it needs no Docker, no jq and no administrator rights. Use the Docker installation only when the user asks for it, or for what only it gives: the librarian's daily schedule, a PostgreSQL database, and a wiki whose originals sit on a separate shelf.
 
 DONE WHEN:
 
-- The installer prints `Benedict is ready in PROJECT` and its summary.
-- `PROJECT/.benedict/library room ping` prints `"ready":true`.
-- You have shown the user the summary, including how to change a choice.
+- The installer prints `Benedict VERSION is ready` (one line) or `Benedict is ready in PROJECT` (Docker) and its summary.
+- `benedict room ping` (Docker: `PROJECT/.benedict/library room ping`) prints `"ready":true`.
+- You have shown the user what the installer reported, including how to change a choice.
+
+## Install without Docker
+
+1. Ask one question and wait for the answer: **“이 프로젝트 폴더의 문서로 도서관을 세울까요?”** Say that its `.md` and `.txt` documents are only read and stay on this computer, and that the lines that fit a request go with it to the model the agent uses. Recommend yes. When the user says no or the folder has no documents, offer the bundled example (`--start example`) or an empty library (`--start empty`).
+2. Run the installer in the project folder and pass the answer. The installer asks the same question in a terminal; you have none, so without `--folder` the documents stay out.
+
+   Linux · macOS:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh -s -- --folder "$PWD"
+   ```
+
+   Windows (PowerShell, no WSL):
+
+   ```powershell
+   $env:BENEDICT_FOLDER = (Get-Location).Path
+   irm https://raw.githubusercontent.com/benedict-library/benedict/main/install.ps1 | iex
+   ```
+
+   For the example, pass `--start example` instead of `--folder` (Windows: `$env:BENEDICT_START='example'` instead of `BENEDICT_FOLDER`). Pass another option only if the user asked for it; the [README](README.md) lists them.
+3. Do what its last lines say. Load the settings it names in your shell (`. ~/.config/benedict/env`). When it says the account has no systemd of its own (a container, WSL without systemd), start the room yourself in the background: `benedict room serve`.
+4. Run `benedict room ping`, then `benedict search WORDS` with words of a decision the project made, and show the user what the installer reported.
+
+Do not check Docker or jq for this installation.
+
+## Install with Docker
+
+Follow the steps from here on only for the Docker installation. They need a Benedict checkout, Docker and jq.
 
 ## TODO
 
@@ -136,4 +164,4 @@ Do not rebuild or restart the containers with `docker compose` yourself: that ca
 
 ## EXECUTE NOW
 
-Start with step 1. For an installed library that the user wants updated, go to “Upgrading an installed library” instead.
+Start with “Install without Docker”. Go to step 1 of “Install with Docker” only when the user asks for Docker, the librarian's schedule, PostgreSQL, or a wiki whose originals sit on a separate shelf. For a library installed with Docker that the user wants updated, go to “Upgrading an installed library” instead.
