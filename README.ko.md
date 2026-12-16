@@ -30,6 +30,7 @@ benedict read 경로         # 검색이 알려 준 원문 읽기
 ```
 
 - **내 프로젝트가 곧 도서관:** 설치기가 먼저 묻고, 그러라고 하면 그 폴더의 `.md`·`.txt` 글이 첫 검색부터 나옵니다. 깃이 무시하는 파일은 빠지고, 폴더는 읽기만 합니다. 글을 고치면 방이 따라가고, 다른 폴더로 하려면 `--folder 폴더`(윈도우는 `$env:BENEDICT_FOLDER`)를 씁니다.
+- **에이전트에게 맡기기:** "이 프로젝트에 베네딕트를 설치해 줘"라고 하면 [install.md](install.md)를 따릅니다. 이 한 줄 설치로 하고, 도커 설치는 원할 때만 씁니다.
 - **클로드 코드·코덱스:** 리눅스·맥에서는 설치기가 플러그인을 넣어 대화 첫머리에 도서관이, 질문마다 앞선 답과 가까운 문장이 함께 옵니다. 이 글은 질문과 같이 에이전트를 돌리는 회사(앤트로픽·오픈에이아이)의 서버로 갑니다(코덱스는 `/hooks`에서 승인해야 돕니다). 빼려면 `--no-hooks`. [훅 안내](docs/hooks.md)
 - **낱말 검색과 임베딩 검색:** 설치기가 내 컴퓨터 안에 작은 임베딩 서버도 둡니다(한 번 340MB 내려받고, 방이 도는 동안 메모리 0.5~0.7GB). 다른 말이나 다른 언어로 쓴 글도 찾습니다. 낱말 검색은 바로 되고 임베딩 검색은 뒤에서 차츰 채워집니다. 빼려면 `--semantic off`(윈도우는 먼저 `$env:BENEDICT_SEMANTIC='off'`). [임베딩 안내](docs/embedding.ko.md)
 - **아직 글이 없다면 예제 도서관:** 리눅스·맥은 줄 끝을 `sh -s -- --start example`로, 윈도우는 먼저 `$env:BENEDICT_START='example'`을 실행합니다.
@@ -95,6 +96,5 @@ bin/install-project --start example ~/projects/notes
 - **써 보기:** 그 폴더에서 에이전트 세션을 열고 "반품 기한이 며칠인지 근거와 함께 찾아 주고, 다음 세션이 이어서 할 수 있게 남겨 줘."라고 부탁합니다.
 - **고른 값:** 마지막 요약에 보여 줍니다(`--memory`, `--database`, `--shelf`, `--autostart`, `--librarian`, `--semantic`). [임베딩 고르기](docs/embedding.ko.md) · [설치 안내](docs/docker-setup.md)
 - **새 버전으로:** `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"` 뒤 `bin/install-project ~/projects/notes`를 다시 실행합니다.
-- **에이전트에게 맡기기:** "이 프로젝트에 베네딕트를 설치해 줘"라고 하면 [install.md](install.md)를 따릅니다.
 
 [설치 환경과 저장소](docs/portability.md) · [실별 명령](docs/agent-usage.md) · [검증 방법](docs/verification.md) · [보안](SECURITY.md) · [기여](CONTRIBUTING.md) · [MIT 라이선스](LICENSE)
