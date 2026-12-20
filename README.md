@@ -60,6 +60,12 @@ benedict read PATH         # read the original the search names
 
 ![Score per question with and without the library, sorted by the gap.](docs/ab-by-question.en.svg)
 
+**Earlier decisions in real work (0.5.20).** We took 62 decisions the lead of a working team had made in earlier sessions. In each one the lead had turned down the agent's recommendation, and a wrong guess would have been costly. A new agent got the same situation and options and picked what the lead would choose: once with the library, once without it (no library, no session logs). A third run was handed the recorded decision, to check that every case could be answered. Claude Opus 5.5, one run per case.
+
+- **Correct:** 54 of 62 (87%) with the library, 21 of 62 (34%) without.
+- **Split cases:** in 35 cases only one side was right, and 34 of them were the library side (sign test, p ≈ 1×10⁻⁹).
+- **Check:** 62 of 62 when the decision was handed over.
+
 ## Library structure
 
 ![Library structure. Four rooms use shelf originals and record work in memory and a database. The librarian curates the wiki. The courier carries external tasks and returns their results.](docs/architecture.en.svg)
