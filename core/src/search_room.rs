@@ -358,7 +358,7 @@ impl Index {
 
     /// A document's text now, and whether it is a shelf original that changed since the index or cannot be read.
     /// A wiki page shows its current text.
-    fn original(&self, reg: &Registry, key: &str, shelf: Option<&Path>, doc: usize) -> (String, bool) {
+    fn original(&self, reg: &Registry, key: &str, shelf: Option<&crate::shelf::Shelf>, doc: usize) -> (String, bool) {
         let path = &self.paths[doc];
         if let (Some(root), Some(name)) = (shelf, path.strip_prefix("shelf:")) {
             let text = crate::shelf_text::text(root, key, name).unwrap_or_default();
@@ -458,6 +458,7 @@ impl Index {
         query: &str,
         found: &[Found<'_>],
         top: usize,
+        given: Option<&crate::embed::Given>,
     ) -> (Vec<(f64, u32)>, &'static str, Value, Vec<u32>, Option<Vec<f32>>) {
         use crate::embed;
         let Some(url) = embed::url() else {
@@ -469,9 +470,15 @@ impl Index {
         }
         let status = if crate::passage::covered(&self.paths, &covered) { "ok" } else { "partial" };
         let failed = |e: String| json!({"status":"failed","error":e,"documents":covered.len()});
-        let question = match embed::embed(&url, &[embed::query_text(query)], embed::QUERY_WAIT) {
-            Ok(mut v) => v.remove(0),
-            Err(e) => return (self.rank(found, top), "lexical-bm25", failed(e), Vec::new(), None),
+        // A vector the central search made with this library's model is the question's vector here too;
+        // one from another model, or of another length, is not, and the question is embedded here.
+        let dimensions = self.vectors[0].1.len();
+        let question = match given.filter(|(model, v)| *model == embed::model() && v.len() == dimensions) {
+            Some((_, v)) => v.clone(),
+            None => match embed::embed(&url, &[embed::query_text(query)], embed::QUERY_WAIT) {
+                Ok(mut v) => v.remove(0),
+                Err(e) => return (self.rank(found, top), "lexical-bm25", failed(e), Vec::new(), None),
+            },
         };
         if question.len() != self.vectors[0].1.len() {
             let failed = failed("query and document vectors differ in length".into());
@@ -503,16 +510,17 @@ impl Index {
         words: &BTreeSet<String>,
         top: usize,
         vector: bool,
+        given: Option<&crate::embed::Given>,
     ) -> Result<Value> {
         let found = self.found(words);
-        let shelf = reg.shelf_root(key)?;
+        let shelf = reg.shelf(key)?;
         // Extra candidates, because the versions of one document fold into one hit.
-        let (ranked, engine, semantic, nearest, question) = self.ranked(query, &found, top.saturating_mul(3));
+        let (ranked, engine, semantic, nearest, question) = self.ranked(query, &found, top.saturating_mul(3), given);
         // A filed answer brings the documents it was made from; their text is read once.
         let mut texts: HashMap<usize, (String, bool)> = HashMap::new();
         let (ranked, cited_by) = self.cite(ranked, &found, &mut |answer| {
             let answer = answer as usize;
-            let (text, changed) = self.original(reg, key, shelf.as_deref(), answer);
+            let (text, changed) = self.original(reg, key, shelf.as_ref(), answer);
             let cited = sources(&self.paths[answer], &text);
             let correction = front(&text, "corrected_by");
             texts.insert(answer, (text, changed));
@@ -538,7 +546,7 @@ impl Index {
                 *shown += 1;
             }
             let (mut text, mut changed) =
-                texts.remove(&doc).unwrap_or_else(|| self.original(reg, key, shelf.as_deref(), doc));
+                texts.remove(&doc).unwrap_or_else(|| self.original(reg, key, shelf.as_ref(), doc));
             let version = family(&text).or_else(|| {
                 let path = &self.paths[doc];
                 let original = crate::passage::parse(path).map_or(path.as_str(), |(o, _, _)| o);
@@ -567,7 +575,7 @@ impl Index {
                 {
                     others.push(json!(self.paths[doc]));
                     doc = at;
-                    (text, changed) = self.original(reg, key, shelf.as_deref(), doc);
+                    (text, changed) = self.original(reg, key, shelf.as_ref(), doc);
                     hit["path"] = json!(self.paths[doc]);
                     hit["title"] = json!(self.titles[doc]);
                 }
@@ -614,6 +622,10 @@ impl Index {
         let mut placed: BTreeSet<(String, usize)> = BTreeSet::new();
         let mut lines: Vec<Value> = Vec::new();
         for (at, line) in crate::passage::lines(query, &texts, crate::passage::shown_lines(top) * 2) {
+            // A page's front matter (title, tags) repeats what the hit line already shows: the body is the place.
+            if line <= front_matter_end(texts[at]) {
+                continue;
+            }
             let path = &self.paths[kept[at].0];
             let (path, number) = match crate::passage::parse(path) {
                 Some((original, first, _)) if line > 2 => (original.to_owned(), first + line - 3),
@@ -641,7 +653,7 @@ impl Index {
                 let best = (0..parts.len()).max_by(|&a, &b| similarity(parts[a]).total_cmp(&similarity(parts[b])));
                 let Some(best) = best else { continue };
                 for line in crate::passage::part_lines(text, crate::vectors::PART, best, MEANING_LINES) {
-                    let heading = passage.is_some() && line <= 2;
+                    let heading = (passage.is_some() && line <= 2) || line <= front_matter_end(text);
                     if !heading && placed.insert((path.to_owned(), line + first - 3)) {
                         let shown = crate::passage::shown(query, text.lines().nth(line - 1).unwrap_or(""));
                         lines.push(json!({"path":path,"line":line + first - 3,"text":shown}));
@@ -834,7 +846,15 @@ impl SearchRoom {
         keys
     }
 
-    pub(crate) fn search(&mut self, config: &Path, key: &str, query: &str, top: usize, vector: bool) -> Result<Value> {
+    pub(crate) fn search(
+        &mut self,
+        config: &Path,
+        key: &str,
+        query: &str,
+        top: usize,
+        vector: bool,
+        given: Option<&crate::embed::Given>,
+    ) -> Result<Value> {
         let reg = Registry::open(config)?;
         if !reg.simple()? {
             return Err("registry requires the policy-aware search".into());
@@ -885,7 +905,7 @@ impl SearchRoom {
         if !matching(&index.state) {
             return Err(MISMATCH.into());
         }
-        index.search(&reg, key, query, &words, top, vector)
+        index.search(&reg, key, query, &words, top, vector, given)
     }
 }
 
@@ -1420,4 +1440,13 @@ mod record_family_tests {
         assert_eq!(record_family("---\nshelf: \"shelf:a/x.pdf\"\n---\nbody", &families), Some(("shelf:a/x.hwp".to_owned(), 2)));
         assert_eq!(record_family("---\ntitle: x\n---\n", &families), None);
     }
+}
+
+/// The last line of a page's front matter (the block between a first line `---` and the next `---`), 0 without one.
+fn front_matter_end(text: &str) -> usize {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return 0;
+    }
+    lines.position(|l| l.trim_end() == "---").map_or(0, |at| at + 2)
 }

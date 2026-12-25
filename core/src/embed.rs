@@ -20,6 +20,8 @@ pub(crate) const QUERY_WAIT: Duration = Duration::from_secs(2);
 const CUT: &str = "no answer within";
 /// The words that mark a server this place cannot connect to.
 const UNREACHABLE: &str = "cannot connect";
+/// The words before the status of a server that answered without vectors.
+const REFUSED: &str = "HTTP";
 
 /// The embedding server's address, when semantic search is configured.
 pub(crate) fn url() -> Option<String> {
@@ -32,6 +34,31 @@ pub(crate) fn model() -> String {
         .ok()
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "embeddinggemma-2".into())
+}
+
+/// A question's vector and the model that made it, handed from a central search to the libraries it reads.
+pub(crate) type Given = (String, Vec<f32>);
+
+/// The question's vector as one gate argument: the model's name, a colon, and the little-endian bytes in hex.
+pub(crate) fn carry(model: &str, vector: &[f32]) -> String {
+    let hex: String = vector.iter().flat_map(|x| x.to_le_bytes()).map(|b| format!("{b:02x}")).collect();
+    format!("{model}:{hex}")
+}
+
+/// What `carry` wrote, read back.
+pub(crate) fn carried(text: &str) -> Result<Given> {
+    let bad = || format!("--vector takes MODEL:HEX (the question's vector as little-endian f32 bytes)");
+    let (model, hex) = text.rsplit_once(':').ok_or_else(bad)?;
+    if model.is_empty() || hex.is_empty() || hex.len() % 8 != 0 {
+        return Err(bad());
+    }
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok()))
+        .collect::<Option<_>>()
+        .ok_or_else(bad)?;
+    let vector = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    Ok((model.to_owned(), vector))
 }
 
 pub(crate) fn query_text(query: &str) -> String {
@@ -51,6 +78,22 @@ fn plain_words(text: &str) -> String {
 
 /// One unit-length vector for each text, in order.
 pub(crate) fn embed(url: &str, texts: &[String], wait: Duration) -> Result<Vec<Vec<f32>>> {
+    request(url, &texts.iter().map(|t| json!(plain_words(t))).collect::<Vec<_>>(), wait)
+}
+
+/// One vector of a picture and its text together, for a model that reads both: the input is
+/// `{"text": "... <|image|>", "image": BASE64}`, the picture standing at the token.
+pub(crate) fn embed_picture(url: &str, text: &str, picture: &[u8], wait: Duration) -> Result<Vec<Vec<f32>>> {
+    let text = format!("{}\n<|image|>", plain_words(text));
+    request(url, &[json!({"text": text, "image": crate::picture::base64(picture)})], wait)
+}
+
+/// Whether an error is the server's answer that it does not take this input, not one of a server that is down or slow.
+pub(crate) fn refused(error: &str) -> bool {
+    error.contains(REFUSED)
+}
+
+fn request(url: &str, inputs: &[Value], wait: Duration) -> Result<Vec<Vec<f32>>> {
     let rest = url
         .strip_prefix("http://")
         .ok_or("LIBRARY_EMBED_URL must start with http://")?;
@@ -72,8 +115,7 @@ pub(crate) fn embed(url: &str, texts: &[String], wait: Duration) -> Result<Vec<V
         .map_err(|e| format!("embedding server {host}: {UNREACHABLE}: {e}"))?;
     stream.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(wait)).map_err(|e| e.to_string())?;
-    let plain: Vec<String> = texts.iter().map(|t| plain_words(t)).collect();
-    let body = json!({"input": plain}).to_string();
+    let body = json!({"input": inputs}).to_string();
     let request = format!(
         "POST /v1/embeddings HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -93,14 +135,14 @@ pub(crate) fn embed(url: &str, texts: &[String], wait: Duration) -> Result<Vec<V
     }
     if status != "200" {
         let text: String = String::from_utf8_lossy(&payload).chars().take(200).collect();
-        return Err(format!("embedding server {host}: HTTP {status}: {text}"));
+        return Err(format!("embedding server {host}: {REFUSED} {status}: {text}"));
     }
     let value: Value = serde_json::from_slice(&payload).map_err(|e| format!("embedding server: {e}"))?;
     let data = value["data"].as_array().ok_or("embedding server: no data")?;
-    if data.len() != texts.len() {
-        return Err(format!("embedding server: {} vectors for {} texts", data.len(), texts.len()));
+    if data.len() != inputs.len() {
+        return Err(format!("embedding server: {} vectors for {} texts", data.len(), inputs.len()));
     }
-    let mut vectors = vec![Vec::new(); texts.len()];
+    let mut vectors = vec![Vec::new(); inputs.len()];
     for (i, item) in data.iter().enumerate() {
         let at = item["index"].as_u64().map_or(i, |v| v as usize);
         let vector = item["embedding"]

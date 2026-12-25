@@ -1,5 +1,5 @@
-// A question of several words may come as separate arguments (#171), and a record may cite an original of a
-// library this one reads, through that library's gate (#172).
+// A question of several words may come as separate arguments, and a record may cite an original of a
+// library this one reads, through that library's gate.
 mod common;
 use serde_json::{Value, json};
 use std::{
@@ -77,7 +77,9 @@ fn words_given_apart_are_one_question() {
     assert_eq!(apart["hits"][0]["path"], "entities/refund.md", "{apart}");
     assert_eq!(apart["hits"], together["hits"]);
     // The library it reads is asked the same question.
-    assert_eq!(asked.lock().unwrap()[0], json!({"cmd":"search","args":["--top","3","refunds within"]}));
+    // A passless row first asks the gate for a challenge; this stand-in gives none, so the request goes as it is.
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().find(|r| r["cmd"] != "nonce"), Some(&json!({"cmd":"search","args":["--top","3","refunds within"]})));
     // Options may come between the words, and the text form takes them too.
     let text = out(data, &["search", "--text", "refunds", "--top", "2", "within"]);
     assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
@@ -95,7 +97,8 @@ fn a_record_cites_an_original_of_a_library_it_reads() {
     let _room = common::Room::start(|| cmd(data));
     let saved = run(data, &["save", "When does the ferry leave?", "At dawn.", "--refs", "harbor:entities/ferry.md"]);
     assert_eq!(saved["saved"], true, "{saved}");
-    assert_eq!(asked.lock().unwrap()[0], json!({"cmd":"read","args":["entities/ferry.md"]}));
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.iter().find(|r| r["cmd"] != "nonce"), Some(&json!({"cmd":"read","args":["entities/ferry.md"]})));
     // Its own pages may carry its own key too.
     let own = format!("{key}:entities/refund.md");
     run(data, &["save", "How long for a refund?", "14 days.", "--refs", &own]);

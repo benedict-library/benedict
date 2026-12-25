@@ -61,7 +61,7 @@ fn search_lists_earlier_answers_beside_the_hits() {
     assert_eq!(other["asked"], serde_json::json!([]));
 }
 
-/// #188: an answer kept only as a record is found with its number, answer and source; once the librarian files it, the
+/// An answer kept only as a record is found with its number, answer and source; once the librarian files it, the
 /// filed page answers and the record is not listed a second time.
 #[test]
 fn an_unfiled_answer_shows_its_answer_and_a_filed_one_is_not_listed_twice() {

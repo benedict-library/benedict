@@ -78,6 +78,10 @@ fn long_output_is_cut_and_kept_in_full() {
     assert!(out.contains("lines hidden (lines 21-4960 of "));
     let full = out.split(" of ").nth(1).unwrap().split(')').next().unwrap();
     assert_eq!(std::fs::read_to_string(full).unwrap().lines().count(), 5000);
+    // --show all prints every line for this run.
+    let (code, out, _) = run(&st, &[], &["--why", "x", "--show", "all", "--", "seq 1 5000"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\n2500\n") && !out.contains("lines hidden"), "{}", &out[..200]);
 }
 
 #[test]
@@ -211,4 +215,95 @@ fn a_run_is_kept_on_the_work_through_the_library_entry() {
     std::fs::remove_file(&seen).unwrap();
     let (_, out, _) = run(&st, &[], &["--why", "x", "--", "echo ok"]);
     assert!(!seen.exists() && !out.contains("work"), "{out}");
+}
+
+/// Before the run the courier asks the library for earlier runs like this one (reason and command) and shows them
+/// with the way to open their work; the agent chooses. A search past the limit is skipped and the run goes on.
+#[cfg(unix)]
+#[test]
+fn earlier_runs_are_shown_before_the_run_and_a_slow_search_is_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let st = fresh("recall");
+    std::fs::create_dir_all(&st).unwrap();
+    let entry = st.join("library");
+    let script = |body: &str| {
+        std::fs::write(&entry, format!("#!/bin/sh\nif [ \"$1\" = search ]; then {body}; fi\necho '{{\"work\":{{\"id\":42}}}}'\n")).unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let e = entry.to_str().unwrap();
+    script(r#"printf '%s\n' '{"worked":[{"work":7,"question":"disk check","agent":"harbor-claude","at":"2026-12-20T10:00:00Z","answer":"ran (exit 0): df -h\nwhy: disk check","source":"/runs/a.txt"},{"work":8,"question":"note","answer":"a judgment, not a run"}]}'; exit 0"#);
+    let (code, out, err) = run(&st, &[("COURIER_LIBRARY", e)], &["--why", "disk check", "--", "echo ran"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("ran"), "{out}");
+    assert!(err.contains("earlier run") && err.contains("work 7") && err.contains("df -h") && err.contains(&format!("{e} work show 7")), "{err}");
+    assert!(!err.contains("work 8"), "a note that is not a run is not shown: {err}");
+
+    script("sleep 5");
+    let t = std::time::Instant::now();
+    let (code, out, err) = run(&st, &[("COURIER_LIBRARY", e), ("COURIER_RECALL_SECONDS", "1")], &["--why", "disk check", "--", "echo ran"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("ran") && err.contains("earlier runs skipped"), "{out} {err}");
+    assert!(t.elapsed().as_secs() < 4, "the slow search held the run");
+
+    // A search that went by words only (its search by meaning failed) ends with 1 and still prints what it found,
+    // the earlier runs among it.
+    script(r#"printf '%s\n' '{"semantic":{"status":"failed"},"worked":[{"work":9,"question":"disk check","agent":"pier-claude","at":"2026-12-21T05:00:00Z","answer":"ran (exit 0): du -sh"}]}'; exit 1"#);
+    let (code, _, err) = run(&st, &[("COURIER_LIBRARY", e)], &["--why", "disk check", "--", "echo ran"]);
+    assert_eq!(code, 0);
+    assert!(err.contains("earlier run") && err.contains("work 9") && err.contains("du -sh"), "{err}");
+}
+
+#[test]
+fn standard_input_reaches_the_command() {
+    // A remote write such as `courier --why w -- 'ssh host "cat > f"' < local` ended as an empty file.
+    use std::io::Write;
+    let st = fresh("stdin");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_courier"));
+    c.args(["--why", "pipe", "--", "cat"])
+        .env("COURIER_HOME", &st)
+        .env("XDG_CONFIG_HOME", st.join("config"))
+        .env_remove("COURIER_DENY")
+        .env_remove("COURIER_SANDBOX")
+        .env_remove("COURIER_LIBRARY")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"carried through\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("carried through\n"), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn help_names_every_option() {
+    let st = fresh("help");
+    let (_, help, _) = run(&st, &[], &["--help"]);
+    for option in ["--why", "--timeout", "--show"] {
+        assert!(help.contains(option), "{help}");
+    }
+}
+
+/// A shell has already put the variable's value into the command: the value reaches neither the ledger, nor the output
+/// file, nor the library (the search before the run and the record after it), and the run itself is unchanged.
+#[cfg(unix)]
+#[test]
+fn a_secret_value_is_not_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    const HEX: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567";
+    let st = fresh("secret");
+    std::fs::create_dir_all(&st).unwrap();
+    let (entry, heard) = (st.join("library"), st.join("heard"));
+    std::fs::write(&entry, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\necho '{{\"work\":{{\"id\":7}}}}'\n", heard.display())).unwrap();
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The value starts just before the 300 characters the ledger keeps: a cut value would no longer be known as one.
+    let pad = "x".repeat(255);
+    let cmd = format!("echo {pad} 'Authorization: token {HEX}'; exit 3");
+    let (code, out, _) = run(&st, &[("COURIER_LIBRARY", entry.to_str().unwrap())], &["--why", &format!("try TOKEN={HEX}"), "--", &cmd]);
+    assert_eq!(code, 3);
+    assert!(out.contains(&format!("Authorization: token {HEX}")), "the agent sees the output as it is");
+    let mut kept = std::fs::read_to_string(st.join("ledger.jsonl")).unwrap() + &std::fs::read_to_string(&heard).unwrap();
+    for f in std::fs::read_dir(st.join("runs")).unwrap().flatten() {
+        kept += &std::fs::read_to_string(f.path()).unwrap();
+    }
+    assert!(kept.contains("search") && kept.contains("ran"), "both library calls were made: {kept}");
+    assert!(!kept.contains(&HEX[..8]), "a secret value was kept: {kept}");
 }

@@ -145,3 +145,35 @@ fn through_the_courier_the_librarian_asks_once_and_files_on_the_answer() {
     let row = run();
     assert_eq!(row["steps"]["pick"]["judge"]["filed"].to_string(), format!("[{id}]"), "{row}");
 }
+
+#[test]
+fn a_failed_judgement_is_kept_and_the_next_round_judges_another_answer_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    assert!(benedict(base).args(["init", "--demo"]).output().unwrap().status.success());
+    let save = |question: &str| {
+        let out = benedict(base).args(["save", question, "A finished answer."]).output().unwrap();
+        last_json(&out)["record_id"].clone()
+    };
+    let first = save("First question");
+    let second = save("Second question");
+    let run = || {
+        let out = benedict(base)
+            .env("LIBRARY_JUDGE_COMMAND", "exit 3")
+            .env("LIBRARY_PICK_LIMIT", "1")
+            .args(["librarian", "--iterations", "1"])
+            .output()
+            .unwrap();
+        last_json(&out)["steps"]["pick"]["judge"].clone()
+    };
+    assert_eq!(run()["failed"][0]["id"], first);
+    // The answer that failed waits behind one not yet tried.
+    assert_eq!(run()["failed"][0]["id"], second);
+    // Each is tried again, up to three times, then left for the operator and named in the round's output.
+    for _ in 0..4 {
+        run();
+    }
+    let last = run();
+    assert_eq!(last["failed"], json!([]), "{last}");
+    assert_eq!(last["given_up"], json!([first, second]), "{last}");
+}

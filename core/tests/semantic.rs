@@ -37,16 +37,41 @@ fn embedder() -> String {
                 .iter()
                 .enumerate()
                 .map(|(i, text)| {
-                    let text = text.as_str().unwrap().to_lowercase();
+                    // A picture comes as {"text", "image"}; the test's pictures say in their bytes what they show.
+                    let picture = text["image"].as_str().map(bytes_of).unwrap_or_default();
+                    if picture.windows(6).any(|w| w == b"broken") {
+                        return Value::Null;
+                    }
+                    let picture = String::from_utf8_lossy(&picture).to_string();
+                    let text = format!("{} {picture}", text["text"].as_str().or(text.as_str()).unwrap()).to_lowercase();
                     let animal = ["zebra", "horse", "stripes"].iter().any(|w| text.contains(w));
                     json!({"index": i, "embedding": if animal { [1.0, 0.0, 0.1] } else { [0.0, 1.0, 0.1] }})
                 })
                 .collect();
-            let reply = json!({"data": data}).to_string();
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+            let (status, reply) = if data.iter().any(Value::is_null) {
+                ("400 Bad Request", json!({"error": "cannot identify image file"}).to_string())
+            } else {
+                ("200 OK", json!({"data": data}).to_string())
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
         }
     });
     url
+}
+
+/// The bytes a base64 text stands for.
+fn bytes_of(text: &str) -> Vec<u8> {
+    let digit = |c: u8| b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|d| *d == c);
+    let (mut out, mut held, mut bits) = (Vec::new(), 0u32, 0);
+    for d in text.bytes().filter_map(digit) {
+        held = held << 6 | d as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    out
 }
 
 /// An address where nothing listens.
@@ -374,4 +399,70 @@ fn the_cycles_after_their_rest_embed_the_rest() {
         assert!(began.elapsed().as_secs() < 30, "every document has a vector a few rests later: {}", embedded(&library));
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
+}
+
+#[test]
+fn a_picture_on_the_shelf_is_found_by_what_it_shows_and_other_media_by_name() {
+    let url = embedder();
+    let library = Library::new();
+    let shelf = library.path().join("photos");
+    fs::create_dir_all(shelf.join("trip")).unwrap();
+    let png = |shows: &str| [b"\x89PNG\r\n\x1a\n\0".as_slice(), shows.as_bytes()].concat();
+    fs::write(shelf.join("trip/IMG_1.png"), png("zebra")).unwrap();
+    fs::write(shelf.join("trip/IMG_2.png"), png("parcel")).unwrap();
+    // A personal paper is kept by its name: its picture never leaves the shelf.
+    fs::write(shelf.join("trip/passport.png"), png("zebra")).unwrap();
+    // A picture the server cannot open, and one in a format it is not sent, are found by name.
+    fs::write(shelf.join("trip/IMG_3.png"), png("broken")).unwrap();
+    fs::write(shelf.join("trip/IMG_4.heic"), b"\0\0\0\x18ftypheic zebra").unwrap();
+    fs::write(shelf.join("trip/river-crossing.mp4"), b"\0\0\0\x18ftypmp42 zebra").unwrap();
+    fs::write(
+        library.path().join("library.json"),
+        json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","central":true,"shelf_root":"photos"}}}).to_string(),
+    )
+    .unwrap();
+    let cycle = |convert: Option<&str>| {
+        let mut cmd = library.cmd(Some(&url), "fake-1");
+        cmd.args(["librarian", "--iterations", "1", "--interval", "1"])
+            .env("LIBRARY_SHELF_PICTURES", "png,heic")
+            .env("LIBRARY_SHELF_NAMES", "mp4")
+            .env("LIBRARY_SHELF_PRIVATE", "passport");
+        if let Some(convert) = convert {
+            cmd.env("LIBRARY_PICTURE_CMD", convert);
+        }
+        let rows = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        serde_json::from_str::<Value>(rows.lines().last().unwrap()).unwrap()
+    };
+    let row = cycle(None);
+    let step = &row["steps"]["shelf_text"];
+    assert_eq!((&step["pictures"], &step["names"], &step["private"], &step["left"]), (&json!(4), &json!(1), &json!(1), &json!(0)), "{row}");
+    let vectors = &row["steps"]["vectors"];
+    assert_eq!((&vectors["status"], &vectors["pictures"], &vectors["pictures_by_name"]), (&json!("ok"), &json!(2), &json!(2)), "{row}");
+    let first = |place: &str| {
+        let db = rusqlite::Connection::open(library.path().join("library.sqlite3")).unwrap();
+        let bytes: Vec<u8> = db
+            .query_row("SELECT vec FROM benedict_vectors WHERE path=?1", [place], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("{place}: {e}"));
+        f32::from_le_bytes(bytes[..4].try_into().unwrap())
+    };
+    assert!(first("shelf:trip/IMG_1.png") > 0.9, "its vector is of the picture");
+    for other in ["trip/IMG_2.png", "trip/passport.png", "trip/IMG_3.png", "trip/IMG_4.heic", "trip/river-crossing.mp4"] {
+        assert!(first(&format!("shelf:{other}")) < 0.1, "{other}");
+    }
+    // Nothing is read or embedded again while the shelf stays as it is.
+    let again = cycle(None);
+    assert_eq!((&again["steps"]["shelf_text"]["pictures"], &again["steps"]["vectors"]["documents"]), (&json!(0), &json!(0)), "{again}");
+    {
+        let _room = common::Room::start(|| library.cmd(Some(&url), "fake-1"));
+        let found = json_of(&library.run(Some(&url), &["search", "horse"]));
+        assert!(paths(&found)[..2].contains(&"shelf:trip/IMG_1.png"), "{found}");
+        let named = json_of(&library.run(Some(&url), &["search", "river crossing"]));
+        assert_eq!(paths(&named)[0], "shelf:trip/river-crossing.mp4", "{named}");
+    }
+    // Another picture under the same name is embedded again; a command turns a format into one the server opens.
+    fs::write(shelf.join("trip/IMG_2.png"), png("a zebra now")).unwrap();
+    fs::write(shelf.join("trip/IMG_5.heic"), b"\0\0\0\x18ftypheic zebra").unwrap();
+    let row = cycle(Some(r#"convert() { { printf '\211PNG\r\n\032\n'; cat "$1"; } > "$2"; }; convert"#));
+    assert_eq!(row["steps"]["vectors"]["pictures"], 2, "{row}");
+    assert!(first("shelf:trip/IMG_2.png") > 0.9 && first("shelf:trip/IMG_5.heic") > 0.9, "{row}");
 }

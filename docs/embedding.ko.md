@@ -121,6 +121,14 @@ bin/install-project --embed-url http://ADDRESS:18080 --embed-model embeddinggemm
 
 해시가 지금 파일과 같은 벡터만 남고, 길이 1로 맞춰 그 페이지의 벡터로 둡니다. 사서는 남은 페이지와 나중에 바뀌는 페이지만 임베딩하므로 같은 페이지를 두 번 임베딩하지 않습니다. 명령은 읽은 줄 수·남긴 수와 건너뛴 이유(`not_indexed`, `changed`, `already`, `invalid`)를 보여 줍니다. 모델 이름이 도서관과 다른 벡터는 받지 않고, 차원 수가 다른 벡터가 나오면 아무것도 남기지 않고 멈춥니다. 자세한 숫자는 [영어판](embedding.md#another-model-and-vectors-you-already-have)에 있습니다.
 
+## 사진
+
+`LIBRARY_SHELF_PICTURES`를 두면 사서가 서가의 사진도 임베딩합니다. 글과 사진을 한 공간의 벡터로 읽는 모델(EmbeddingGemma 2 전체 모델 등)을 띄운 서버가 필요하고, 위의 GGUF 파일은 글만 읽습니다. 사진 한 장의 입력은 글 대신 `{"text": "…\n<|image|>", "image": "BASE64"}`입니다.
+
+JPEG·PNG·GIF·BMP·WebP는 20MB까지 그대로 보내며, 확장자가 아니라 내용으로 가립니다. 다른 형식과 더 큰 파일은 `LIBRARY_PICTURE_CMD`가 바꿉니다. 마지막 두 인자가 원본 파일과 새로 쓸 파일이고, 상한은 `LIBRARY_PICTURE_TIMEOUT`초(기본 120)입니다. 맥에서 쓰는 예는 [영어판](embedding.md#pictures)에 있습니다.
+
+바꾸지 못했거나 서버가 받지 않은 사진은 이름과 폴더로 만든 벡터를 갖습니다. `vectors` 단계가 `pictures`와 `pictures_by_name`으로 두 수를 보여 줍니다.
+
 ## 실패할 때
 
 임베딩 검색은 도서관을 멈추지 않습니다. 서버가 답하지 않으면 검색은 낱말 결과를 돌려주며 `semantic.status`에 `failed`와 이유을 적고 종료 코드 1로 끝납니다. 사서의 `vectors` 단계도 `failed`를 보고하고 다음 주기에 다시 합니다. 느린 서버는 그 서버의 기록만큼 기다립니다([portability.md](portability.md)의 `benedict_embed_pace`).

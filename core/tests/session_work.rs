@@ -60,7 +60,10 @@ fn refused(data: &Path, args: &[&str]) -> String {
 /// The command's result with `given` on its standard input.
 fn fed(mut command: Command, given: &str) -> Output {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(given.as_bytes()).unwrap();
+    // A command that refuses before it reads its input closes the pipe first; its refusal is the answer looked at.
+    if let Err(e) = child.stdin.take().unwrap().write_all(given.as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -188,6 +191,11 @@ fn a_file_outside_the_library_is_read_from_standard_input() {
     let out = fed(benedict(data, &["read", "--stdin", "entities/garden.md"]), "made up");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("absolute"), "{}", String::from_utf8_lossy(&out.stderr));
+    // Nothing on standard input is refused: an empty read would be kept as if the file had been read (0 lines, the hash
+    // of nothing), and a pipe that failed upstream would pass unnoticed.
+    let empty = fed(benedict(data, &["read", "--stdin", "/home/a/coding-principles.md"]), "");
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("nothing on standard input"), "{}", String::from_utf8_lossy(&empty.stderr));
     // Lines are chosen in it as in a page.
     let shown = fed(benedict(data, &["read", "--stdin", "--lines", "2", "/home/a/cart.rs"]), "fn total() {}\n// free over 50\n");
     assert_eq!(String::from_utf8(shown.stdout).unwrap().lines().nth(1), Some("2: // free over 50"));
@@ -292,4 +300,46 @@ fn a_search_finds_what_other_sessions_noted_on_their_work() {
     // The text output names them apart from the ranked hits.
     let shown = text(data, &["search", "--text", "--session", "s3", "compost turning"]);
     assert!(shown.contains("## Work notes not yet filed") && shown.contains("twice a month"), "{shown}");
+}
+
+/// A session that opens another session's work to read it is kept: activity shows which session opened which work,
+/// and a note or a read on a named work keeps the session that wrote it, so the share of works a later session went on
+/// from is counted from the library's records alone.
+#[cfg(unix)]
+#[test]
+fn a_session_that_opens_a_work_is_kept_in_activity_with_its_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    library(data);
+    let _room = common::Room::start(|| benedict(data, &[]));
+    let id = ok(data, &["work", "open", "--session", "s1", "Plan the compost", "start"])["work_id"].as_i64().unwrap();
+    let work = id.to_string();
+    let before = ok(data, &["activity"])["last"].to_string();
+
+    // s2 opens the work s1 left, notes a judgment on it and reads a page for it.
+    let shown = result(benedict(data, &["work", "show", &work]).env("LIBRARY_SESSION", "s2").output().unwrap());
+    assert_eq!(shown["initial"]["id"], id, "{shown}");
+    result(benedict(data, &["work", "note", &work, "Turn the beds twice a month"]).env("LIBRARY_SESSION", "s2").output().unwrap());
+    ok(data, &["read", "--session", "s2", "--work", &work, "entities/garden.md"]);
+
+    let rows = ok(data, &["activity", "--after", &before])["rows"].clone();
+    let brief: Vec<Value> = rows.as_array().unwrap().iter().map(|r| json!([r["did"], r["session"], r["sources"]])).collect();
+    assert_eq!(
+        brief,
+        [
+            json!(["show", "s2", [work]]),
+            json!(["work", "s2", []]),
+            json!(["read", "s2", ["entities/garden.md"]]),
+            json!(["work", "s2", []])
+        ],
+        "{rows}"
+    );
+
+    // Opening the work is not one of its notes, and a work show without a session is kept without one.
+    assert!(notes(data, id).iter().all(|(answer, _)| !answer.starts_with("show")), "{:?}", notes(data, id));
+    let after = ok(data, &["activity", "--after", &before])["last"].to_string();
+    ok(data, &["work", "show", &work]);
+    let rows = ok(data, &["activity", "--after", &after])["rows"].clone();
+    assert_eq!(rows[0]["did"], "show", "{rows}");
+    assert_eq!(rows[0]["session"], "", "{rows}");
 }

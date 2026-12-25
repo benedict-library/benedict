@@ -80,7 +80,7 @@ fn context(event: &Value) -> Result<Option<String>, String> {
 /// text that gets one vector.
 fn earlier(registry: &local::Registry, key: &str, request: &str) -> Result<Value, String> {
     let query: String = request.chars().take(vectors::PART).collect();
-    let mut found = local::search_in(registry, key, &query, BROUGHT, local::near_wait()?, false)?;
+    let mut found = local::search_in(registry, key, &query, BROUGHT, local::near_wait()?, false, None)?;
     if records::enabled() {
         // One more than is shown tells whether others were left out.
         found["asked"] = Value::Array(records::asked(key, request, &query, ANSWERS + 1)?);

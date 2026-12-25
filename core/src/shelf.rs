@@ -4,11 +4,77 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 use sys::{Kind, directory, entries, original, stat, subdir};
 
 type Result<T> = std::result::Result<T, String>;
+
+/// A library's shelf: one folder (`shelf_root`), or several named folders (`shelves`) each seen at `<name>/...` as a
+/// Docker installation sees its mounts at `/shelf/<name>`. Named folders need no mount, so an installation without
+/// Docker keeps several shelves too.
+const NAMED: &str = "shelves";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shelf {
+    Folder(PathBuf),
+    Named(Vec<(String, PathBuf)>),
+}
+
+impl Shelf {
+    /// Each folder with the path prefix its originals carry: "" for one folder, "<name>/" for a named one.
+    fn folders(&self) -> Vec<(String, &Path)> {
+        match self {
+            Shelf::Folder(root) => vec![(String::new(), root.as_path())],
+            Shelf::Named(named) => named.iter().map(|(n, p)| (format!("{n}/"), p.as_path())).collect(),
+        }
+    }
+
+    /// The folder holding `name` and the name inside it.
+    fn find<'a>(&self, name: &'a str) -> Result<(&Path, &'a str)> {
+        match self {
+            Shelf::Folder(root) => Ok((root, name)),
+            Shelf::Named(named) => {
+                let (first, rest) = name.split_once('/').ok_or("invalid shelf path")?;
+                let first = compose_hangul(first);
+                named
+                    .iter()
+                    .find(|(n, _)| *n == first)
+                    .map(|(_, p)| (p.as_path(), rest))
+                    .ok_or_else(|| format!("no shelf named {first}"))
+            }
+        }
+    }
+
+    /// The folder a path inside the shelf names: the one folder joined with it, or the named folder it starts with.
+    pub fn folder(&self, name: &str) -> Option<PathBuf> {
+        match self {
+            Shelf::Folder(root) => Some(root.join(name)),
+            Shelf::Named(named) => {
+                let (first, rest) = name.split_once('/').unwrap_or((name, ""));
+                named.iter().find(|(n, _)| n == first).map(|(_, p)| if rest.is_empty() { p.clone() } else { p.join(rest) })
+            }
+        }
+    }
+
+    /// The one folder, when the shelf is one folder (a git project's shelf is).
+    pub fn root(&self) -> Option<&Path> {
+        match self {
+            Shelf::Folder(root) => Some(root),
+            Shelf::Named(_) => None,
+        }
+    }
+
+    /// The shelf as text: an index version records it, and a changed shelf rebuilds the index.
+    pub fn text(&self) -> Result<String> {
+        let utf8 = |p: &Path| p.to_str().map(str::to_owned).ok_or("shelf path is not UTF-8".to_string());
+        match self {
+            Shelf::Folder(root) => utf8(root),
+            // A folder's path holds no line break, so the first line tells the two apart.
+            Shelf::Named(named) => named.iter().try_fold(NAMED.to_owned(), |text, (n, p)| Ok(format!("{text}\n{n}={}", utf8(p)?))),
+        }
+    }
+}
 
 /// Unix: every step opens relative to the directory already open, without following a symlink.
 #[cfg(unix)]
@@ -261,7 +327,7 @@ pub fn convert_within(bytes: &[u8], name: &str, pages: &str, wait: Option<std::t
 
 /// Run a reader; with a wait, stop it when it has not answered in time, so one original that hangs
 /// does not hold the caller.
-fn run_reader(command: &mut std::process::Command, wait: Option<std::time::Duration>) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+pub(crate) fn run_reader(command: &mut std::process::Command, wait: Option<std::time::Duration>) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     use std::io::{Read, Seek};
     let mut err = tempfile::tempfile().map_err(|e| e.to_string())?;
     let mut child = command
@@ -396,14 +462,15 @@ fn locate(root: &Path, name: &str) -> Result<File> {
     Err("empty shelf path".into())
 }
 
-pub fn read(root: &Path, name: &str) -> Result<(String, String)> {
-    match open_original(root, name)? {
+pub fn read(shelf: &Shelf, name: &str) -> Result<(String, String)> {
+    match open_original(shelf, name)? {
         Original::Text(text, hash) => Ok((text, hash)),
         Original::Binary(..) => Err("read requires a text shelf original".into()),
     }
 }
 
-pub fn open_original(root: &Path, name: &str) -> Result<Original> {
+pub fn open_original(shelf: &Shelf, name: &str) -> Result<Original> {
+    let (root, name) = shelf.find(name)?;
     let mut bytes = Vec::new();
     locate(root, name)?
         .read_to_end(&mut bytes)
@@ -417,9 +484,11 @@ pub fn open_original(root: &Path, name: &str) -> Result<Original> {
 }
 
 /// Hand each text original to `visit` as ("shelf:<path>", text), one at a time.
-pub fn each(root: &Path, visit: &mut dyn FnMut(String, String) -> Result<()>) -> Result<()> {
+pub fn each(shelf: &Shelf, visit: &mut dyn FnMut(String, String) -> Result<()>) -> Result<()> {
     let mut skipped = Skipped::default();
-    walk(&directory(root)?, "", visit, &mut skipped)?;
+    for (prefix, root) in shelf.folders() {
+        walk(&directory(root)?, &prefix, visit, &mut skipped)?;
+    }
     skipped.report();
     Ok(())
 }
@@ -479,9 +548,11 @@ fn walk(
 
 /// Each regular file under the shelf whose extension is in `exts` (lower case, no dot), as
 /// (path, size in bytes, modified time in seconds). Symlinks are not followed.
-pub fn each_file(root: &Path, exts: &[String], visit: &mut dyn FnMut(String, u64, i64)) -> Result<()> {
+pub fn each_file(shelf: &Shelf, exts: &[String], visit: &mut dyn FnMut(String, u64, i64)) -> Result<()> {
     let mut skipped = Skipped::default();
-    walk_files(&directory(root)?, "", exts, visit, &mut skipped)?;
+    for (prefix, root) in shelf.folders() {
+        walk_files(&directory(root)?, &prefix, exts, visit, &mut skipped)?;
+    }
     skipped.report();
     Ok(())
 }
@@ -542,6 +613,34 @@ mod tests {
     }
     use super::*;
 
+    fn folder(root: &Path) -> Shelf {
+        Shelf::Folder(root.to_path_buf())
+    }
+
+    #[test]
+    fn named_shelves_are_seen_under_their_names_and_read_by_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (laws, notes) = (tmp.path().join("a/laws"), tmp.path().join("b/notes"));
+        std::fs::create_dir_all(laws.join("gov")).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(laws.join("gov/rule.md"), "rule").unwrap();
+        std::fs::write(notes.join("day.md"), "day").unwrap();
+        let shelf = Shelf::Named(vec![("laws".into(), laws.clone()), ("notes".into(), notes)]);
+        let mut keys = Vec::new();
+        each(&shelf, &mut |k, _| {
+            keys.push(k);
+            Ok(())
+        })
+        .unwrap();
+        keys.sort();
+        assert_eq!(keys, ["shelf:laws/gov/rule.md", "shelf:notes/day.md"]);
+        assert_eq!(read(&shelf, "laws/gov/rule.md").unwrap().0, "rule");
+        assert!(read(&shelf, "other/day.md").is_err());
+        assert!(read(&shelf, "laws/../notes/day.md").is_err());
+        assert_ne!(shelf.text().unwrap(), folder(&laws).text().unwrap(), "a changed shelf rebuilds the index");
+        assert_eq!(shelf.folder("laws/gov"), Some(laws.join("gov")));
+    }
+
     #[test]
     fn a_binary_original_is_described_instead_of_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -550,25 +649,25 @@ mod tests {
         let pdf = b"%PDF-1.7\n\xff\xfe\x00binary";
         std::fs::write(tmp.path().join("reports/scan.pdf"), pdf).unwrap();
 
-        match open_original(tmp.path(), "reports/notes.txt").unwrap() {
+        match open_original(&folder(tmp.path()), "reports/notes.txt").unwrap() {
             Original::Text(text, _) => assert_eq!(text, "plain words"),
             Original::Binary(..) => panic!("text original read as binary"),
         }
-        match open_original(tmp.path(), "reports/scan.pdf").unwrap() {
+        match open_original(&folder(tmp.path()), "reports/scan.pdf").unwrap() {
             Original::Binary(bytes, sha256) => {
                 assert_eq!(bytes, pdf.to_vec());
                 assert_eq!(sha256, format!("{:x}", Sha256::digest(pdf)));
             }
             Original::Text(..) => panic!("binary original read as text"),
         }
-        assert!(read(tmp.path(), "reports/scan.pdf").is_err());
-        assert!(open_original(tmp.path(), "../outside.pdf").is_err());
+        assert!(read(&folder(tmp.path()), "reports/scan.pdf").is_err());
+        assert!(open_original(&folder(tmp.path()), "../outside.pdf").is_err());
     }
 
 
     fn indexed(root: &Path) -> Vec<String> {
         let mut keys = Vec::new();
-        each(root, &mut |k, _| {
+        each(&folder(root), &mut |k, _| {
             keys.push(k);
             Ok(())
         })
@@ -587,11 +686,11 @@ mod tests {
         std::fs::write(tmp.path().join(format!("{decomposed}록/{decomposed}.pdf")), b"%PDF\xff").unwrap();
 
         assert_eq!(indexed(tmp.path()), ["shelf:회의록/회의.md"]);
-        assert_eq!(read(tmp.path(), "회의록/회의.md").unwrap().0, "minutes");
+        assert_eq!(read(&folder(tmp.path()), "회의록/회의.md").unwrap().0, "minutes");
         let mut files = Vec::new();
-        each_file(tmp.path(), &["pdf".to_string()], &mut |p, _, _| files.push(p)).unwrap();
+        each_file(&folder(tmp.path()), &["pdf".to_string()], &mut |p, _, _| files.push(p)).unwrap();
         assert_eq!(files, ["회의록/회의.pdf"]);
-        assert!(matches!(open_original(tmp.path(), &files[0]).unwrap(), Original::Binary(..)));
+        assert!(matches!(open_original(&folder(tmp.path()), &files[0]).unwrap(), Original::Binary(..)));
     }
 
     #[test]
@@ -618,7 +717,7 @@ mod tests {
         }
         let keys = indexed(tmp.path());
         let mut files = Vec::new();
-        let walked = each_file(tmp.path(), &["md".to_string()], &mut |p, _, _| files.push(p));
+        let walked = each_file(&folder(tmp.path()), &["md".to_string()], &mut |p, _, _| files.push(p));
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(keys, ["shelf:open.md"]);
         walked.unwrap();

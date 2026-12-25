@@ -4,11 +4,14 @@
 //! text original, and vectors are made from it, so a search finds what is inside these originals.
 //! `LIBRARY_SHELF_READ` names the extensions to read (none by default);
 //! `LIBRARY_SHELF_PRIVATE` is a pattern of paths kept by name only (personal papers).
-use crate::index_store::{WRITE_WAIT, has_table, sql_error};
+//! Originals without text to read are kept by their name, folders, size and time: `LIBRARY_SHELF_PICTURES` names the
+//! extensions of pictures, whose vector is also made from what they show (`vectors`), and `LIBRARY_SHELF_NAMES` those of
+//! other media (video, audio, mail, fonts, design files).
+use crate::index_store::{SCOPE, WRITE_WAIT, has_table, sql_error};
 use crate::records::{Database, backend, project, sqlite};
+use crate::vectors::{Place, Store};
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex::Regex;
-use rusqlite::params;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -21,6 +24,12 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS benedict_shelf_text (project TE
     read_at TEXT NOT NULL, PRIMARY KEY (project, library, path)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS benedict_read_pace (project TEXT NOT NULL, library TEXT NOT NULL, seq INTEGER NOT NULL,
     at TEXT NOT NULL, seconds_per_page REAL NOT NULL, cut INTEGER NOT NULL, PRIMARY KEY (project, library, seq)) WITHOUT ROWID;";
+/// The same tables in PostgreSQL. They are made with the index tables, so every connection finds them.
+pub(crate) const POSTGRES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS benedict_shelf_text (project TEXT NOT NULL, library TEXT NOT NULL,
+    path TEXT NOT NULL, size BIGINT NOT NULL, mtime BIGINT NOT NULL, status TEXT NOT NULL, text TEXT NOT NULL,
+    read_at TEXT NOT NULL, PRIMARY KEY (project, library, path));
+    CREATE TABLE IF NOT EXISTS benedict_read_pace (project TEXT NOT NULL, library TEXT NOT NULL, seq BIGINT NOT NULL,
+    at TEXT NOT NULL, seconds_per_page DOUBLE PRECISION NOT NULL, cut INTEGER NOT NULL, PRIMARY KEY (project, library, seq));";
 /// Seconds per page before there are records: eight files inside archives on the shelf, five pages
 /// each at most, took 7.6 s on average to read.
 const READ_SEED: f64 = 1.5;
@@ -31,24 +40,19 @@ const PACE_RECORDS: i64 = 50;
 /// The reading records of a library: seconds per page of recent reads. A read that was stopped is
 /// recorded at the wait it had, a lower bound of its time, so the next wait is longer.
 struct Pace<'a> {
-    db: &'a rusqlite::Connection,
-    project: &'a str,
-    key: &'a str,
+    store: Store<'a>,
     records: Vec<(f64, bool)>,
     cuts: usize,
 }
 
 impl<'a> Pace<'a> {
-    fn load(db: &'a rusqlite::Connection, project: &'a str, key: &'a str) -> Result<Self> {
-        let mut stmt = db
-            .prepare("SELECT seconds_per_page, cut FROM benedict_read_pace WHERE project=?1 AND library=?2 ORDER BY seq")
-            .map_err(sql_error)?;
-        let records = stmt
-            .query_map(params![project, key], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?;
-        Ok(Pace { db, project, key, records, cuts: 0 })
+    fn load(store: Store<'a>) -> Result<Self> {
+        let records = store
+            .list_with(&["seconds_per_page", "cut"], "benedict_read_pace", "ORDER BY seq", &[])?
+            .into_iter()
+            .map(|row| Ok((row[0].parse().map_err(|_| "invalid pace record".to_string())?, row[1] != "0")))
+            .collect::<Result<_>>()?;
+        Ok(Pace { store, records, cuts: 0 })
     }
 
     fn wait(&self, pages: usize) -> Duration {
@@ -57,20 +61,16 @@ impl<'a> Pace<'a> {
 
     fn record(&mut self, pace: f64, cut: bool) -> Result<()> {
         let at = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
-        self.db
-            .execute(
-                "INSERT INTO benedict_read_pace (project, library, seq, at, seconds_per_page, cut) VALUES (?1,?2,
-                (SELECT COALESCE(MAX(seq), 0) + 1 FROM benedict_read_pace WHERE project=?1 AND library=?2),?3,?4,?5)",
-                params![self.project, self.key, at, pace, cut],
-            )
-            .map_err(sql_error)?;
-        self.db
-            .execute(
-                "DELETE FROM benedict_read_pace WHERE project=?1 AND library=?2 AND seq NOT IN
-                (SELECT seq FROM benedict_read_pace WHERE project=?1 AND library=?2 ORDER BY seq DESC LIMIT ?3)",
-                params![self.project, self.key, PACE_RECORDS],
-            )
-            .map_err(sql_error)?;
+        let add = format!(
+            "INSERT INTO benedict_read_pace (project, library, seq, at, seconds_per_page, cut)
+            SELECT :'project', :'library', COALESCE(MAX(seq), 0) + 1, :'at', CAST(:'pace' AS DOUBLE PRECISION),
+            CAST(:'cut' AS INTEGER) FROM benedict_read_pace WHERE {SCOPE}"
+        );
+        let old = format!(
+            "DELETE FROM benedict_read_pace WHERE {SCOPE} AND seq NOT IN
+            (SELECT seq FROM benedict_read_pace WHERE {SCOPE} ORDER BY seq DESC LIMIT {PACE_RECORDS})"
+        );
+        self.store.change(&[&add, &old], &[("at", &at), ("pace", &pace.to_string()), ("cut", if cut { "1" } else { "0" })])?;
         self.records.push((pace, cut));
         if self.records.len() > PACE_RECORDS as usize {
             self.records.remove(0);
@@ -85,9 +85,40 @@ impl<'a> Pace<'a> {
 const MAX_CHARS: usize = 60_000;
 /// A reading that failed is tried again after this long, or as soon as the original changes.
 const RETRY: Duration = Duration::from_secs(7 * 86_400);
+/// The rows the index holds: every one but a reading that failed.
+const INDEXED: &str = "status IN ('read','private','picture','name')";
 
-fn extensions() -> Vec<String> {
-    std::env::var("LIBRARY_SHELF_READ")
+/// What the librarian does with an original, by its extension. An extension in two lists is taken as the first of them.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Read,
+    Picture,
+    Name,
+}
+
+impl Way {
+    /// Whether a row was kept this way; if not (the operator moved the extension to another list), it is taken again.
+    fn kept(self, status: &str) -> bool {
+        match self {
+            Way::Read => !matches!(status, "picture" | "name"),
+            Way::Picture => matches!(status, "picture" | "private"),
+            Way::Name => matches!(status, "name" | "private"),
+        }
+    }
+}
+
+/// What is known of an original without opening it. With its size and time in the text, another file under the same name
+/// is a changed document, and its vector is made again.
+fn known(path: &str, way: Way, size: i64, mtime: i64) -> String {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let kind = if way == Way::Picture { format!("picture ({ext})") } else { ext };
+    let size = if size >= 100_000 { format!("{:.1} MB", size as f64 / 1e6) } else { format!("{size} bytes") };
+    let at = DateTime::from_timestamp(mtime, 0).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string());
+    [Some(kind), Some(size), at].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+fn extensions(setting: &str) -> Vec<String> {
+    std::env::var(setting)
         .unwrap_or_default()
         .split(',')
         .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
@@ -139,7 +170,7 @@ fn read_part(bytes: &[u8], name: &str, range: &str, units: usize, pace: &mut Pac
 }
 
 /// Read the first pages of one original with the readers.
-fn read_original(root: &Path, name: &str, pages: usize, pace: &mut Pace) -> Result<String> {
+fn read_original(root: &crate::shelf::Shelf, name: &str, pages: usize, pace: &mut Pace) -> Result<String> {
     let bytes = match crate::shelf::open_original(root, name)? {
         crate::shelf::Original::Binary(bytes, _) => bytes,
         crate::shelf::Original::Text(text, _) => return Ok(text),
@@ -178,16 +209,25 @@ pub fn refresh(config: &Path, key: &str) -> Value {
 }
 
 fn run(config: &Path, key: &str) -> Result<Value> {
-    let exts = extensions();
+    let ways: Vec<(String, Way)> = [
+        ("LIBRARY_SHELF_READ", Way::Read),
+        ("LIBRARY_SHELF_PICTURES", Way::Picture),
+        ("LIBRARY_SHELF_NAMES", Way::Name),
+    ]
+    .into_iter()
+    .flat_map(|(setting, way)| extensions(setting).into_iter().map(move |e| (e, way)))
+    .collect();
+    let exts: Vec<String> = ways.iter().map(|(e, _)| e.clone()).collect();
+    let way = |path: &str| {
+        let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        ways.iter().find(|(e, _)| *e == ext || e == "*").map_or(Way::Read, |(_, way)| *way)
+    };
     if exts.is_empty() {
         return Ok(json!({"status":"not_configured"}));
     }
     let reg = crate::local::Registry::open(config)?;
-    let Some(root) = reg.shelf_root(key)? else {
+    let Some(root) = reg.shelf(key)? else {
         return Ok(json!({"status":"not_configured","reason":"the library has no shelf"}));
-    };
-    let Database::Sqlite(path) = backend()? else {
-        return Ok(json!({"status":"not_configured","reason":"the shelf text uses the SQLite database"}));
     };
     let private = match std::env::var("LIBRARY_SHELF_PRIVATE") {
         Ok(p) if !p.trim().is_empty() => Some(Regex::new(&p).map_err(|e| format!("LIBRARY_SHELF_PRIVATE: {e}"))?),
@@ -197,28 +237,26 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     let budget = Duration::from_secs(number("LIBRARY_SHELF_READ_SECONDS", 900));
     let pages = number("LIBRARY_SHELF_READ_PAGES", 20).max(1) as usize;
     let project = project()?;
-    let db = sqlite(&path, true)?;
-    db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
-    db.execute_batch(SCHEMA).map_err(sql_error)?;
+    let mut pace = Pace::load(open(&project, key, true)?.ok_or("the shelf text database cannot be opened")?)?;
     let mut files = Vec::new();
     crate::shelf::each_file(&root, &exts, &mut |p, size, mtime| files.push((p, size as i64, mtime)))?;
-    let have: HashMap<String, (i64, i64, String, String)> = {
-        let mut stmt = db
-            .prepare("SELECT path, size, mtime, status, read_at FROM benedict_shelf_text WHERE project=?1 AND library=?2")
-            .map_err(sql_error)?;
-        stmt.query_map(params![project, key], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?
-    };
+    let have: HashMap<String, (i64, i64, String, String)> = pace
+        .store
+        .list_with(&["path", "size", "mtime", "status", "read_at"], "benedict_shelf_text", "", &[])?
+        .into_iter()
+        .filter_map(|row| {
+            let [p, size, mtime, status, read_at] = <[String; 5]>::try_from(row).ok()?;
+            Some((p, (size.parse().ok()?, mtime.parse().ok()?, status, read_at)))
+        })
+        .collect();
     let seen: HashSet<&str> = files.iter().map(|(p, _, _)| p.as_str()).collect();
     let gone: Vec<&String> = have.keys().filter(|p| !seen.contains(p.as_str())).collect();
-    for p in &gone {
-        db.execute(
-            "DELETE FROM benedict_shelf_text WHERE project=?1 AND library=?2 AND path=?3",
-            params![project, key, p],
-        )
-        .map_err(sql_error)?;
+    if !gone.is_empty() {
+        let names: Vec<String> = (0..gone.len()).map(|i| format!("gone{i}")).collect();
+        let deletes: Vec<String> =
+            names.iter().map(|n| format!("DELETE FROM benedict_shelf_text WHERE {SCOPE} AND path=:'{n}'")).collect();
+        let values: Vec<(&str, &str)> = names.iter().zip(&gone).map(|(n, p)| (n.as_str(), p.as_str())).collect();
+        pace.store.change(&deletes.iter().map(String::as_str).collect::<Vec<_>>(), &values)?;
     }
     let now = Utc::now();
     let due = |status: &str, read_at: &str| {
@@ -229,13 +267,13 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     let mut todo: Vec<&(String, i64, i64)> = files
         .iter()
         .filter(|(p, size, mtime)| match have.get(p) {
-            Some((s, m, status, read_at)) => (s, m) != (size, mtime) || due(status, read_at),
+            Some((s, m, status, read_at)) => (s, m) != (size, mtime) || due(status, read_at) || !way(p).kept(status),
             None => true,
         })
         .collect();
     todo.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
     let (mut read, mut kept_private, mut failed, mut done) = (0usize, 0usize, 0usize, 0usize);
-    let mut pace = Pace::load(&db, &project, key)?;
+    let (mut pictures, mut names) = (0usize, 0usize);
     for (p, size, mtime) in &todo {
         if started.elapsed() >= budget {
             break;
@@ -243,6 +281,12 @@ fn run(config: &Path, key: &str) -> Result<Value> {
         let (status, text) = if private.as_ref().is_some_and(|r| r.is_match(p)) {
             kept_private += 1;
             ("private".to_string(), String::new())
+        } else if way(p) == Way::Picture {
+            pictures += 1;
+            ("picture".to_string(), known(p, Way::Picture, *size, *mtime))
+        } else if way(p) == Way::Name {
+            names += 1;
+            ("name".to_string(), known(p, Way::Name, *size, *mtime))
         } else {
             match read_original(&root, p, pages, &mut pace) {
                 Ok(text) => {
@@ -255,56 +299,64 @@ fn run(config: &Path, key: &str) -> Result<Value> {
                 }
             }
         };
-        db.execute(
-            "INSERT INTO benedict_shelf_text (project, library, path, size, mtime, status, text, read_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT (project, library, path) DO UPDATE SET
-             size=excluded.size, mtime=excluded.mtime, status=excluded.status, text=excluded.text, read_at=excluded.read_at",
-            params![project, key, p, size, mtime, status, text, Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)],
-        )
-        .map_err(sql_error)?;
+        let (size, mtime, at) = (size.to_string(), mtime.to_string(), Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+        pace.store.change(
+            &["INSERT INTO benedict_shelf_text (project, library, path, size, mtime, status, text, read_at)
+             VALUES (:'project', :'library', :'path', CAST(:'size' AS BIGINT), CAST(:'mtime' AS BIGINT), :'status', :'body', :'at')
+             ON CONFLICT (project, library, path) DO UPDATE SET
+             size=excluded.size, mtime=excluded.mtime, status=excluded.status, text=excluded.text, read_at=excluded.read_at"],
+            &[("path", p.as_str()), ("size", &size), ("mtime", &mtime), ("status", &status), ("body", &text), ("at", &at)],
+        )?;
         done += 1;
     }
     let left = todo.len() - done;
     Ok(json!({"status": if left > 0 { "partial" } else { "ok" }, "originals": files.len(), "read": read,
-        "private": kept_private, "failed": failed, "left": left, "removed": gone.len(),
+        "pictures": pictures, "names": names, "private": kept_private, "failed": failed, "left": left, "removed": gone.len(),
         "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0}))
 }
 
-fn open() -> Option<(rusqlite::Connection, String)> {
-    let Ok(Database::Sqlite(path)) = backend() else { return None };
-    let db = sqlite(&path, false).ok()?;
-    db.busy_timeout(WRITE_WAIT).ok()?;
-    if !has_table(&db, "benedict_shelf_text").ok()? {
-        return None;
-    }
-    Some((db, project().ok()?))
+/// The library's shelf text in its database: SQLite, or PostgreSQL through psql as the index and vectors are.
+/// None when SQLite is read before the librarian made the table.
+fn open<'a>(project: &'a str, key: &'a str, write: bool) -> Result<Option<Store<'a>>> {
+    let database = match backend()? {
+        Database::Sqlite(path) => {
+            let db = sqlite(&path, write)?;
+            db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
+            if write {
+                db.execute_batch(SCHEMA).map_err(sql_error)?;
+            } else if !has_table(&db, "benedict_shelf_text")? {
+                return Ok(None);
+            }
+            Place::Sqlite(db)
+        }
+        Database::Postgres(url) => Place::Postgres(url),
+    };
+    Ok(Some(Store { database, project, key }))
 }
 
 /// Hand each read original to `visit` as ("shelf:<path>", document). A failed reading is left out
 /// until it succeeds; an original kept by name only is indexed by its name.
 pub(crate) fn each(key: &str, visit: &mut dyn FnMut(String, String) -> Result<()>) -> Result<()> {
-    let Some((db, project)) = open() else { return Ok(()) };
-    let rows: Vec<(String, String)> = {
-        let mut stmt = db
-            .prepare(
-                "SELECT path, text FROM benedict_shelf_text WHERE project=?1 AND library=?2
-                 AND status IN ('read','private') ORDER BY path",
-            )
-            .map_err(sql_error)?;
-        stmt.query_map(params![project, key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(sql_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error)?
-    };
-    drop(db);
-    for (path, text) in rows {
+    let project = project()?;
+    let Ok(Some(store)) = open(&project, key, false) else { return Ok(()) };
+    let rows = store.list_with(&["path", "text"], "benedict_shelf_text", &format!("AND {INDEXED} ORDER BY path"), &[])?;
+    drop(store);
+    for [path, text] in rows.into_iter().filter_map(|row| <[String; 2]>::try_from(row).ok()) {
         visit(format!("shelf:{path}"), document(&path, &text))?;
     }
     Ok(())
 }
 
+/// The pictures of the shelf whose vector is made from what they show; those kept private are not among them.
+pub(crate) fn pictures(key: &str) -> Result<HashSet<String>> {
+    let project = project()?;
+    let Some(store) = open(&project, key, false)? else { return Ok(HashSet::new()) };
+    let rows = store.list_with(&["path"], "benedict_shelf_text", "AND status='picture'", &[])?;
+    Ok(rows.into_iter().filter_map(|mut row| row.pop()).collect())
+}
+
 /// The indexed text of a shelf original: a text original as it is, another as the librarian read it.
-pub(crate) fn text(root: &Path, key: &str, name: &str) -> Result<String> {
+pub(crate) fn text(root: &crate::shelf::Shelf, key: &str, name: &str) -> Result<String> {
     // A passage is those lines of its original.
     if let Some((original, first, last)) = crate::passage::parse(name) {
         return text(root, key, original).map(|full| crate::passage::text(original, &full, first, last));
@@ -316,18 +368,15 @@ pub(crate) fn text(root: &Path, key: &str, name: &str) -> Result<String> {
 /// without reading the original: on a network shelf an archive of 824 MB was read whole for every search it came up
 /// in, only to find it was not text (a search took 11 s instead of 0.9 s).
 fn stored(key: &str, name: &str) -> Option<String> {
-    let (db, project) = open()?;
-    db.query_row(
-        "SELECT text FROM benedict_shelf_text WHERE project=?1 AND library=?2 AND path=?3
-         AND status IN ('read','private')",
-        params![project, key, name],
-        |r| r.get::<_, String>(0),
-    )
-    .ok()
-    .map(|t| document(name, &t))
+    let project = project().ok()?;
+    let store = open(&project, key, false).ok()??;
+    let rows = store
+        .list_with(&["text"], "benedict_shelf_text", &format!("AND path=:'path' AND {INDEXED}"), &[("path", name)])
+        .ok()?;
+    rows.into_iter().next()?.into_iter().next().map(|t| document(name, &t))
 }
 
-fn text_with(root: &Path, name: &str, stored: impl FnOnce() -> Option<String>) -> Result<String> {
+fn text_with(root: &crate::shelf::Shelf, name: &str, stored: impl FnOnce() -> Option<String>) -> Result<String> {
     match stored() {
         Some(text) => Ok(text),
         None => crate::shelf::read(root, name).map(|(text, _)| text),
@@ -342,7 +391,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("benedict-stored-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("big.zip"), "read from the shelf").unwrap();
-        assert_eq!(super::text_with(&dir, "big.zip", || Some("kept".to_string())).unwrap(), "kept");
+        assert_eq!(super::text_with(&crate::shelf::Shelf::Folder(dir.clone()), "big.zip", || Some("kept".to_string())).unwrap(), "kept");
     }
 
     #[test]
@@ -350,22 +399,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("benedict-unstored-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("note.md"), "# note\n").unwrap();
-        assert_eq!(super::text_with(&dir, "note.md", || None).unwrap(), "# note\n");
-        assert!(super::text_with(&dir, "missing.md", || None).is_err());
+        assert_eq!(super::text_with(&crate::shelf::Shelf::Folder(dir.clone()), "note.md", || None).unwrap(), "# note\n");
+        assert!(super::text_with(&crate::shelf::Shelf::Folder(dir.clone()), "missing.md", || None).is_err());
     }
 
     #[test]
     fn a_stopped_read_is_recorded_as_a_lower_bound_so_the_next_wait_is_longer() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(super::SCHEMA).unwrap();
-        let mut pace = super::Pace::load(&db, "p", "k").unwrap();
+        let store = |db| super::Store { database: super::Place::Sqlite(db), project: "p", key: "k" };
+        let mut pace = super::Pace::load(store(db)).unwrap();
         for _ in 0..10 {
             pace.record(1.0, false).unwrap();
         }
         let before = pace.wait(5);
         pace.record(before.as_secs_f64() / 5.0, true).unwrap();
         assert!(pace.wait(5) > before);
-        assert_eq!(super::Pace::load(&db, "p", "k").unwrap().records.len(), 11);
+        let super::Place::Sqlite(db) = pace.store.database else { unreachable!() };
+        assert_eq!(super::Pace::load(store(db)).unwrap().records.len(), 11);
     }
     use super::*;
 

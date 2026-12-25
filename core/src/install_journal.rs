@@ -225,7 +225,7 @@ fn restore_entry(
                 let previous = fs::read_to_string(item.path()).map_err(|e| e.to_string())?;
                 if previous.lines().any(|line| line == reference) {
                     // If the previous run stopped during refresh, finish it.
-                    local::refresh(config, library, Some(&item.path()))?;
+                    local::refresh(config, library, &[item.path()])?;
                     return Ok(
                         json!({"record_id":id,"path":Path::new("queries").join(item.file_name())}),
                     );

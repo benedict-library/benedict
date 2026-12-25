@@ -58,7 +58,8 @@ exactly one central entry. An optional `reads` list names the other libraries a 
 `--library`, the central library's top word hits from each are added under `near`.
 An optional number `maxd` on the central row is the vector distance limit for those near hits: each hit carries
 `distance` (one minus the cosine of its nearest part to the question) when its library has vectors, a near hit
-farther than `maxd` is left out, and a hit with no measured distance stays, since it cannot be judged. It goes one way — the central library is read by no one, and two libraries never
+farther than `maxd` is left out, and a hit with no measured distance stays, since it cannot be judged. `search --near N`
+takes N hits of each library instead and does not apply the limit. It goes one way — the central library is read by no one, and two libraries never
 read each other. A row served only by a room elsewhere may omit `wiki_root`; local commands then refuse it. Closed entries are refused. Each call selects
 one root. The registry is trusted configuration, not an authorization grant or a public API.
 
@@ -119,6 +120,18 @@ Do not copy deployment values into this repository.
   meaning: a question that describes private matters in plain words passes them, so the asker still decides what is public.
   Production HTTP(S) connects directly to a validated numeric public address at each hop; TLS verifies the original host name. Environment proxy settings do not apply to this fetcher.
   HTML gets a text copy beside the original; other binary types such as PDF are kept without text. Without `LIBRARY_WEB_CMD`, `--web` sends nothing, exits 1 and names `web-source` for a source the agent found itself.
+- Intake: with `LIBRARY_INTAKE_CMD` set, the librarian runs that command line in each scheduled cycle, before it reads
+  and indexes the shelf, with the library key and the intake folder as its last two arguments. The command writes the
+  files it brings in (mail, chat, news lists) into that folder, and the same cycle indexes them as `shelf:intake/...`.
+  The intake folder is `LIBRARY_INTAKE_DIR` (default `intake`), a folder inside the library's shelf; in a Docker
+  installation add it with `bin/install-project --shelf-add-intake intake=DIR PROJECT`, which mounts it writable for
+  the librarian and read-only elsewhere. `LIBRARY_INTAKE_TIMEOUT` (seconds, default 600) bounds it. Its exit code,
+  output and error are kept under `steps.intake` of the cycle; a command that fails makes the cycle a warning, the rest
+  of the cycle goes on, and the next cycle runs it again. Benedict sends nothing else and keeps no source of its own.
+  To follow a git repository, make a clone of its own for the library, add it as a named shelf and pull it there:
+  `LIBRARY_INTAKE_DIR=handbook` and `LIBRARY_INTAKE_CMD="sh -c 'git -C \"$2\" pull --quiet --ff-only' intake"`. Name a clone
+  nobody works in, not a project folder. A clone that has commits of its own is left as it is and the step fails. The
+  librarian's account needs read access to the repository; a read-only key is enough.
 - Side step: with `LIBRARY_SIDE_CMD` set, every `benedict search` runs that shell command line beside the search and puts
   its exit code and output under `side`. Like the web step it gets the library key and the search terms as its last
   two arguments, and nothing else is sent. It is for what a deployment shows beside the hits, such as today's pages,

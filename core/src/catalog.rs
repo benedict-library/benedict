@@ -273,6 +273,29 @@ fn save(config: &Path, key: Option<&str>, args: &mut Vec<String>) -> Result<Valu
     if question.trim().is_empty() || answer.trim().is_empty() {
         return Err("question and answer must contain text".into());
     }
+    // A library in another container keeps its own records: the save goes through its gate, which takes it only from
+    // a caller granted saving there.
+    if let Some(k) = key {
+        let mut sent = Vec::new();
+        if file_now || !session.is_empty() || !turns.is_empty() {
+            if local::send_at_gate_known(config, k)? {
+                return Err("--file, --session and --turns stay in this library: a save through a gate takes --query, --refs, a question and an answer".into());
+            }
+        } else {
+            for (flag, value) in [("--query", &query), ("--refs", &refs)] {
+                if !value.is_empty() {
+                    sent.extend([flag.to_string(), value.clone()]);
+                }
+            }
+            sent.extend([question.clone(), answer.clone()]);
+            if let Some(reply) = local::send_at_gate(config, k, "save", sent)? {
+                return match reply["error"].as_str() {
+                    Some(e) => Err(format!("{k}: {e}")),
+                    None => Ok(reply),
+                };
+            }
+        }
+    }
     if !records::enabled() {
         return Err("save keeps a record in the room database; configure one with setup".into());
     }
@@ -435,7 +458,7 @@ fn write_page(config: &Path, key: Option<&str>, args: &mut Vec<String>) -> Resul
             .map_err(io)?;
         writeln!(f, "\n## [{day}] query | {question}").map_err(io)?;
     }
-    local::refresh(config, &key, Some(&page))?;
+    local::refresh(config, &key, &[page])?;
     Ok(json!({"saved":true,"path":relative,"library":key,"bytes":bytes,"learning":"not configured"}))
 }
 
@@ -455,7 +478,65 @@ pub fn run(cmd: &str, config: &Path, key: Option<&str>, args: &[String]) -> Resu
         // The same layers with semantic search or rank learning on: a record now, a page when filed.
         return save(config, key, &mut args).map(Some);
     }
+    if cmd == "shelf" {
+        return shelf(config, key, &args).map(Some);
+    }
     change_registry(cmd, config, &mut args).map(Some)
+}
+
+/// `shelf add NAME DIR` / `shelf remove NAME|unnamed` / `shelf list`: a library installed without Docker names its
+/// shelves in its registry row, as `install-project --shelf-add` names the mounts of a Docker installation.
+fn shelf(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value> {
+    let key = local::selection(config, key)?.0;
+    let config = std::path::absolute(config).map_err(io)?;
+    let state = config.parent().ok_or("config needs a directory")?.join(".library-state");
+    no_link(&state)?;
+    fs::create_dir_all(&state).map_err(io)?;
+    let lockpath = state.join("registry.lock");
+    no_link(&lockpath)?;
+    let _lock = lock(&lockpath)?;
+    let mut reg = registry(&config)?;
+    let row = reg["libraries"][&key].as_object_mut().ok_or("invalid registry")?;
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["list"] => (),
+        ["add", name, dir] => {
+            if row.contains_key("shelf_root") {
+                return Err("this library has one unnamed shelf; remove it first (shelf remove unnamed), then add named shelves".into());
+            }
+            let folder = crate::files::real_path(dir).map_err(|e| format!("{dir}: {e}"))?;
+            if !folder.is_dir() {
+                return Err(format!("{dir} is not a folder"));
+            }
+            let named = row.entry("shelves").or_insert_with(|| json!({}));
+            let named = named.as_object_mut().ok_or("invalid shelves")?;
+            if named.contains_key(*name) {
+                return Err(format!("a shelf named {name} is already there; remove it first"));
+            }
+            named.insert((*name).to_owned(), json!(folder.to_str().ok_or("the folder's path is not UTF-8")?));
+        }
+        ["remove", "unnamed"] if row.contains_key("shelf_root") => {
+            row.remove("shelf_root");
+        }
+        ["remove", name] => {
+            let named = row.get_mut("shelves").and_then(Value::as_object_mut);
+            if named.and_then(|n| n.remove(*name)).is_none() {
+                return Err(format!("no shelf named {name}"));
+            }
+            if row["shelves"].as_object().is_some_and(|n| n.is_empty()) {
+                row.remove("shelves");
+            }
+        }
+        _ => return Err("shelf add NAME DIR | shelf remove NAME|unnamed | shelf list".into()),
+    }
+    let shown = json!({"library": key, "shelf_root": row.get("shelf_root"), "shelves": row.get("shelves")});
+    if args.first().is_some_and(|a| a != "list") {
+        // The registry checks the names and folders before the change is kept.
+        let rows = reg["libraries"].as_object().cloned().ok_or("invalid registry")?;
+        local::Registry { path: config.clone(), rows }.shelf(&key)?;
+        atomic(&config, &serde_json::to_vec_pretty(&reg).map_err(io)?, false)?;
+        local::index(&config, &key)?;
+    }
+    Ok(shown)
 }
 
 

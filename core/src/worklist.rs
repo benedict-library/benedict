@@ -2,7 +2,7 @@
 //! librarian room of the library it belongs to: a wiki link that names no document, several pages under one title,
 //! and whatever the operator's check command reports. An item is one record when it is found and one when it is no
 //! longer found, so the room holds the list as it is now and its history.
-use crate::{links, local, pick, records, shelf};
+use crate::{links, local, pick, records, shelf, sorting};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +18,9 @@ const OPEN: &str = "work-list:open";
 const DONE: &str = "work-list:done";
 /// What the librarian keeps when it hands an item to be fixed.
 const FIXES: &str = "librarian/work-fix";
+/// What an item is worth: the order the items are listed and handed in.
+const VALUES: &str = "librarian/work-value";
+const VALUED: &str = "work-list:value";
 /// Open items handed to be fixed in one cycle, unless LIBRARY_WORK_LIMIT says otherwise.
 // 근거: one agent task took about 161 seconds in a measured run; one a cycle keeps a cycle within minutes.
 const FIX_LIMIT: usize = 1;
@@ -68,6 +71,10 @@ pub fn step(config: &Path, key: &str, interval: Duration) -> Result<Value> {
         }
     }
     let open = open_items(key)?;
+    // A look reads every document, which takes minutes in a large library, and pages are fixed meanwhile. What it would
+    // open or change is read once more, so a link fixed during the look does not come back.
+    let (_, wiki) = local::selection(config, Some(key))?;
+    found.retain(|title, item| open.get(title).is_some_and(|was| was["detail"] == item.detail) || still(&wiki, item));
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let (mut opened, mut updated, mut closed) = (0u64, 0u64, 0u64);
     for (title, item) in &found {
@@ -99,14 +106,32 @@ pub fn step(config: &Path, key: &str, interval: Duration) -> Result<Value> {
     out["updated"] = json!(updated);
     out["closed"] = json!(closed);
     out["kinds"] = json!(kinds);
-    out["fix"] = fix(config, key, interval)?;
+    let sorted = sorting::limit()?;
+    if sorted > 0 {
+        out["sort"] = sorting::step(config, key, interval, sorted)?;
+    }
+    out["fix"] = fix(config, key, interval, sorted > 0)?;
     Ok(out)
 }
 
-/// Open items, oldest first, go to LIBRARY_WORK_COMMAND, or through the courier with LIBRARY_PICK_COURIER=1, to be
-/// fixed in the wiki. The fix is not taken on trust: the next look closes the item only if it is no longer found. An
-/// item handed and still open waits RETRY_CYCLES intervals before it is handed again.
-fn fix(config: &Path, key: &str, interval: Duration) -> Result<Value> {
+/// Whether a link item is in its page as it is now; only the names still there are kept. Other kinds are taken as found.
+fn still(wiki: &Path, item: &mut Item) -> bool {
+    if item.kind != BROKEN_LINK {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(wiki.join(&item.target)) else { return false };
+    let now = linked(&text);
+    let left: Vec<Value> = item.detail["missing"].as_array().into_iter().flatten().filter(|w| now.iter().any(|n| Some(n.as_str()) == w.as_str())).cloned().collect();
+    let any = !left.is_empty();
+    item.detail = json!({"missing": left});
+    any
+}
+
+/// Open items go, in the order of `list`, to LIBRARY_WORK_COMMAND, or through the courier with LIBRARY_PICK_COURIER=1,
+/// to be fixed in the wiki. The fix is not taken on trust: the next look closes the item only if it is no longer found.
+/// An item handed and still open waits RETRY_CYCLES intervals before it is handed again. When items are sorted, only
+/// those left for an agent go.
+fn fix(config: &Path, key: &str, interval: Duration, sorted: bool) -> Result<Value> {
     let command = pick::setting("LIBRARY_WORK_COMMAND")?;
     let courier = pick::setting("LIBRARY_PICK_COURIER")?.is_some_and(|v| v.trim() == "1");
     let ask = match (&command, courier) {
@@ -114,7 +139,11 @@ fn fix(config: &Path, key: &str, interval: Duration) -> Result<Value> {
         (None, true) => pick::Ask::Courier,
         (None, false) => return Ok(json!({"reason": "no LIBRARY_WORK_COMMAND"})),
     };
-    let limit = pick::limit("LIBRARY_WORK_LIMIT", FIX_LIMIT)?;
+    // 0 hands out nothing: whoever reads the list takes the work from it.
+    let limit = match pick::setting("LIBRARY_WORK_LIMIT")? {
+        Some(v) if v.trim() == "0" => 0,
+        _ => pick::limit("LIBRARY_WORK_LIMIT", FIX_LIMIT)?,
+    };
     let (_, wiki) = local::selection(config, Some(key))?;
     let mut last = BTreeMap::new();
     for row in records::in_librarian_room(key, FIXES)? {
@@ -124,6 +153,9 @@ fn fix(config: &Path, key: &str, interval: Duration) -> Result<Value> {
     let now = chrono::Utc::now();
     let (mut handed, mut waiting, mut failed, mut unfixed) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
     for item in list(key)?["items"].as_array().into_iter().flatten() {
+        if sorted && item["hand"]["hand"] != sorting::AGENT {
+            continue;
+        }
         let name = format!("item {}", item["id"]);
         if let Some(at) = last.get(&name) {
             let since = chrono::DateTime::parse_from_rfc3339(at).map(|at| now.signed_duration_since(at));
@@ -148,11 +180,50 @@ fn fix(config: &Path, key: &str, interval: Duration) -> Result<Value> {
     Ok(json!({"handed": handed, "waiting": waiting, "failed": failed, "unfixed": unfixed}))
 }
 
-/// The open items of library key, oldest first.
+/// The open items of library key: the most valued first, those without a value behind them, and the newest first
+/// among equals.
 pub fn list(key: &str) -> Result<Value> {
-    let mut items: Vec<Value> = open_items(key)?.into_values().collect();
-    items.sort_by_key(|item| item["id"].as_i64());
+    let mut items = open_items(key)?;
+    for row in records::in_librarian_room(key, VALUES)? {
+        if let Some(item) = row["question"].as_str().and_then(|title| items.get_mut(title)) {
+            item["value"] = serde_json::from_str(row["answer"].as_str().unwrap_or_default())
+                .map_err(|e| format!("work-value record {}: {e}", row["id"]))?;
+        }
+    }
+    let hands = sorting::hands(key)?;
+    for (title, item) in &mut items {
+        if let Some(hand) = sorting::hand(hands.get(title), item) {
+            item["hand"] = json!({"hand": hand["hand"], "why": hand["why"]});
+        }
+    }
+    let mut items: Vec<Value> = items.into_values().collect();
+    let worth = |item: &Value| item["value"]["value"].as_f64().unwrap_or(-1.0);
+    items.sort_by(|a, b| worth(b).total_cmp(&worth(a)).then_with(|| b["id"].as_i64().cmp(&a["id"].as_i64())));
     Ok(json!({"library": key, "items": items}))
+}
+
+/// Keeps what open items are worth: {"items": [{"id", "value", "by", "why"}]}, a value from 0 to 1 for each. The value
+/// belongs to what the item is about, so it stays when the item is found again with other details, and a later value
+/// takes its place. One wrong row keeps none; an item closed meanwhile is passed over.
+pub fn value(key: &str, given: &str) -> Result<Value> {
+    let given: Value = serde_json::from_str(given).map_err(|e| format!("--work-value reads JSON on standard input: {e}"))?;
+    let rows = given["items"].as_array().ok_or("--work-value needs an items list")?;
+    let titles: BTreeMap<i64, String> =
+        open_items(key)?.into_iter().filter_map(|(title, item)| Some((item["id"].as_i64()?, title))).collect();
+    let (mut keep, mut not_open) = (Vec::new(), Vec::new());
+    for row in rows {
+        let id = row["id"].as_i64().ok_or_else(|| format!("a value needs the id of its item: {row}"))?;
+        let value = row["value"].as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or_else(|| format!("a value is a number from 0 to 1: {row}"))?;
+        let by = row["by"].as_str().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| format!("a value needs by, who gave it: {row}"))?;
+        match titles.get(&id) {
+            Some(title) => keep.push((title, json!({"value": value, "by": by, "why": row["why"]}))),
+            None => not_open.push(id),
+        }
+    }
+    for (title, body) in &keep {
+        records::store(key, "librarian", title, VALUES, &body.to_string(), VALUED)?;
+    }
+    Ok(json!({"library": key, "valued": keep.len(), "not_open": not_open}))
 }
 
 /// The open items by their title: the latest record of each says it was found.

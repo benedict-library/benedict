@@ -11,7 +11,7 @@ given_database= given_secret= given_memory= given_shelf= given_shelf_volume= giv
 given_embed_url= given_embed_model= given_image= given_central=
 shelf_changes=()
 usage() {
-  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--shelf-add NAME=DIR] [--shelf-add-volume NAME=VOLUME[:SUBPATH]] [--shelf-remove NAME|unnamed] [--autostart on|off] [--central new|HOST:PORT] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]'
+  echo 'usage: bin/install-project [--start example|empty | --wiki DIR] [--database sqlite|postgres] [--database-secret-file FILE] [--memory SIZE] [--shelf DIR|none | --shelf-volume NAME [--shelf-subpath DIR]] [--shelf-add NAME=DIR] [--shelf-add-intake NAME=DIR] [--shelf-add-volume NAME=VOLUME[:SUBPATH]] [--shelf-remove NAME|unnamed] [--autostart on|off] [--central new|HOST:PORT] [--librarian on|off] [--semantic on|off] [--embed-url URL [--embed-model NAME]] [--image IMAGE] [--transcript-days N|keep] [--progress json] EXISTING_WORKSPACE [CONFIRMED_COMPOSE_PROFILE.json]'
 }
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
 while [[ ${1:-} == --* ]]; do
@@ -74,6 +74,11 @@ while [[ ${1:-} == --* ]]; do
       # A named shelf, read-only at /shelf/NAME; it can be added to and removed from an installed project.
       [[ $2 == *=* && -d ${2#*=} ]] || { echo '--shelf-add takes NAME=DIR with an existing folder' >&2; exit 2; }
       shelf_changes+=(--add "${2%%=*}=$(cd -- "${2#*=}" && pwd -P)") ;;
+    --shelf-add-intake)
+      # The intake shelf: read-only at /shelf/NAME like a named shelf, writable for the librarian, which puts there
+      # what LIBRARY_INTAKE_CMD brings in.
+      [[ $2 == *=* && -d ${2#*=} ]] || { echo '--shelf-add-intake takes NAME=DIR with an existing folder' >&2; exit 2; }
+      shelf_changes+=(--add-intake "${2%%=*}=$(cd -- "${2#*=}" && pwd -P)") ;;
     --shelf-add-volume)
       [[ $2 == *=* ]] || { echo '--shelf-add-volume takes NAME=VOLUME[:SUBPATH]' >&2; exit 2; }
       shelf_volume=${2#*=}

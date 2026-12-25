@@ -53,7 +53,7 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value, S
                     return Err(err);
                 }
             }
-            local::refresh(config, &library, Some(&path))?;
+            local::refresh(config, &library, &[path])?;
             return Ok(
                 json!({"saved":true,"path":relative,"library":library,"source_record_id":entry["id"]}),
             );

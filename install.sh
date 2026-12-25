@@ -11,8 +11,9 @@
 # (default ~/.local), writes LIBRARY_CONFIG, LIBRARY_DB and LIBRARY_ROOM_SOCKET to ~/.config/benedict/env and sources
 # it from ~/.profile (and ~/.zprofile for zsh, the macOS default; ~/.bash_profile when it exists; skip with
 # --no-profile), and creates the library (of the project you are in, of --folder, empty, or the bundled example with --start example).
-# The room service starts now and at every login (systemd user service or launchd agent); --no-autostart leaves it to
-# you, and an account without its own systemd is told how to start it. --uninstall removes
+# The room service starts now and at every login (systemd user service or launchd agent), and so does the librarian,
+# which keeps the library on a daily schedule as in a Docker installation (--librarian off leaves it out); --no-autostart
+# leaves both to you, and an account without its own systemd is told how to start the room. --uninstall removes
 # what the installer added and keeps the library folder. A benedict or courier already in PREFIX/bin that an earlier
 # install did not put there is kept as NAME.before-benedict and put back when the last library is removed.
 #
@@ -41,6 +42,8 @@
 #   --embed-model NAME [BENEDICT_EMBED_MODEL] its model's name; default: embeddinggemma-2
 #   --no-hooks      [BENEDICT_HOOKS=0]    do not add the plugin to Claude Code and Codex
 #   --no-autostart  [BENEDICT_AUTOSTART=0] do not start the room service now and at login
+#   --librarian on|off [BENEDICT_LIBRARIAN] the librarian's daily cycle beside the room; default: on
+#   --memory SIZE   [BENEDICT_MEMORY]     each service's memory limit (systemd MemoryMax), as in Docker; default: 1G
 #   --shared        [BENEDICT_SHARED=1]   a library several people or agents use (sandboxed room)
 #   --archive FILE  [BENEDICT_ARCHIVE]    a release archive already here; SHA256SUMS must sit beside it
 #   --sha256 HEX                          the expected hash instead of SHA256SUMS
@@ -48,7 +51,7 @@ set -eu
 
 repo=benedict-library/benedict
 # The release whose options this installer uses; it moves with the programs' version (core/tests/version.rs checks).
-release=0.5.0
+release=0.6.0
 version=${BENEDICT_VERSION:-}
 prefix=${BENEDICT_PREFIX:-$HOME/.local}
 name=${BENEDICT_NAME:-}
@@ -58,6 +61,8 @@ folder=${BENEDICT_FOLDER:-}
 archive=${BENEDICT_ARCHIVE:-}
 sha256=
 autostart=${BENEDICT_AUTOSTART:-1}
+librarian=${BENEDICT_LIBRARIAN:-on}
+memory_limit=${BENEDICT_MEMORY:-1G}
 shared=${BENEDICT_SHARED:-0}
 hooks=${BENEDICT_HOOKS:-1}
 semantic=${BENEDICT_SEMANTIC:-}
@@ -77,6 +82,8 @@ while [ $# -gt 0 ]; do
         --sha256) sha256=$2; shift 2 ;;
         --autostart) autostart=1; shift ;;
         --no-autostart) autostart=0; shift ;;
+        --librarian) librarian=$2; shift 2 ;;
+        --memory) memory_limit=$2; shift 2 ;;
         --shared) shared=1; shift ;;
         --no-profile) profile=0; shift ;;
         --no-hooks) hooks=0; shift ;;
@@ -89,6 +96,10 @@ while [ $# -gt 0 ]; do
 done
 say() { echo "benedict: $*"; }
 die() { echo "benedict: $*" >&2; exit 1; }
+case $librarian in on|off) ;; *) die "--librarian takes on or off" ;; esac
+# A size as Docker writes it (1g, 512m) or as systemd does (1G, 512M).
+case $memory_limit in ''|*[!0-9KMGTkmgt]*|[!0-9]*) die "--memory is a size such as 1G or 512M" ;; esac
+memory_limit=$(printf %s "$memory_limit" | tr kmgt KMGT)
 # Standard input is this script under "curl | sh", so the answer comes from the terminal. No terminal: no answer.
 terminal=${BENEDICT_TERMINAL:-/dev/tty}
 agreed() {
@@ -158,15 +169,23 @@ if [ "$name" = library ]; then
     envfile=$config_dir/env
     unit_name=benedict-room.service
     label=library.benedict.room
+    keeper_name=benedict-librarian.service
+    keeper_label=library.benedict.librarian
 else
     envfile=$config_dir/$name.env
     unit_name=benedict-room-$name.service
     label=library.benedict.room.$name
+    keeper_name=benedict-librarian-$name.service
+    keeper_label=library.benedict.librarian.$name
 fi
 # The embedding server and its model, one for all libraries of the account.
 embedder=${XDG_DATA_HOME:-$HOME/.local/share}/benedict-embedder
 unit=$HOME/.config/systemd/user/$unit_name
 agent=$HOME/Library/LaunchAgents/$label.plist
+keeper_unit=$HOME/.config/systemd/user/$keeper_name
+keeper_agent=$HOME/Library/LaunchAgents/$keeper_label.plist
+# The librarian's cycle as install-project runs it: once a day, for a year, then systemd or launchd starts it again.
+keeper_args="librarian --iterations 365 --interval 86400"
 
 if [ $uninstall = 1 ]; then
     # Given only a name, the library's folder is the one its settings name.
@@ -176,6 +195,8 @@ if [ $uninstall = 1 ]; then
     fi
     if [ -f "$unit" ]; then systemctl --user disable --now "$unit_name" 2>/dev/null || true; rm -f "$unit"; fi
     if [ -f "$agent" ]; then launchctl unload "$agent" 2>/dev/null || true; rm -f "$agent"; fi
+    if [ -f "$keeper_unit" ]; then systemctl --user disable --now "$keeper_name" 2>/dev/null || true; rm -f "$keeper_unit"; fi
+    if [ -f "$keeper_agent" ]; then launchctl unload "$keeper_agent" 2>/dev/null || true; rm -f "$keeper_agent"; fi
     rm -f "$envfile"
     if [ -f "$list" ]; then
         { grep -vxF "$library" "$list" || true; } > "$list.benedict-tmp" && mv "$list.benedict-tmp" "$list"
@@ -251,6 +272,8 @@ if awk -v a="$got" -v b="$release" 'BEGIN { split(a, x, "."); split(b, y, "."); 
     die "this installer is for Benedict $release and $archive_name holds $got; install $got with its own installer: https://raw.githubusercontent.com/$repo/v$got/install.sh"
 fi
 mkdir -p "$bin"
+replaced=0
+cmp -s "$unpacked/benedict" "$bin/benedict" 2>/dev/null || replaced=1
 for program in benedict courier; do
     # A program of the same name that an earlier install did not put there (another tool's courier, a wrapper of your
     # own) is kept beside it as NAME.before-benedict; removing the last library puts it back.
@@ -259,6 +282,8 @@ for program in benedict courier; do
         mv "$bin/$program" "$bin/$program.before-benedict"
         say "kept the $program that was in $bin as $program.before-benedict; --uninstall puts it back"
     fi
+    # The same program stays the very file the running rooms started from, so their gates can start it.
+    cmp -s "$unpacked/$program" "$bin/$program" 2>/dev/null && continue
     cp "$unpacked/$program" "$bin/$program.new" && chmod 755 "$bin/$program.new" && mv -f "$bin/$program.new" "$bin/$program"
 done
 
@@ -379,6 +404,13 @@ if [ $semantic = on ]; then
     fi
 fi
 
+# Settings of your own (another embedding server, a judge, gate commands) go in the library's settings.env, one
+# NAME=VALUE a line: the shell, the room and the librarian read it after these, and the installer never writes it.
+# The programs inside a shared library's sandbox may write the library's folder, and what they wrote there must not be
+# run by the owner's shell outside it, so a shared library's settings sit beside the owner's own.
+settings=$library/settings.env
+[ "$shared" = 1 ] && settings=$config_dir/$name.settings.env
+echo "if [ -f \"$settings\" ]; then set -a; . \"$settings\"; set +a; fi" >> "$envfile"
 # An account without a systemd of its own (a container, WSL without systemd) cannot keep the room running for it.
 if [ $autostart = 1 ] && [ "$(uname -s)" != Darwin ] && ! systemctl --user show-environment >/dev/null 2>&1; then
     autostart=0
@@ -387,6 +419,40 @@ fi
 if [ $autostart = 1 ]; then
     shared_env=
     [ "$shared" = 1 ] && shared_env=1
+    # The room and the librarian read the same library with the same settings.
+    plist_env() {
+        echo '<key>EnvironmentVariables</key><dict>'
+        echo "<key>LIBRARY_CONFIG</key><string>$library/library.json</string>"
+        echo "<key>LIBRARY_DB</key><string>$library/library.sqlite3</string>"
+        echo "<key>LIBRARY_ROOM_SOCKET</key><string>$library/rooms.sock</string>"
+        [ -n "$shared_env" ] && echo "<key>LIBRARY_SHARED</key><string>1</string>"
+        echo "<key>LIBRARY_CARE</key><string>1</string>"
+        if [ $semantic = on ]; then
+            echo "<key>LIBRARY_EMBED_URL</key><string>$LIBRARY_EMBED_URL</string>"
+            echo "<key>LIBRARY_EMBED_MODEL</key><string>$LIBRARY_EMBED_MODEL</string>"
+            [ -z "${LIBRARY_EMBED_SERVER:-}" ] || echo "<key>LIBRARY_EMBED_SERVER</key><string>$LIBRARY_EMBED_SERVER</string>"
+        fi
+        echo '</dict>'
+    }
+    # launchd has no file of settings to read, so a shell reads settings.env before it starts the program.
+    with_settings() {
+        printf '<string>/bin/sh</string><string>-c</string><string>%s</string><string>%s</string>' \
+            'if [ -f "$0" ]; then set -a; . "$0"; set +a; fi; exec "$@"' "$settings"
+    }
+    unit_env() {
+        echo "Environment=LIBRARY_CONFIG=$library/library.json"
+        echo "Environment=LIBRARY_DB=$library/library.sqlite3"
+        echo "Environment=LIBRARY_ROOM_SOCKET=$library/rooms.sock"
+        [ -n "$shared_env" ] && echo "Environment=LIBRARY_SHARED=1"
+        echo "Environment=LIBRARY_CARE=1"
+        if [ $semantic = on ]; then
+            echo "Environment=LIBRARY_EMBED_URL=$LIBRARY_EMBED_URL"
+            echo "Environment=LIBRARY_EMBED_MODEL=$LIBRARY_EMBED_MODEL"
+            [ -z "${LIBRARY_EMBED_SERVER:-}" ] || echo "Environment=LIBRARY_EMBED_SERVER=$LIBRARY_EMBED_SERVER"
+        fi
+        echo "EnvironmentFile=-$settings"
+        echo "MemoryMax=$memory_limit"
+    }
     if [ "$(uname -s)" = Darwin ]; then
         mkdir -p "$(dirname "$agent")"
         {
@@ -394,24 +460,31 @@ if [ $autostart = 1 ]; then
             echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
             echo '<plist version="1.0"><dict>'
             echo "<key>Label</key><string>$label</string>"
-            echo "<key>ProgramArguments</key><array><string>$bin/benedict</string><string>room</string><string>serve</string></array>"
-            echo '<key>EnvironmentVariables</key><dict>'
-            echo "<key>LIBRARY_CONFIG</key><string>$library/library.json</string>"
-            echo "<key>LIBRARY_DB</key><string>$library/library.sqlite3</string>"
-            echo "<key>LIBRARY_ROOM_SOCKET</key><string>$library/rooms.sock</string>"
-            [ -n "$shared_env" ] && echo "<key>LIBRARY_SHARED</key><string>1</string>"
-            echo "<key>LIBRARY_CARE</key><string>1</string>"
-            if [ $semantic = on ]; then
-                echo "<key>LIBRARY_EMBED_URL</key><string>$LIBRARY_EMBED_URL</string>"
-                echo "<key>LIBRARY_EMBED_MODEL</key><string>$LIBRARY_EMBED_MODEL</string>"
-                [ -z "${LIBRARY_EMBED_SERVER:-}" ] || echo "<key>LIBRARY_EMBED_SERVER</key><string>$LIBRARY_EMBED_SERVER</string>"
-            fi
-            echo '</dict>'
+            echo "<key>ProgramArguments</key><array>$(with_settings)<string>$bin/benedict</string><string>room</string><string>serve</string></array>"
+            plist_env
             echo '<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>'
             echo '</dict></plist>'
         } > "$agent"
         launchctl unload "$agent" 2>/dev/null || true
         launchctl load "$agent"
+        if [ $librarian = on ]; then
+            {
+                echo '<?xml version="1.0" encoding="UTF-8"?>'
+                echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+                echo '<plist version="1.0"><dict>'
+                echo "<key>Label</key><string>$keeper_label</string>"
+                printf '<key>ProgramArguments</key><array>%s<string>%s</string>' "$(with_settings)" "$bin/benedict"
+                for a in $keeper_args; do printf '<string>%s</string>' "$a"; done
+                echo '</array>'
+                plist_env
+                echo '<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>'
+                echo '</dict></plist>'
+            } > "$keeper_agent"
+            launchctl unload "$keeper_agent" 2>/dev/null || true
+            launchctl load "$keeper_agent"
+        elif [ -f "$keeper_agent" ]; then
+            launchctl unload "$keeper_agent" 2>/dev/null || true; rm -f "$keeper_agent"
+        fi
     else
         mkdir -p "$(dirname "$unit")"
         {
@@ -419,29 +492,64 @@ if [ $autostart = 1 ]; then
             echo "Description=Benedict room service ($name)"
             echo
             echo '[Service]'
-            echo "Environment=LIBRARY_CONFIG=$library/library.json"
-            echo "Environment=LIBRARY_DB=$library/library.sqlite3"
-            echo "Environment=LIBRARY_ROOM_SOCKET=$library/rooms.sock"
-            [ -n "$shared_env" ] && echo "Environment=LIBRARY_SHARED=1"
-            echo "Environment=LIBRARY_CARE=1"
-            if [ $semantic = on ]; then
-                echo "Environment=LIBRARY_EMBED_URL=$LIBRARY_EMBED_URL"
-                echo "Environment=LIBRARY_EMBED_MODEL=$LIBRARY_EMBED_MODEL"
-                [ -z "${LIBRARY_EMBED_SERVER:-}" ] || echo "Environment=LIBRARY_EMBED_SERVER=$LIBRARY_EMBED_SERVER"
-            fi
+            unit_env
             echo "ExecStart=$bin/benedict room serve"
             echo 'Restart=on-failure'
             echo
             echo '[Install]'
             echo 'WantedBy=default.target'
         } > "$unit"
+        if [ $librarian = on ]; then
+            {
+                echo '[Unit]'
+                echo "Description=Benedict librarian ($name)"
+                echo "After=$unit_name"
+                echo
+                echo '[Service]'
+                unit_env
+                echo "ExecStart=$bin/benedict $keeper_args"
+                # It ends well after its last planned cycle, and goes on with the next ones.
+                echo 'Restart=always'
+                echo
+                echo '[Install]'
+                echo 'WantedBy=default.target'
+            } > "$keeper_unit"
+        elif [ -f "$keeper_unit" ]; then
+            systemctl --user disable --now "$keeper_name" 2>/dev/null || true; rm -f "$keeper_unit"
+        fi
         systemctl --user daemon-reload
         systemctl --user enable "$unit_name"
         # Restart, not start: after an upgrade the room runs the new program.
         systemctl --user restart "$unit_name"
+        if [ $librarian = on ]; then
+            systemctl --user enable "$keeper_name"
+            systemctl --user restart "$keeper_name"
+        fi
     fi
     say "the room service ($name) is running and starts at login (--no-autostart to leave it to you)"
+    [ $librarian = off ] || say "the librarian ($name) keeps the library once a day (--librarian off to leave it out)"
 fi
+# The other libraries of the account run the same program: when it was replaced, their running rooms and librarians
+# restart with the new one, since a room whose program file was replaced cannot start its gate's commands.
+restarted=
+if [ $replaced = 1 ] && [ "$(uname -s)" = Darwin ]; then
+    for p in "$HOME"/Library/LaunchAgents/library.benedict.*.plist; do
+        [ -f "$p" ] && [ "$p" != "$agent" ] && [ "$p" != "$keeper_agent" ] &&
+            grep -qF "<string>$bin/benedict</string>" "$p" && launchctl list "$(basename "$p" .plist)" >/dev/null 2>&1 || continue
+        launchctl unload "$p" 2>/dev/null || true
+        launchctl load "$p"
+        restarted="$restarted $(basename "$p" .plist)"
+    done
+elif [ $replaced = 1 ] && systemctl --user show-environment >/dev/null 2>&1; then
+    for u in "$HOME"/.config/systemd/user/benedict-*.service; do
+        n=$(basename "$u")
+        [ -f "$u" ] && [ "$n" != "$unit_name" ] && [ "$n" != "$keeper_name" ] &&
+            grep -qF "ExecStart=$bin/benedict " "$u" && systemctl --user is-active --quiet "$n" || continue
+        systemctl --user restart "$n"
+        restarted="$restarted ${n%.service}"
+    done
+fi
+[ -z "$restarted" ] || say "restarted with the new program:$restarted"
 # The hook finds the first library's settings file, so the plugin comes with that library.
 if [ "$name" = library ] && [ "$hooks" = 1 ]; then
     add_plugin claude install "Claude Code" uninstall || true
@@ -455,6 +563,7 @@ else
 fi
 if [ "$shared" = 1 ]; then
     say "a shared library: its room runs in the sandbox; give each caller a pass with: benedict gate pass add NAME"
+    say "settings of your own go in $settings, which the programs inside the sandbox cannot write"
 fi
 if [ $autostart = 1 ]; then
     say "then: benedict search WORDS / benedict read PAGE.md"

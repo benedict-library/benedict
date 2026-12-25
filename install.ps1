@@ -49,7 +49,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Repo = 'benedict-library/benedict'
 # The release whose options this installer uses; it moves with the programs' version (core/tests/version.rs checks).
-$Release = '0.5.0'
+$Release = '0.6.0'
 $Target = 'x86_64-pc-windows-gnu'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if (-not $Prefix) { $Prefix = Join-Path $env:LOCALAPPDATA 'benedict' }

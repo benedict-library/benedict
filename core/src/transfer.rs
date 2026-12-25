@@ -9,7 +9,7 @@ use std::{io::Write, path::Path, process::Stdio};
 
 type Result<T> = std::result::Result<T, String>;
 
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 10] = [
     "benedict_room_records",
     "benedict_catalog",
     "benedict_lengths",
@@ -18,6 +18,8 @@ const TABLES: [&str; 8] = [
     "benedict_vectors",
     "benedict_vector_identity",
     "benedict_embed_pace",
+    "benedict_shelf_text",
+    "benedict_read_pace",
 ];
 
 fn sql(e: rusqlite::Error) -> String {

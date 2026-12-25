@@ -323,7 +323,8 @@ const OLD_TABLE: &str = "doseogwan_room_records";
 
 fn postgres_schema() -> String {
     format!(
-        "BEGIN;
+        "SET lock_timeout = {};
+        BEGIN;
         DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('benedict_room_records')); END $$;
         DO $$ BEGIN
             IF to_regclass('{OLD_TABLE}') IS NOT NULL AND to_regclass('benedict_room_records') IS NULL THEN
@@ -335,6 +336,7 @@ fn postgres_schema() -> String {
         ALTER TABLE benedict_room_records {};
         SELECT {COLUMNS} FROM benedict_room_records LIMIT 0;
         COMMIT;",
+        crate::index_store::WRITE_WAIT.as_millis(),
         ADDED_COLUMNS
             .map(|c| format!("ADD COLUMN IF NOT EXISTS {c} TEXT NOT NULL DEFAULT ''"))
             .join(", ")
@@ -447,6 +449,9 @@ pub(crate) fn persist(
     if !matches!(extra.kind, "event" | "record") {
         return Err("a room record kind is event or record".into());
     }
+    // Every way into the records comes through here, so a secret value a caller passes is taken out here.
+    let [question, query, answer, source] = [question, query, answer, source].map(crate::secrets::mask);
+    let (question, query, answer, source) = (question.as_str(), query.as_str(), answer.as_str(), source.as_str());
     let project = project()?;
     let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let mut fields = scope(library, &project)?;
@@ -588,7 +593,7 @@ pub(crate) fn asked(library: &str, question: &str, query: &str, limit: usize) ->
     let project = project()?;
     let params = scope(library, &project)?;
     // First only the questions, so a long record history stays cheap; then the chosen rows in full.
-    // A filed answer is its page among the hits; only the ones still kept as records are listed (#188).
+    // A filed answer is its page among the hits; only the ones still kept as records are listed.
     let filter = "kind='record' AND answer<>'' AND filed_at=''";
     let heads: Vec<(i64, String, String)> = match backend()? {
         Database::Sqlite(ref path) => {
@@ -795,13 +800,37 @@ pub(crate) fn unfiled(library: &str) -> Result<u64, String> {
 
 /// Saved answers the librarian has neither filed nor judged, oldest first.
 pub(crate) fn unjudged(library: &str, limit: usize) -> Result<Vec<Value>, String> {
-    rows_where(
-        library,
-        "o.kind='record' AND o.filed_at='' AND o.question<>'' AND o.answer<>'' AND NOT EXISTS (
+    // Answers never tried come first; an answer whose judgement failed waits behind them and is tried again until it
+    // has failed PICK_TRIES times, so one failing answer cannot hold up the ones after it.
+    let mut rows = rows_where(library, &format!("{UNJUDGED} AND {} = 0", failures("o")), "", limit)?;
+    if rows.len() < limit {
+        rows.extend(rows_where(
+            library,
+            &format!("{UNJUDGED} AND {f} > 0 AND {f} < {PICK_TRIES}", f = failures("o")),
+            "",
+            limit - rows.len(),
+        )?);
+    }
+    Ok(rows)
+}
+
+/// Saved answers whose judgement has failed PICK_TRIES times: left for the operator.
+pub(crate) fn given_up(library: &str) -> Result<Vec<Value>, String> {
+    rows_where(library, &format!("{UNJUDGED} AND {} >= {PICK_TRIES}", failures("o")), "", 1000)
+}
+
+/// How many times the judgement of one saved answer may fail before it is left for the operator.
+pub(crate) const PICK_TRIES: usize = 3;
+
+const UNJUDGED: &str = "o.kind='record' AND o.filed_at='' AND o.question<>'' AND o.answer<>'' AND NOT EXISTS (
             SELECT 1 FROM benedict_room_records d WHERE d.project=o.project AND d.library=o.library
-            AND d.room='librarian' AND d.query='librarian/pick' AND d.question='record ' || o.id)",
-        "",
-        limit,
+            AND d.room='librarian' AND d.query='librarian/pick' AND d.question='record ' || o.id)";
+
+/// The number of failed judgements the librarian room keeps for row `o`.
+fn failures(o: &str) -> String {
+    format!(
+        "(SELECT count(*) FROM benedict_room_records f WHERE f.project={o}.project AND f.library={o}.library
+            AND f.room='librarian' AND f.query='librarian/pick-failed' AND f.question='record ' || {o}.id)"
     )
 }
 
@@ -871,12 +900,13 @@ fn rows_where(library: &str, filter: &str, lookup: &str, limit: usize) -> Result
 }
 
 /// Who used what: one row per record after `after`, oldest first, without the words of questions and answers. `did` is
-/// search, read, save or the room's name; `sources` are the pages found, read or cited. Continue with `last`.
+/// search, read, show (a work opened), save or the room's name; `sources` are the pages found, read or cited, or the
+/// work opened; `session` is the conversation that did it, empty when none was named. Continue with `last`.
 fn activity(library: Option<&str>, after: i64, limit: usize) -> Result<Value, String> {
     let project = project()?;
     let (after_text, limit_text) = (after.to_string(), limit.to_string());
     let one = library.unwrap_or("");
-    let columns = "id,at,agent,library,room,kind,query,source";
+    let columns = "id,at,agent,library,room,kind,query,source,session";
     let filter = |p: &str, l: &str, a: &str, n: &str| {
         format!("project={p} AND ({l}='' OR library={l}) AND id>{a} ORDER BY id LIMIT {n}")
     };
@@ -929,10 +959,11 @@ SELECT row_to_json(r) FROM (SELECT {columns} FROM benedict_room_records WHERE {}
             let did = match (text("room"), text("kind")) {
                 (_, "record") => "save",
                 ("reading", _) if text("query").is_empty() => "read",
+                ("reading", _) if text("query").starts_with("work/") && text("query").ends_with("/shown") => "show",
                 ("reading", _) => "work",
                 (room, _) => room,
             };
-            json!({"id":r["id"],"at":r["at"],"agent":r["agent"],"library":r["library"],"did":did,
+            json!({"id":r["id"],"at":r["at"],"agent":r["agent"],"library":r["library"],"session":text("session"),"did":did,
                 "sources":sources(did, text("source"))})
         })
         .collect();
@@ -947,7 +978,7 @@ fn sources(did: &str, source: &str) -> Vec<String> {
             .iter()
             .filter_map(|hit| hit["path"].as_str().map(str::to_owned))
             .collect(),
-        "read" => vec![source.to_owned()],
+        "read" | "show" => vec![source.to_owned()],
         "save" => source.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
         _ => Vec::new(),
     }

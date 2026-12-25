@@ -19,6 +19,17 @@ fn database() -> Option<String> {
     url
 }
 
+/// A new empty database beside the one in `url`, and its URI.
+fn own_database(url: &str, name: &str) -> String {
+    // Two commands: CREATE DATABASE cannot run inside the transaction one -c of two statements makes.
+    let (drop, create) = (format!("DROP DATABASE IF EXISTS {name}"), format!("CREATE DATABASE {name}"));
+    let status = Command::new("psql").args([url, "-v", "ON_ERROR_STOP=1", "-q", "-c", &drop, "-c", &create]).status().unwrap();
+    assert!(status.success());
+    let (base, query) = url.split_once('?').map_or((url, ""), |(b, q)| (b, q));
+    let (server, _) = base.rsplit_once('/').unwrap();
+    if query.is_empty() { format!("{server}/{name}") } else { format!("{server}/{name}?{query}") }
+}
+
 /// A stand-in embedding server that counts the texts it embeds.
 fn embedder(asked: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -161,8 +172,54 @@ fn semantic_search_and_the_librarian_work_on_postgresql() {
 }
 
 #[test]
+fn the_librarian_reads_a_pdf_on_the_shelf_into_postgresql() {
+    let Some(url) = database() else { return };
+    let (url, library) = (Some(url.as_str()), Library::new("shelf-text"));
+    let shelf = library.path().join("shelf");
+    fs::create_dir_all(&shelf).unwrap();
+    fs::write(shelf.join("report.pdf"), b"%PDF-1.7\0binary").unwrap();
+    let registry = json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","shelf_root":"shelf","central":true}}});
+    fs::write(library.path().join("library.json"), registry.to_string()).unwrap();
+    let reader = library.path().join("reader.sh");
+    fs::write(&reader, "#!/bin/sh\nprintf 'The harvest ledger, pages %s' \"$2\" > \"$3\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reader, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cycle = || {
+        let out = library
+            .cmd(url)
+            .args(["librarian", "--iterations", "1", "--interval", "1"])
+            .env("BENEDICT_READER", &reader)
+            .env("LIBRARY_SHELF_READ", "pdf")
+            .output()
+            .unwrap();
+        let rows = String::from_utf8(out.stdout).unwrap();
+        let last = rows.lines().last().unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        serde_json::from_str::<Value>(last).unwrap()
+    };
+    let row = cycle();
+    let step = &row["steps"]["shelf_text"];
+    assert_eq!((&step["status"], &step["read"], &step["left"]), (&json!("ok"), &json!(1), &json!(0)), "{row}");
+    // The next cycle finds it read and reads nothing again.
+    assert_eq!(cycle()["steps"]["shelf_text"]["read"], 0);
+    let _room = common::Room::start(|| library.cmd(url));
+    let found = library.run(url, &["search", "harvest ledger"]);
+    let hit = found["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["path"] == "shelf:report.pdf")
+        .unwrap_or_else(|| panic!("the read PDF is found: {found}"));
+    assert!(hit.get("changed").is_none_or(|c| c == false), "{hit}");
+    assert!(!library.path().join("library.sqlite3").exists(), "nothing went to SQLite");
+}
+
+#[test]
 fn a_sqlite_database_moves_over_whole_and_once() {
     let Some(url) = database() else { return };
+    // Records move with their numbers, which other tests' records in a shared database already hold: this one has its own.
+    let url = own_database(&url, &format!("benedict_move_{}", std::process::id()));
     let (url, library) = (Some(url.as_str()), Library::new("move"));
     library.librarian(None);
     let (saved, before) = {
@@ -196,3 +253,45 @@ fn a_sqlite_database_moves_over_whole_and_once() {
     assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already has rows"));
 }
 
+/// Reading the shelf asks the database while the index is being written. Both ways of writing while reading are here:
+/// a first index, and more changed documents than are held in memory. The wiki is large enough that the writing
+/// session has the lock, if it takes one, well before the shelf is read.
+#[test]
+fn an_index_written_while_the_shelf_is_read_does_not_wait_for_itself() {
+    let Some(url) = database() else { return };
+    let (url, library) = (Some(url.as_str()), Library::new("self-lock"));
+    fs::create_dir_all(library.path().join("shelf")).unwrap();
+    let registry = json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","shelf_root":"shelf","central":true}}});
+    fs::write(library.path().join("library.json"), registry.to_string()).unwrap();
+    let write_pages = |edition: &str| {
+        for page in 0..2100 {
+            let words: String = (0..60).map(|w| format!("{edition}{page}x{w} ")).collect();
+            fs::write(library.path().join(format!("wiki/page{page}.md")), format!("# Page {page}\n\n{words}\n")).unwrap();
+        }
+    };
+    let index = || {
+        let out = library.path().join("index.json");
+        let mut child = library.cmd(url).arg("index").stdout(fs::File::create(&out).unwrap()).spawn().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(100);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > end {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the index waits for its own lock");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.success());
+        serde_json::from_slice::<Value>(&fs::read(&out).unwrap()).unwrap()
+    };
+    // The library starts with three pages of its own.
+    write_pages("first");
+    assert_eq!(index()["documents"], 2103);
+    write_pages("second");
+    let row = index();
+    assert_eq!((&row["documents"], &row["changed"]), (&json!(2103), &json!(2100)), "{row}");
+    assert_eq!(index()["changed"], 0);
+}

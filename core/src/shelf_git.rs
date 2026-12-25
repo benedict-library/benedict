@@ -1,5 +1,5 @@
 //! A shelf that is a git project: the documents are the ones git counts as part of it.
-use crate::shelf::{Original, compose_hangul, open_original};
+use crate::shelf::{Original, Shelf, compose_hangul, open_original};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,7 +31,7 @@ pub fn project(folder: &str, library: &Path) -> Result<(PathBuf, String, Value)>
 /// The number of the project's documents, which a person is told; the index also counts the parts of long ones.
 pub fn count(row: &Value, root: &Path) -> Result<u64> {
     let mut documents = 0;
-    self::documents(row, root, &mut |_, _| {
+    self::documents(row, &Shelf::Folder(root.to_path_buf()), &mut |_, _| {
         documents += 1;
         Ok(())
     })?;
@@ -44,8 +44,11 @@ fn inside(root: &Path) -> bool {
 }
 
 /// The text documents of a library's shelf: git's when the registry row says `shelf_git`, else every one in the folder.
-pub fn documents(row: &Value, root: &Path, visit: &mut dyn FnMut(String, String) -> Result<()>) -> Result<()> {
-    if row["shelf_git"] == true { each(root, visit) } else { crate::shelf::each(root, visit) }
+pub fn documents(row: &Value, shelf: &Shelf, visit: &mut dyn FnMut(String, String) -> Result<()>) -> Result<()> {
+    match shelf.root() {
+        Some(root) if row["shelf_git"] == true => each(root, visit),
+        _ => crate::shelf::each(shelf, visit),
+    }
 }
 
 /// Hand each text document to `visit` as `shelf::each` does: tracked ones and new ones git does not ignore, so installed
@@ -53,7 +56,7 @@ pub fn documents(row: &Value, root: &Path, visit: &mut dyn FnMut(String, String)
 fn each(root: &Path, visit: &mut dyn FnMut(String, String) -> Result<()>) -> Result<()> {
     for name in names(root)? {
         let name = compose_hangul(&name);
-        if let Ok(Original::Text(text, _)) = open_original(root, &name) {
+        if let Ok(Original::Text(text, _)) = open_original(&Shelf::Folder(root.to_path_buf()), &name) {
             let text = text.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(text);
             visit(format!("shelf:{name}"), text)?;
         }
@@ -78,8 +81,8 @@ fn document(name: &str) -> bool {
 /// Adds to `hash` the path, size and modified time of each document of a project folder, so a document that is written,
 /// changed or deleted changes the mark without being read. Other shelves are followed by the schedule alone: a large one
 /// on a network drive is too much to list twice a minute.
-pub fn mark(row: &Value, root: Option<&Path>, hash: &mut Sha256) -> Result<()> {
-    let Some(root) = root.filter(|_| row["shelf_passages"] == true) else { return Ok(()) };
+pub fn mark(row: &Value, shelf: Option<&Shelf>, hash: &mut Sha256) -> Result<()> {
+    let Some(root) = shelf.and_then(Shelf::root).filter(|_| row["shelf_passages"] == true) else { return Ok(()) };
     let mut names = if row["shelf_git"] == true { names(root)? } else { listed(root) };
     names.sort();
     for name in names {

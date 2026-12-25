@@ -116,15 +116,21 @@ fn schema(sqlite: bool) -> String {
     )
 }
 
+/// The index tables, made when they are missing. A session waits for a lock as long as SQLite does and then fails:
+/// PostgreSQL by itself waits without end.
 pub(crate) fn postgres_schema() -> String {
     format!(
-        "BEGIN;
+        "SET lock_timeout = {};
+        BEGIN;
         DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('benedict_index')); END $$;
         {}
         {}
+        {}
         COMMIT;\n",
+        WRITE_WAIT.as_millis(),
         schema(false),
-        vector_schema(false)
+        vector_schema(false),
+        crate::shelf_text::POSTGRES_SCHEMA
     )
 }
 
@@ -556,7 +562,9 @@ pub(crate) fn write(
             Ok(state)
         }
         Database::Postgres(url) => {
-            // Rows reach a temporary table through COPY while the documents are read.
+            // Rows reach a temporary table through COPY while the documents are read. Reading them asks the database
+            // too (the shelf text), over a connection that takes the index lock for its schema, so this transaction
+            // takes that lock only when every document is in: held during COPY, it would wait for itself without end.
             let errors = tempfile::tempfile().map_err(io_error)?;
             let mut child = psql(&url)?
                 .stdin(Stdio::piped())
@@ -571,7 +579,6 @@ pub(crate) fn write(
             head.push_str(&postgres_schema());
             head.push_str(
                 "BEGIN;
-                DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('benedict_index')); END $$;
                 CREATE TEMP TABLE benedict_staged (kind TEXT NOT NULL, path TEXT NOT NULL,
                     word TEXT NOT NULL, num BIGINT NOT NULL, title TEXT NOT NULL,
                     summary TEXT NOT NULL, hash TEXT NOT NULL) ON COMMIT DROP;
@@ -598,7 +605,8 @@ pub(crate) fn write(
                     return Ok(None);
                 };
                 let documents = state.documents.to_string();
-                let mut tail = String::new();
+                let mut tail =
+                    String::from("DO $$ BEGIN PERFORM pg_advisory_xact_lock(hashtext('benedict_index')); END $$;\n");
                 pg_variables(
                     &mut tail,
                     &Fields::from([

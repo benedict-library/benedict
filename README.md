@@ -34,6 +34,7 @@ benedict read PATH         # read the original the search names
 - **Claude Code · Codex:** on Linux and macOS the installer adds a plugin that begins a conversation with the library and brings its earlier answers and the sentences nearest each request; they go with the request to the model your agent uses (Codex asks you to trust it in `/hooks`). Leave it out with `--no-hooks`. [Hooks](docs/hooks.md)
 - **Search by words and by meaning:** the installer also sets up a small embedding server on your computer (340 MB once, 0.5 to 0.7 GB of memory while the room runs), so a question finds a document that says it in other words or another language. Words work at once; meaning follows in the background. Leave it out with `--semantic off` (Windows: `$env:BENEDICT_SEMANTIC='off'` first). [Embedding](docs/embedding.md)
 - **No documents yet:** try the example library. Linux · macOS end the line with `sh -s -- --start example`; Windows runs `$env:BENEDICT_START='example'` first.
+- **The librarian runs beside the room** on Linux and macOS: once a day it refreshes the index and looks for work the library needs, such as broken links. Leave it out with `--librarian off`.
 - **The room starts by itself:** now and at every sign-in. To start it yourself (`benedict room serve`), add `--no-autostart` (Windows: `$env:BENEDICT_AUTOSTART='0'` first). An account without its own systemd, such as a container, is told to start it.
 - **Another library:** run it again with `--name work` (`-Name work`).
 - **Shared with other people or agents:** `--shared` (`-Shared`) runs the room in the operating system's sandbox; see [the gate](docs/gate.md).
@@ -85,7 +86,7 @@ benedict read PATH         # read the original the search names
 
 ## Install with Docker
 
-Use this for the librarian schedule, semantic search and PostgreSQL. You need Docker and jq (Ubuntu on [WSL 2](https://docs.docker.com/desktop/features/wsl/) on Windows).
+Use this for PostgreSQL, or to keep the library in containers. The one-line install above already runs the librarian and searches by meaning. You need Docker and jq (Ubuntu on [WSL 2](https://docs.docker.com/desktop/features/wsl/) on Windows).
 
 ```bash
 git clone https://github.com/benedict-library/benedict.git

@@ -639,6 +639,8 @@ fn shelf_name(name: &str) -> Result<(), String> {
 /// Named shelves of an installed project, added and removed in its profile. Each is read-only at
 /// `/shelf/NAME`, under the empty shelf of a project installed without one, so `shelf:NAME/PATH`
 /// names an original and the wiki, the index of other documents and the vectors stay as they are.
+/// An intake shelf (`--add-intake NAME=DIR`) is a folder the librarian alone may write: the intake folder
+/// where LIBRARY_INTAKE_CMD puts what it brings in (LIBRARY_INTAKE_DIR names it when it is not `intake`).
 /// A project that reads one unnamed shelf at `/shelf` gives it up first (`--remove unnamed`):
 /// a mount inside a user's folder would need a new folder in it. A refused change leaves the profile as it was.
 pub(crate) fn change_shelves(profile: &mut Value, changes: &[(&str, &str)]) -> Result<Value, String> {
@@ -687,7 +689,7 @@ pub(crate) fn change_shelves(profile: &mut Value, changes: &[(&str, &str)]) -> R
                 removed.push(value.to_string());
                 continue;
             }
-            "--add" | "--add-volume" => {
+            "--add" | "--add-volume" | "--add-intake" => {
                 let (name, source) = value.split_once('=').ok_or_else(|| format!("{option} takes NAME=SOURCE: {value}"))?;
                 shelf_name(name)?;
                 match &base {
@@ -701,7 +703,7 @@ pub(crate) fn change_shelves(profile: &mut Value, changes: &[(&str, &str)]) -> R
                     return Err(format!("this project already has a shelf named {name}; remove it first"));
                 }
                 let target = format!("/shelf/{name}");
-                if *option == "--add" {
+                if *option != "--add-volume" {
                     let host = host_path(source)?;
                     let wiki = room.iter().find(|m| m["target"] == "/data/wiki" && m["type"] == "bind").and_then(|m| m["source"].as_str().map(|s| s.replace("$$", "$")));
                     if wiki.as_deref().map(Path::new).is_some_and(|w| w.starts_with(host) || host.starts_with(w)) {
@@ -733,7 +735,12 @@ pub(crate) fn change_shelves(profile: &mut Value, changes: &[(&str, &str)]) -> R
         };
         for service in SHELF_SERVICES {
             let mut mounts = mounts_of(&next, service)?;
-            mounts.push(mount.clone());
+            let mut mount = mount.clone();
+            // The intake shelf is where the librarian writes what LIBRARY_INTAKE_CMD brings; the others read it.
+            if *option == "--add-intake" && service == "librarian" {
+                mount["read_only"] = json!(false);
+            }
+            mounts.push(mount);
             next["services"][service]["volumes"] = json!(mounts);
         }
         added.push(value.split_once('=').map_or(*value, |(n, _)| n).to_string());
@@ -753,7 +760,7 @@ pub(crate) fn change_shelves(profile: &mut Value, changes: &[(&str, &str)]) -> R
     Ok(json!({"shelves":shelves,"added":added,"removed":removed}))
 }
 
-/// `setup --shelves PROFILE [--add NAME=DIR] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME]...`
+/// `setup --shelves PROFILE [--add NAME=DIR] [--add-intake NAME=DIR] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME]...`
 fn shelves(args: &[String]) -> Result<(), String> {
     let (file, rest) = args.split_first().ok_or("setup --shelves needs the profile file")?;
     if rest.len() % 2 != 0 {
@@ -843,6 +850,19 @@ mod shelf_tests {
         assert!(change_shelves(&mut profile, &[("--add", "team=/srv/other")]).unwrap_err().contains("team"));
     }
     #[test]
+    fn an_intake_shelf_is_written_by_the_librarian_alone() {
+        let mut profile = installed(&["--shelf", "none"]);
+        change_shelves(&mut profile, &[("--add-intake", "intake=/srv/intake")]).unwrap();
+        for service in ["library", "librarian", "room"] {
+            let mount = profile["services"][service]["volumes"].as_array().unwrap().iter().find(|m| m["target"] == "/shelf/intake").unwrap().clone();
+            assert_eq!(mount["source"], "/srv/intake", "{service}");
+            assert_eq!(mount["read_only"], service != "librarian", "{service}");
+        }
+        assert!(change_shelves(&mut profile, &[("--add-intake", "other=relative")]).is_err());
+        change_shelves(&mut profile, &[("--remove", "intake")]).unwrap();
+        assert_eq!(targets(&profile, "librarian"), ["/shelf"]);
+    }
+    #[test]
     fn one_unnamed_shelf_is_removed_before_named_shelves_are_added() {
         let mut folder = installed(&["--shelf", "/srv/originals"]);
         let error = change_shelves(&mut folder, &[("--add", "team=/srv/team")]).unwrap_err();
@@ -875,7 +895,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if args == ["--help"] || args.is_empty() {
         println!(
-            "setup --project NAME --output FILE [--memory 1g] [--database sqlite|postgres] [--database-secret-file /host/secret] [--answers INTERVIEW.json] [--start empty|example] [--wiki /host/wiki] [--shelf /host/shelf | --shelf-volume NAME [--shelf-subpath DIR]] [--autostart on|off] [--central new|HOST:PORT] [--semantic on|off] [--embed-url http://HOST:PORT [--embed-model NAME]]\nsetup --activate\nsetup --recommend-memory --pages N --bytes N --docker-memory N\nsetup --shelves PROFILE [--add NAME=/host/dir] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME|unnamed]"
+            "setup --project NAME --output FILE [--memory 1g] [--database sqlite|postgres] [--database-secret-file /host/secret] [--answers INTERVIEW.json] [--start empty|example] [--wiki /host/wiki] [--shelf /host/shelf | --shelf-volume NAME [--shelf-subpath DIR]] [--autostart on|off] [--central new|HOST:PORT] [--semantic on|off] [--embed-url http://HOST:PORT [--embed-model NAME]]\nsetup --activate\nsetup --recommend-memory --pages N --bytes N --docker-memory N\nsetup --shelves PROFILE [--add NAME=/host/dir] [--add-intake NAME=/host/dir] [--add-volume NAME=VOLUME[:SUBPATH]] [--remove NAME|unnamed]"
         );
         return Ok(());
     }

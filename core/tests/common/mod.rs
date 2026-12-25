@@ -43,3 +43,29 @@ impl Drop for Room {
         let _ = self.child.wait();
     }
 }
+
+/// A gate on a port the system picks (`--listen 127.0.0.1:0`): the address is read from the gate's own first line, so
+/// two tests never race for a port one of them only guessed was free.
+#[allow(dead_code)]
+pub fn open_gate(mut command: std::process::Command) -> (std::process::Child, String) {
+    use std::io::BufRead;
+    let mut child = command
+        .args(["gate", "--listen", "127.0.0.1:0"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut errors = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(errors.read_line(&mut line).unwrap() > 0, "gate ended before it opened");
+        if let Some(rest) = line.strip_prefix("gate ready on ") {
+            let address = rest.split(':').take(2).collect::<Vec<_>>().join(":");
+            // Keep reading the gate's later lines so it never blocks on a full pipe.
+            std::thread::spawn(move || for _ in errors.lines() {});
+            return (child, address);
+        }
+    }
+}

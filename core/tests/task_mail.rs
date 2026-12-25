@@ -88,6 +88,21 @@ fn material_put_into_a_task_once_is_taken_out_by_task_and_key() {
     assert_eq!(passed(benedict(data, &["task", "get", "garden_261211", "long"]).output().unwrap()), long);
     let listed = json_of(benedict(data, &["task", "list", "garden_261211"]).output().unwrap());
     assert!(listed["keys"].as_array().unwrap().iter().any(|k| k["key"] == "long" && k["summary"] == "long one"), "{listed}");
+    // The list says how long each key is, so a reader knows whether the summary was all of it.
+    let long_key = listed["keys"].as_array().unwrap().iter().find(|k| k["key"] == "long").unwrap().clone();
+    assert_eq!(long_key["lines"], 3000, "{long_key}");
+    let answer = listed["keys"].as_array().unwrap().iter().find(|k| k["key"] == "answer_a").unwrap().clone();
+    assert_eq!((answer["lines"].as_u64(), answer["cut"].as_bool()), (Some(1), Some(false)), "{answer}");
+    let shown = passed(benedict(data, &["task", "list", "garden_261211"]).env("LIBRARY_TEXT", "1").output().unwrap());
+    assert!(shown.contains("long — long one (3000줄 — 다 읽기: task get garden_261211 long)"), "{shown}");
+    assert!(shown.contains("answer_a — plant thyme\n") || shown.ends_with("answer_a — plant thyme"), "{shown}");
+    // A value longer than the preview is marked as cut.
+    let wordy: String = "a long answer without a summary ".repeat(10);
+    passed(fed(benedict(data, &["task", "put", "garden_261211", "wordy"]), &wordy));
+    let listed = json_of(benedict(data, &["task", "list", "garden_261211"]).output().unwrap());
+    let w = listed["keys"].as_array().unwrap().iter().find(|k| k["key"] == "wordy").unwrap().clone();
+    assert_eq!(w["cut"], true, "{w}");
+    assert!(w["summary"].as_str().unwrap().ends_with('…'), "{w}");
 
     // What is missing says so, and is not an empty success.
     assert!(!benedict(data, &["task", "get", "garden_261211", "nothing"]).output().unwrap().status.success());

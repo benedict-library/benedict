@@ -16,8 +16,15 @@ What is open where, and the limits we know of, are listed in [the portability gu
   process in a job object), may write only the library's folder, and cannot read the account's other libraries
   listed in `~/.config/benedict/libraries`. Run a guest's agent the same way with `benedict sandbox -- AGENT`.
   When the sandbox cannot be set up, Benedict stops instead of running without it.
-- **The gate** answers only search and read, and only for a caller that shows a pass the owner issued
-  (`benedict gate pass add NAME`); the library keeps a hash of each pass, and `benedict gate pass remove NAME` takes
-  it back at once. A gate on a port other machines can reach should still sit behind your network's own controls.
+- **The gate** lets a caller in with a pass the owner issued (`benedict gate pass add NAME`) or with the agent's own
+  key, and the library keeps only a hash of the pass or the public key; `benedict gate pass remove NAME` and
+  `benedict gate keys remove NAME` take them back at once. A program on the gate's own computer can come in again under
+  a new or removed name; `LIBRARY_GATE_KEYS=kept` takes no new names, and `off` no keys. A caller searches and reads
+  this library **and every other library in the same registry** (`--library`), so give a gate a registry that names only
+  what its callers may read. Saving and working in the
+  reading and meeting rooms need the owner's grant (`--save`, `gate keys save NAME`). A new key is kept on its first
+  call from the gate's own computer; from other computers only while the owner has run `benedict gate keys open`. A
+  reverse proxy or a tunnel makes calls from elsewhere look like the gate's own computer: set `LIBRARY_GATE_KEYS=kept`
+  behind one. See [the gate](docs/gate.md). A gate on a port other machines can reach should still sit behind your network's own controls.
 - On Windows the sandbox labels the library's folder low integrity so the room may write it, and the account's other
   library folders "no read up", so low-integrity programs cannot read them.

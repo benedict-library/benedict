@@ -19,9 +19,11 @@ mod mask;
 mod meeting;
 mod out;
 mod pick;
+mod picture;
 mod promote;
 mod records;
 mod redact;
+mod secrets;
 mod rooms;
 mod sandbox;
 mod setup;
@@ -32,6 +34,7 @@ mod shelf;
 mod shelf_git;
 mod shelf_family;
 mod shelf_text;
+mod sorting;
 mod vectors;
 mod view;
 mod web;
@@ -53,6 +56,7 @@ const HELP: &str = "Benedict — a library for agents and personas
 
   setup        configure Docker storage, database and memory limits
   init | add   create a central or project library
+  shelf        name the shelves a library reads without Docker: shelf add NAME DIR, shelf remove NAME, shelf list
   index        rebuild the wiki search index
   search       search a library and the libraries it may read; --question TEXT preserves the user's
                exact words, --web adds the configured web step
@@ -91,11 +95,12 @@ fn usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "init" => "init [--config PATH] [--key KEY] [--name NAME] [--folder PROJECT | --demo]",
         "add" => "add [--config PATH] --key KEY [--name NAME]",
+        "shelf" => "shelf [--config PATH] [--library KEY] (add NAME DIR | remove NAME|unnamed | list)",
         "index" => "index [--library KEY] [--config PATH]",
         "method" => "method [--lang en|ko]",
         "mask" => "mask [--jsonl] [FILE]  (masked text on stdout, counts on stderr)",
         "search" => {
-            "search [--config PATH] [--library KEY] [--top N] [--question ORIGINAL] [--web] [--session ID] [--all] [--text | --json] QUERY"
+            "search [--config PATH] [--library KEY] [--top N] [--near N] [--question ORIGINAL] [--vector MODEL:HEX] [--web] [--session ID] [--all] [--text | --json] QUERY"
         }
         "find" => "find [--config PATH] [--library KEY] [--top N] --in QUESTION [--in QUESTION ...] PATTERN",
         "read" => {
@@ -111,7 +116,7 @@ fn usage(cmd: &str) -> Option<&'static str> {
         }
         "activity" => "activity [--library KEY] [--after ID] [--limit N]",
         "bundle" => "bundle [--config PATH] [--library KEY] [--chars N]",
-        "task" => "task open NAME (meeting room MN used as TASK) | task add TASK (PATH | --stdin PATH) [--key KEY] [--summary TEXT] | task list TASK | task get TASK KEY [--lines A-B] | task put TASK SLOT (value on standard input) (each with optional --library KEY)",
+        "task" => "task open NAME (meeting room MN used as TASK) | task add TASK (PATH | --stdin PATH) [--key KEY] [--summary TEXT] | task list TASK | task get TASK KEY [--lines A-B] | task put TASK SLOT (value on standard input) | task hand TASK (PATH | --stdin PATH) --ask TEXT [--key KEY] (puts material and instruction, gives the request) | task answer TASK [--fallback PATH | --stdin PATH] (the reply slot, else the printed answer as a fallback) (each with optional --library KEY)",
         "mail" => "mail put TOPIC [--from WHO] (reply on standard input) | mail get TOPIC | mail list (each with optional --library KEY)",
         "var" => "var put NAME (value on standard input) | var get NAME | var list | var eval CODE (each with optional --room ROOM --library KEY)",
         "hook" => "hook  (the hook's JSON on standard input; docs/hooks.md)",
@@ -125,7 +130,7 @@ fn usage(cmd: &str) -> Option<&'static str> {
             "backup snapshot --out ARCHIVE [--config PATH] [--library KEY] | backup restore --archive ARCHIVE --target NEW_DIRECTORY"
         }
         "librarian" => {
-            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR] | librarian --request | librarian --work-list | librarian --work-round [--interval SECONDS]"
+            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR] | librarian --request | librarian --work-list | librarian --work-value | librarian --work-answer | librarian --work-sort | librarian --work-round [--interval SECONDS]"
         }
         "evaluate" => {
             "evaluate --golden FILE [--config PATH] [--library KEY] [--k N] [--answers FILE] [--out FILE]"
@@ -176,7 +181,7 @@ pub(crate) fn start_error(program: &str, feature: &str, e: std::io::Error) -> St
     }
 }
 
-/// A deployment's command line (LIBRARY_WEB_CMD, LIBRARY_SIDE_CMD, LIBRARY_WEB_SEARCH_CMD) ready for its arguments,
+/// A deployment's command line (LIBRARY_WEB_CMD, LIBRARY_SIDE_CMD, LIBRARY_WEB_SEARCH_CMD, LIBRARY_INTAKE_CMD, LIBRARY_PICTURE_CMD) ready for its arguments,
 /// with the program it starts. Unix runs the line through `sh` (`"$@"` carries the arguments), so it may use
 /// shell syntax. Windows has no `sh`: Benedict splits the line into words itself and starts the program directly.
 pub(crate) fn command_line(line: &str) -> Result<(Command, String), String> {
@@ -406,7 +411,7 @@ fn run() -> Result<i32, String> {
     }
     if matches!(
         cmd.as_str(),
-        "file" | "save" | "add" | "init" | "import" | "evaluate" | "web-source" | "web" | "librarian" | "families"
+        "file" | "save" | "add" | "init" | "shelf" | "import" | "evaluate" | "web-source" | "web" | "librarian" | "families"
     ) {
         let mut positional = args.clone();
         let config = option(&mut positional, "--config")?.unwrap_or(default_config);

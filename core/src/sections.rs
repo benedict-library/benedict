@@ -335,7 +335,7 @@ mod tests {
 }
 
 
-/// When the inside answer looks thin, the step that fills it from a public source (#46): no hits, or fewer than half
+/// When the inside answer looks thin, the step that fills it from a public source: no hits, or fewer than half
 /// of the question's words in the top three hits' paths, titles and excerpts (a word of three letters or more also
 /// counts without its last letter, so a Korean ending does not hide it). Only a hint — web-source sends public search
 /// terms outside the library and takes minutes, so nothing runs by itself.
