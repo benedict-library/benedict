@@ -182,7 +182,7 @@ fn store(dir: &Path, key: &str) -> std::path::PathBuf {
 /// The families of a library's shelf now.
 pub(crate) fn families(config: &Path, key: &str) -> Result<Option<Value>> {
     let reg = Registry::open(config)?;
-    let Some(root) = reg.shelf_root(key)? else { return Ok(None) };
+    let Some(root) = reg.shelf(key)? else { return Ok(None) };
     let number = document_number()?;
     let mut originals = Vec::new();
     crate::shelf::each_file(&root, &["*".to_string()], &mut |p, _, modified| originals.push((p, modified)))?;

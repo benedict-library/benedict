@@ -39,12 +39,20 @@ If the command finished but the library was unavailable during delivery, run `co
 - **Short output in full, long output cut with a note.** Up to `COURIER_SHOW` characters (default 3000) are shown as
   they are. Longer output shows head lines (up to 20, within a third of the limit) and tail lines (up to 40, within the
   rest) and one line naming the hidden range and the file that holds everything
-  (`… 140 lines hidden (lines 21-160 of <file>)`), so what the agent reads stays near the limit however few or long
-  the lines are. Nothing is cut silently. Read the hidden part from that file.
+  (`… 140 lines hidden (lines 21-160 of <file>) — --show all prints every line`), so what the agent reads stays near
+  the limit however few or long the lines are. Nothing is cut silently. Read the hidden part from that file, or run
+  again with `--show N` (characters) or `--show all` when the whole output is what the work needs.
+- **Standard input passes through.** What is piped to the courier reaches the command, as it would without the
+  courier (`courier --why … -- 'ssh host "cat > f"' < local`).
 - **Same exit code.** The command's exit code is the courier's. A time limit (`--timeout`, default 300 s) stops the
   whole process group and exits 124.
 - **Ledger.** `ledger.jsonl` in the state folder: time, reason, command (first 300 characters), exit code, time,
   output and shown sizes, the full-output file, and whether the deny list and sandbox were set. Refusals are there too.
+- **Secret values are not kept.** A value named by a header (`Authorization: token …`), a name (`API_KEY=…`), a flag
+  (`--token …`) or its issuer's prefix is written as `[비밀값]` in the ledger, the output file, the search before the
+  run and the record the library keeps. The command runs, and the agent sees its output, as they are. A secret that
+  nothing names is not recognised, and neither is a value that is only letters (except in `…PASSWORD=`) or begins with
+  `/`, so pass secrets by file or variable name where the program allows it.
 
 ## File work
 
@@ -75,6 +83,7 @@ unless every old text appears exactly once. When `COURIER_SANDBOX` is set, direc
 | `COURIER_SANDBOX` | not set | Command prefix every run goes through, e.g. a container exec or a sandbox tool. The footer says `sandbox on` or `sandbox not set`. |
 | `COURIER_LIBRARY` | not set | The library's entry command (e.g. `benedict`). Each run is kept on the session's work through it; see below. |
 | `COURIER_WORK` | not set | A work ID: runs are kept on that work instead of the session's. |
+| `COURIER_RECALL_SECONDS` | `5` | How long to wait for earlier runs before a run (below); `0` turns the search off. |
 
 What the environment leaves unset of `COURIER_DENY`, `COURIER_SANDBOX` and `COURIER_SHOW` is read from the settings
 file `~/.config/benedict/courier.env` (`$XDG_CONFIG_HOME/benedict/courier.env` when that is set): one `NAME=value` per
@@ -96,6 +105,15 @@ session is the one the entry gives (`LIBRARY_SESSION`, or what the host's entry 
 The footer says where it went (` · work 42`) or why it did not (` · work not kept: …`); the entry has 15 seconds.
 The run's output and exit code are the same either way. A command that is itself a call of the entry is not handed
 over: the library keeps its own record of searches and reads.
+
+## Earlier runs before a run
+
+With `COURIER_LIBRARY` set, the courier first searches the library with the run's reason and command and shows, on
+standard error, up to three earlier runs that works kept (`work ran`): the work, who ran it and when, the command and
+the line that opens that work (`benedict work show ID`). The agent decides whether one is the same job and takes it up
+from there. A search that takes longer than `COURIER_RECALL_SECONDS` (default 5, the median search time in our courier
+ledger) or fails is skipped (`earlier runs skipped: …`) and the run goes on unchanged. A search that went by words only
+ends with 1 and still prints its earlier runs; they are shown. A call of the library itself is not searched for.
 
 ## Security: a deny list is not a boundary
 

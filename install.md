@@ -2,7 +2,7 @@
 
 This file is for the agent that installs Benedict for a user. Read it to the end before running any installation command.
 
-OBJECTIVE: Make the user's project folder a Benedict library, so that a question about the project finds its earlier decisions, while asking the user as little as possible. Use the one-line installer: it needs no Docker, no jq and no administrator rights. Use the Docker installation only when the user asks for it, or for what only it gives: the librarian's daily schedule, a PostgreSQL database, and a wiki whose originals sit on a separate shelf.
+OBJECTIVE: Make the user's project folder a Benedict library, so that a question about the project finds its earlier decisions, while asking the user as little as possible. Use the one-line installer: it needs no Docker, no jq and no administrator rights. Use the Docker installation only when the user asks for it, or for what only it gives: a PostgreSQL database. The one-line installer starts the librarian's daily cycle beside the room as well (`--librarian off` leaves it out).
 
 DONE WHEN:
 
@@ -31,6 +31,8 @@ DONE WHEN:
    For the example, pass `--start example` instead of `--folder` (Windows: `$env:BENEDICT_START='example'` instead of `BENEDICT_FOLDER`). Pass another option only if the user asked for it; the [README](README.md) lists them.
 3. Do what its last lines say. Load the settings it names in your shell (`. ~/.config/benedict/env`). When it says the account has no systemd of its own (a container, WSL without systemd), start the room yourself in the background: `benedict room serve`.
 4. Run `benedict room ping`, then `benedict search WORDS` with words of a decision the project made, and show the user what the installer reported.
+5. Originals in more than one place: give each place a short name with `benedict shelf add NAME DIR`, once for each, and `benedict shelf remove NAME` to take one away. Each is only read, and an original is then read as `shelf:NAME/PATH`, as in a Docker installation. A library installed with the project folder (`--folder`) gives that folder up first with `benedict shelf remove unnamed` and adds it again by name.
+6. Settings of the user's own (an embedding server they already run, a judge, gate commands): write them in the library's `settings.env` (for a library installed with `--shared`, in the file the installer names, outside the library's folder), one `NAME=VALUE` a line, with a value that holds spaces in double quotes (`NAME="a b"`). The shell, the room and the librarian read it after the installer's settings, and a later install never changes it; restart the room and the librarian after changing it.
 
 Do not check Docker or jq for this installation.
 
@@ -64,7 +66,7 @@ Do this only when the user starts from their own wiki. The shelf holds the origi
    - Network storage: ask the user to create a Docker volume that mounts the share read-only with an account that can only read those folders, for example `docker volume create --driver local --opt type=cifs --opt device=//HOST/SHARE --opt o=ro,username=USER,password=...,vers=3.0 originals`. The password then stays in Docker's volume settings, readable by anyone who can run `docker volume inspect`; say so. Never write the password into the project, the wiki or a log yourself.
    - Test it: `docker run --rm -v VOLUME:/s:ro alpine ls /s` lists the folders, and a write is refused. Pass `--shelf-volume VOLUME`, and `--shelf-subpath DIR` when the originals are one folder inside the share.
 4. More than one place: install with `--shelf none` and give each place a short name with `--shelf-add NAME=DIR` (a folder) or `--shelf-add-volume NAME=VOLUME[:SUBPATH]` (network storage), once for each. Each is read-only, and an original is then read as `shelf:NAME/PATH`. Nothing is written into those places, so a folder mirrored from another system stays as it is.
-5. If nothing is reachable yet, install with `--shelf none`. A shelf can be added to the installed project at any time, and removed again, without a new project folder: `bin/install-project --shelf-add NAME=DIR PROJECT`, `--shelf-add-volume NAME=VOLUME[:SUBPATH]`, `--shelf-remove NAME`. The wiki, the database and the other choices stay; the library is restarted and indexes what came or went. A project installed with one unnamed shelf (`--shelf DIR`) gives it up first with `--shelf-remove unnamed` and adds it again by name; its originals are then `shelf:NAME/PATH` instead of `shelf:PATH`.
+5. If nothing is reachable yet, install with `--shelf none`. A shelf can be added to the installed project at any time, and removed again, without a new project folder: `bin/install-project --shelf-add NAME=DIR PROJECT`, `--shelf-add-volume NAME=VOLUME[:SUBPATH]`, `--shelf-remove NAME`. An intake shelf the librarian writes into, for a command that brings outside sources in (`LIBRARY_INTAKE_CMD`, docs/portability.md), is added with `--shelf-add-intake intake=DIR`. The wiki, the database and the other choices stay; the library is restarted and indexes what came or went. A project installed with one unnamed shelf (`--shelf DIR`) gives it up first with `--shelf-remove unnamed` and adds it again by name; its originals are then `shelf:NAME/PATH` instead of `shelf:PATH`.
 
 ## 3. Find embeddings, an embedding server and a GPU that already exist
 
@@ -164,4 +166,4 @@ Do not rebuild or restart the containers with `docker compose` yourself: that ca
 
 ## EXECUTE NOW
 
-Start with “Install without Docker”. Go to step 1 of “Install with Docker” only when the user asks for Docker, the librarian's schedule, PostgreSQL, or a wiki whose originals sit on a separate shelf. For a library installed with Docker that the user wants updated, go to “Upgrading an installed library” instead.
+Start with “Install without Docker”. Go to step 1 of “Install with Docker” only when the user asks for Docker or PostgreSQL. For a library installed with Docker that the user wants updated, go to “Upgrading an installed library” instead.

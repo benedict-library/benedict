@@ -161,6 +161,7 @@ fn judge_saved(config: &Path, key: &str, judge: &Ask<'_>) -> Result<Value> {
                 continue;
             }
             Answer::Failed(error) => {
+                fail(key, &id, &error)?;
                 failed.push(json!({"id": row["id"], "error": error}));
                 continue;
             }
@@ -178,10 +179,21 @@ fn judge_saved(config: &Path, key: &str, judge: &Ask<'_>) -> Result<Value> {
                     &format!("room record {id}"))?;
                 if choice == "file" { filed.push(row["id"].clone()) } else { kept.push(row["id"].clone()) }
             }
-            Err(error) => failed.push(json!({"id": row["id"], "error": error})),
+            Err(error) => {
+                fail(key, &id, &error)?;
+                failed.push(json!({"id": row["id"], "error": error}));
+            }
         }
     }
-    Ok(json!({"filed": filed, "kept": kept, "waiting": waiting, "failed": failed}))
+    let given_up: Vec<Value> = records::given_up(key)?.into_iter().map(|r| r["id"].clone()).collect();
+    Ok(json!({"filed": filed, "kept": kept, "waiting": waiting, "failed": failed, "given_up": given_up}))
+}
+
+/// A failed judgement is kept in the librarian room, so the next round tries other answers first and counts the tries.
+fn fail(key: &str, id: &str, error: &str) -> Result<()> {
+    records::store(key, "librarian", &format!("record {id}"), "librarian/pick-failed", &json!({"error": error}).to_string(),
+        &format!("room record {id}"))?;
+    Ok(())
 }
 
 /// Each quiet workplace goes to the agent command, which picks who writes its finished answer.

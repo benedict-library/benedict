@@ -497,7 +497,15 @@ impl LiveMemory {
         json!({"budget":self.budget,"bytes":self.bytes,"rooms":rooms})
     }
 
-    fn handle(&mut self, project: &str, msg: Value) -> Result<Value> {
+    fn handle(&mut self, project: &str, mut msg: Value) -> Result<Value> {
+        // The transcript line is written before the database row, so a secret value is taken out before both.
+        if matches!(msg["op"].as_str(), Some("append" | "store")) {
+            for key in ["text", "question", "query", "answer", "source"] {
+                if let Some(kept) = msg[key].as_str().map(crate::secrets::mask) {
+                    msg[key] = json!(kept);
+                }
+            }
+        }
         let text = |key: &str| msg[key].as_str().ok_or_else(|| format!("missing {key}"));
         let optional = |key: &str| msg[key].as_str().unwrap_or("");
         if text("project")? != project {
@@ -559,13 +567,24 @@ impl LiveMemory {
                     .as_u64()
                     .filter(|n| *n >= 1)
                     .ok_or("top must be at least 1")?;
+                let given = msg["query_model"].as_str().zip(msg["query_vector"].as_array()).map(|(model, v)| {
+                    (model.to_owned(), v.iter().filter_map(Value::as_f64).map(|x| x as f32).collect::<Vec<f32>>())
+                });
                 self.search.search(
                     Path::new(text("config")?),
                     text("library")?,
                     text("query")?,
                     top as usize,
                     msg["vector"].as_bool().unwrap_or(false),
+                    given.as_ref(),
                 )
+            }
+            // The question's vector alone, made once by a central search for every library it reads.
+            "embed" => {
+                let url = crate::embed::url().ok_or("search by meaning is not configured")?;
+                let query = crate::embed::query_text(text("query")?);
+                let mut vectors = crate::embed::embed(&url, &[query], crate::embed::QUERY_WAIT)?;
+                Ok(json!({"model": crate::embed::model(), "vector": vectors.remove(0)}))
             }
             "memory" => Ok(
                 json!({"project":project,"library":text("library")?,"room":text("room")?,
@@ -631,14 +650,19 @@ fn task(library: &str, id: &str) -> Result<Value> {
 /// The shelf of one library: its root, how many originals it holds and whether it holds none (`room ping --shelf`).
 fn shelf_check(library: &str) -> Value {
     let config = std::env::var("LIBRARY_CONFIG").unwrap_or_else(|_| "library.json".into());
-    let found = (|| -> Result<Option<(PathBuf, u64)>> {
+    let found = (|| -> Result<Option<(Value, u64)>> {
         let reg = crate::local::Registry::open(Path::new(&config))?;
         let key = reg.key(Some(library))?.to_owned();
-        let Some(root) = reg.shelf_root(&key)? else { return Ok(None) };
+        let Some(root) = reg.shelf(&key)? else { return Ok(None) };
         let mut originals = 0u64;
         crate::shelf::each_file(&root, &["*".to_string()], &mut |_, _, _| originals += 1)
-            .map_err(|e| format!("{}: {e}", root.display()))?;
-        Ok(Some((root, originals)))
+            .map_err(|e| format!("{}: {e}", root.text().unwrap_or_default()))?;
+        // One folder shows as its path, named folders as name → path.
+        let shown = match &root {
+            crate::shelf::Shelf::Folder(path) => json!(path),
+            crate::shelf::Shelf::Named(named) => json!(named.iter().map(|(n, p)| (n.clone(), json!(p))).collect::<serde_json::Map<_, _>>()),
+        };
+        Ok(Some((shown, originals)))
     })();
     match found {
         Ok(Some((root, originals))) => json!({"root": root, "originals": originals, "empty": originals == 0}),

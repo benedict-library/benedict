@@ -72,13 +72,13 @@ fn request_wait(parts: usize, records: &[(f64, bool)]) -> Duration {
 type Embedded = (String, String, Vec<Vec<f32>>);
 
 /// A library's vectors in its database. PostgreSQL is reached through psql, as the index is.
-struct Store<'a> {
-    database: Place,
-    project: &'a str,
-    key: &'a str,
+pub(crate) struct Store<'a> {
+    pub(crate) database: Place,
+    pub(crate) project: &'a str,
+    pub(crate) key: &'a str,
 }
 
-enum Place {
+pub(crate) enum Place {
     Sqlite(Connection),
     Postgres(String),
 }
@@ -108,21 +108,33 @@ impl<'a> Store<'a> {
 
     /// Columns of this library's rows as text; `rest` continues the condition.
     fn list(&self, columns: &[&str], table: &str, rest: &str) -> Result<Vec<Vec<String>>> {
+        self.list_with(columns, table, rest, &[])
+    }
+
+    /// As `list`, with values the condition names as psql does: :'name'.
+    pub(crate) fn list_with(&self, columns: &[&str], table: &str, rest: &str, values: &[(&str, &str)]) -> Result<Vec<Vec<String>>> {
         let columns = columns.iter().map(|c| format!("CAST({c} AS TEXT)")).collect::<Vec<_>>();
         let select = format!("SELECT {} FROM {table} WHERE {SCOPE} {rest}", columns.join(", "));
+        let mut fields = scope(self.key, self.project)?;
+        fields.extend(values.iter().copied());
         match &self.database {
             Place::Sqlite(db) => {
                 let mut stmt = db.prepare(&plain(&select)).map_err(sql_error)?;
-                stmt.query_map(&[(":project", self.project), (":library", self.key)], |r| {
-                    (0..columns.len()).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<String>>>()
-                })
-                .map_err(sql_error)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(sql_error)
+                for (name, value) in &fields {
+                    if let Some(i) = stmt.parameter_index(&format!(":{name}")).map_err(sql_error)? {
+                        stmt.raw_bind_parameter(i, *value).map_err(sql_error)?;
+                    }
+                }
+                let mut rows = stmt.raw_query();
+                let mut out = Vec::new();
+                while let Some(r) = rows.next().map_err(sql_error)? {
+                    out.push((0..columns.len()).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<String>>>().map_err(sql_error)?);
+                }
+                Ok(out)
             }
             Place::Postgres(url) => {
                 let mut rows = Vec::new();
-                postgres_rows(url, &scope(self.key, self.project)?, &format!("COPY ({select}) TO STDOUT;\n"), &mut |row| {
+                postgres_rows(url, &fields, &format!("COPY ({select}) TO STDOUT;\n"), &mut |row| {
                     rows.push(row);
                     Ok(())
                 })?;
@@ -138,7 +150,7 @@ impl<'a> Store<'a> {
     }
 
     /// Changes in one transaction. A statement names its values as psql does: :'name'.
-    fn change(&mut self, statements: &[&str], values: &[(&str, &str)]) -> Result<()> {
+    pub(crate) fn change(&mut self, statements: &[&str], values: &[(&str, &str)]) -> Result<()> {
         let mut fields = scope(self.key, self.project)?;
         fields.extend(values.iter().copied());
         match &mut self.database {
@@ -309,17 +321,17 @@ fn plain(sql: &str) -> String {
 /// slow server is waited on long enough and one that never answers is not waited on without end.
 fn embed_batch(
     store: &mut Store<'_>,
-    url: &str,
-    batch: &[String],
+    count: usize,
+    send: &dyn Fn(Duration) -> Result<Vec<Vec<f32>>>,
     records: &mut Vec<(f64, bool)>,
     cuts: &mut usize,
 ) -> Result<std::result::Result<Vec<Vec<f32>>, String>> {
-    let parts = batch.len().max(1) as f64;
+    let parts = count.max(1) as f64;
     let mut last = String::new();
     for _ in 0..2 {
-        let wait = request_wait(batch.len(), records);
+        let wait = request_wait(count, records);
         let started = Instant::now();
-        match embed::embed(url, batch, wait) {
+        match send(wait) {
             Ok(v) => {
                 store.record_pace(records, started.elapsed().as_secs_f64() / parts, false)?;
                 return Ok(Ok(v));
@@ -358,7 +370,7 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     };
     let started = Instant::now();
     let reg = Registry::open(config)?;
-    let shelf = reg.shelf_root(key)?;
+    let shelf = reg.shelf(key)?;
     let project = project()?;
     let model = embed::model();
     let Some(mut store) = Store::open(&project, key)? else {
@@ -387,6 +399,8 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     todo.sort_by_key(|(path, ..)| crate::passage::parse(path).is_some_and(|(_, first, _)| first > 1));
     // Inside a room on one's own computer a cycle embeds for its minute (care::embed_for) and leaves the rest to the next.
     let budget = crate::care::inside().then(crate::care::embed_for);
+    let pictures = crate::shelf_text::pictures(key)?;
+    let (mut shown, mut by_name) = (0usize, 0usize);
     let mut records = store.paces()?;
     let mut cuts = 0usize;
     let mut dim = 0usize;
@@ -420,8 +434,34 @@ fn run(config: &Path, key: &str) -> Result<Value> {
         let texts: Vec<String> = parts(&text).iter().map(|p| embed::document_text(title, p)).collect();
         let mut vectors = Vec::with_capacity(texts.len());
         let mut cut = None;
-        for batch in texts.chunks(BATCH) {
-            match embed_batch(&mut store, &url, batch, &mut records, &mut cuts)? {
+        // A picture is embedded together with its name and folders. One that cannot be converted, or that the server
+        // refuses (a model that reads text only refuses them all), is found by its name.
+        let picture = doc.strip_prefix("shelf:").filter(|name| pictures.contains(*name));
+        if let (Some(name), Some(root)) = (picture, &shelf) {
+            let bytes = match crate::shelf::open_original(root, name) {
+                Ok(crate::shelf::Original::Binary(bytes, _)) => bytes,
+                Ok(crate::shelf::Original::Text(text, _)) => text.into_bytes(),
+                Err(_) => {
+                    skipped += 1;
+                    left.push((doc, "unreadable"));
+                    continue;
+                }
+            };
+            if let Ok(ready) = crate::picture::prepared(bytes, name) {
+                let send = |wait| embed::embed_picture(&url, &texts[0], &ready, wait);
+                match embed_batch(&mut store, 1, &send, &mut records, &mut cuts)? {
+                    Ok(v) => vectors = v,
+                    Err(e) if embed::was_cut(&e) => cut = Some(e),
+                    Err(e) if embed::refused(&e) => {}
+                    Err(e) => failure = Some(e),
+                }
+            }
+            shown += usize::from(!vectors.is_empty());
+            by_name += usize::from(vectors.is_empty() && cut.is_none() && failure.is_none());
+        }
+        let unsent = if vectors.is_empty() && cut.is_none() && failure.is_none() { &texts[..] } else { &[] };
+        for batch in unsent.chunks(BATCH) {
+            match embed_batch(&mut store, batch.len(), &|wait| embed::embed(&url, batch, wait), &mut records, &mut cuts)? {
                 Ok(v) => vectors.extend(v),
                 Err(e) if embed::was_cut(&e) => {
                     cut = Some(e);
@@ -467,6 +507,10 @@ fn run(config: &Path, key: &str) -> Result<Value> {
         "seconds":(started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0});
     if skipped > 0 {
         step["unreadable"] = json!(skipped);
+    }
+    if !pictures.is_empty() {
+        step["pictures"] = json!(shown);
+        step["pictures_by_name"] = json!(by_name);
     }
     if remaining > 0 {
         let count = |reason: &str| left.iter().filter(|(_, r)| *r == reason).count();

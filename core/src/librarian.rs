@@ -45,17 +45,20 @@ fn watch() -> Result<Option<Duration>> {
 }
 
 /// Why a wait ended early, and which libraries the extra cycle is for: a request (all of them), or a page added,
-/// removed or renamed in a wiki (the libraries whose wiki changed).
+/// removed or renamed in a wiki (the libraries whose wiki changed). `until` is when the next scheduled cycle is due; it
+/// is looked at first, so requests that keep coming do not hold the scheduled cycle back.
 fn rest(
-    interval: Duration,
+    until: Instant,
     config: &Path,
     keys: &[String],
     watch: Option<Duration>,
     marks: &[Option<[u8; 32]>],
 ) -> Option<(&'static str, Vec<usize>)> {
-    let until = Instant::now() + interval;
     let mut look = watch.map(|w| Instant::now() + w);
     loop {
+        if Instant::now() >= until {
+            return None;
+        }
         if requested() {
             return Some(("request", (0..keys.len()).collect()));
         }
@@ -73,11 +76,7 @@ fn rest(
             }
             look = Some(Instant::now() + every);
         }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
-        }
-        std::thread::sleep(left.min(CHECK));
+        std::thread::sleep(until.saturating_duration_since(Instant::now()).min(CHECK));
     }
 }
 
@@ -115,6 +114,36 @@ fn transcripts() -> Result<Value> {
         }
     }
     Ok(json!({"retention":days.map_or(json!("keep"), |d| json!(d)),"folders":folders,"removed":removed}))
+}
+
+/// Outside sources brought in: the command the operator names (`LIBRARY_INTAKE_CMD`, a command line as for
+/// LIBRARY_WEB_CMD) runs with the library key and the intake folder as its last two arguments, and writes the files to
+/// bring in there. The intake folder is `LIBRARY_INTAKE_DIR` (default `intake`), a folder inside the library's shelf, so
+/// what the command wrote is indexed by the same cycle as `shelf:intake/...`. It is the one place of the shelf the
+/// librarian writes to; a Docker installation mounts it writable for the librarian only (`setup --shelves --add-intake`).
+/// It runs in the scheduled cycles, for up to `LIBRARY_INTAKE_TIMEOUT` seconds (default 600). A command that fails is a
+/// failed step, the rest of the cycle goes on, and the next cycle runs it again.
+fn intake(config: &Path, key: &str) -> Option<Value> {
+    let cmd = std::env::var("LIBRARY_INTAKE_CMD").ok().filter(|s| !s.trim().is_empty())?;
+    let failed = |e: String| json!({"status":"failed","error":e});
+    let run = || -> Result<Value> {
+        let name = std::env::var("LIBRARY_INTAKE_DIR").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "intake".into());
+        if !Path::new(&name).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            return Err(format!("LIBRARY_INTAKE_DIR must be a folder inside the shelf: {name}"));
+        }
+        let shelf = local::Registry::open(config)?
+            .shelf(key)?
+            .ok_or("this library has no shelf to bring sources into (shelf_root or shelves)")?;
+        let dir = shelf.folder(&name).ok_or_else(|| format!("no shelf named {name} to bring sources into"))?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let dir = dir.to_str().ok_or("the intake folder is not UTF-8")?.to_owned();
+        let limit = local::seconds("LIBRARY_INTAKE_TIMEOUT", 600)?;
+        let mut step = local::Step::start("intake", &cmd, key, &dir, limit, false)?.finish(None)?;
+        step["dir"] = json!(dir);
+        step["status"] = json!(if step["exit_code"] == 0 { "ok" } else { "failed" });
+        Ok(step)
+    };
+    Some(run().unwrap_or_else(failed))
 }
 
 /// The golden file is optional. Missing means skip; a bad line is reported, not fatal.
@@ -167,6 +196,12 @@ fn cycle(
         .to_string_lossy()
         .into_owned();
     let golden = named.as_deref().unwrap_or(&default_golden);
+    // The intake runs first, so what it brings is read and indexed by this cycle.
+    let intake = if trigger.is_none() { intake(config, key) } else { None };
+    let intake_failed = intake.as_ref().is_some_and(|step| step["status"] == "failed");
+    if let Some(step) = intake {
+        row["steps"]["intake"] = step;
+    }
     let work = (|| -> Result<i32> {
         // Originals that are not text are read first, so the index holds what is inside them.
         row["steps"]["shelf_text"] = crate::shelf_text::refresh(config, key);
@@ -248,7 +283,7 @@ fn cycle(
         let pick_failed = row["steps"]["pick"].get("error").is_some();
         let list = &row["steps"]["work_list"];
         let list_failed = list.get("error").is_some() || list["command"].get("error").is_some();
-        Ok(if vectors_failed || pick_failed || list_failed { code.max(1) } else { code })
+        Ok(if vectors_failed || pick_failed || list_failed || intake_failed { code.max(1) } else { code })
     })();
     let code = match work {
         Ok(0) => {
@@ -324,6 +359,39 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<i
         println!("{}", crate::worklist::list(&key)?);
         return Ok(Some(0));
     }
+    if let Some(i) = flags.iter().position(|v| v == "--work-value") {
+        flags.remove(i);
+        if !flags.is_empty() {
+            return Err("--work-value takes no other librarian options".into());
+        }
+        // What the open items are worth, from whoever judges them; the list and the round follow it.
+        let (key, _) = local::selection(config, key)?;
+        let given = std::io::read_to_string(std::io::stdin()).map_err(|e| format!("standard input: {e}"))?;
+        println!("{}", crate::worklist::value(&key, &given)?);
+        return Ok(Some(0));
+    }
+    if let Some(i) = flags.iter().position(|v| v == "--work-answer") {
+        flags.remove(i);
+        if !flags.is_empty() {
+            return Err("--work-answer takes no other librarian options".into());
+        }
+        // What an agent settles of the open items; the librarian writes the pages.
+        let (key, _) = local::selection(config, key)?;
+        let given = std::io::read_to_string(std::io::stdin()).map_err(|e| format!("standard input: {e}"))?;
+        println!("{}", crate::sorting::answer(config, &key, &given)?);
+        return Ok(Some(0));
+    }
+    if let Some(i) = flags.iter().position(|v| v == "--work-sort") {
+        flags.remove(i);
+        if !flags.is_empty() {
+            return Err("--work-sort takes no other librarian options".into());
+        }
+        // Only the sorting of the list as it stands. A look reads every document, so a caller that asks and then reads
+        // the answers does not look in between.
+        let (key, _) = local::selection(config, key)?;
+        println!("{}", crate::sorting::only(config, &key)?);
+        return Ok(Some(0));
+    }
     if let Some(i) = flags.iter().position(|v| v == "--work-round") {
         flags.remove(i);
         let interval: f64 = option(&mut flags, "--interval")?
@@ -374,6 +442,7 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<i
     let mut outcome = 0;
     let mut planned = 0;
     let mut trigger = None;
+    let mut next = Instant::now();
     let mut due: Vec<usize> = (0..keys.len()).collect();
     loop {
         // The cycle that starts now answers a request that is already there, and the wikis as they are now.
@@ -401,8 +470,12 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<Option<i
         if failed || planned >= iterations {
             break;
         }
-        // A cycle that a request or a wiki change starts is extra: it does not use up one of the planned cycles.
-        match rest(wait, config, &keys, watch, &marks) {
+        // A cycle that a request or a wiki change starts is extra: it does not use up one of the planned cycles, and it
+        // does not move the time of the next one.
+        if trigger.is_none() {
+            next = Instant::now() + wait;
+        }
+        match rest(next, config, &keys, watch, &marks) {
             Some((why, changed)) => {
                 trigger = Some(why);
                 due = changed;

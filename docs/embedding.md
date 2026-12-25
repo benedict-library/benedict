@@ -160,6 +160,22 @@ A vector is kept only when its hash is the current file's; it is stored at unit 
 
 A vector imported for a whole page and vectors Benedict computes for 1,000-character parts are searched together. They come from the same model but not the same text, so check your own questions with `benedict evaluate` after an import.
 
+## Pictures
+
+With `LIBRARY_SHELF_PICTURES` the librarian also embeds the pictures on the shelf ([agent usage](agent-usage.md#pictures-and-other-originals-on-the-shelf)). This needs a server whose model reads text and pictures into one space, such as the full EmbeddingGemma 2. The GGUF files above read text only. For a picture the input is one object instead of a text:
+
+```json
+{"input": [{"text": "title: IMG_1.jpg | text: …\n<|image|>", "image": "BASE64"}]}
+```
+
+The picture stands at `<|image|>`, and the answer has one vector as for a text. JPEG, PNG, GIF, BMP and WebP up to 20 MB are sent as they are, by their content and not their extension. For other formats and larger files, set `LIBRARY_PICTURE_CMD` to a command line whose last two arguments are the picture's file and the file to write; it may take `LIBRARY_PICTURE_TIMEOUT` seconds (default 120). On a Mac:
+
+```bash
+LIBRARY_PICTURE_CMD='convert_picture() { sips -s format png -Z 1024 "$1" --out "$2"; }; convert_picture'
+```
+
+A picture that cannot be converted, or that the server refuses, gets the vector of its name and folders. The `vectors` step counts both: `pictures` and `pictures_by_name`.
+
 ## When something fails
 
 Semantic search never stops the library. If the server does not answer, a search returns the word results with `semantic.status` `failed` and the reason, and exits with status 1; the librarian's `vectors` step reports `failed` and tries again next cycle. A slow server is waited on as long as its own records say (see `benedict_embed_pace` in [portability.md](portability.md)).

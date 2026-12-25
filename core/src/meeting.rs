@@ -48,6 +48,9 @@ fn rows(library: &str, field: &str, lookup: &str) -> Result<Vec<Value>, String> 
 }
 
 /// The material a task record holds: the `text` of its JSON, or the answer itself.
+/// How many characters of a value without a summary task list shows.
+const PREVIEW: usize = 80;
+
 fn material(row: &Value) -> String {
     let answer = row["answer"].as_str().unwrap_or("");
     serde_json::from_str::<Value>(answer).ok().and_then(|v| v["text"].as_str().map(String::from)).unwrap_or_else(|| answer.to_owned())
@@ -68,6 +71,89 @@ fn sender(from: Option<String>) -> String {
         .unwrap_or_else(|| std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_owned()).unwrap_or_default())
 }
 
+/// The keys a handed work uses: the material, the instruction, and the slot the answer goes into.
+const MATERIAL: &str = "재료";
+const INSTRUCTION: &str = "지시";
+const REPLY: &str = "회신";
+
+/// What another agent is handed: the task's name and the commands to read it and to put the answer, nothing more.
+fn request(task: &str, material: &str, library: &str) -> String {
+    if !crate::local::korean() {
+        return format!(
+            "The work is in the library's meeting-room task {task}. First read the instruction and the material:\n\
+             benedict task get {task} {INSTRUCTION} --library {library}\n\
+             benedict task get {task} {material} --library {library}\n\
+             When it is done, put the answer here on standard input:\n\
+             benedict task put {task} {REPLY} --library {library}\n"
+        );
+    }
+    format!(
+        "맡긴 일은 도서관 회의실 과제 {task}에 있습니다. 먼저 이 두 명령으로 지시와 재료를 읽으세요:\n\
+         benedict task get {task} {INSTRUCTION} --library {library}\n\
+         benedict task get {task} {material} --library {library}\n\
+         일을 마치면 답을 표준 입력으로 이 자리에 넣으세요:\n\
+         benedict task put {task} {REPLY} --library {library}\n"
+    )
+}
+
+/// One value put into a task: through the library's gate when it is reached that way, else into this room.
+fn add_value(library: &str, task: &str, key: &str, path: &str, summary: &str, text: &str) -> Result<Value, String> {
+    if crate::work::behind_gate(library) {
+        return crate::work::to_gate(library, "task", vec!["add".into(), task.into(), key.into(), text.into()]);
+    }
+    let body = json!({"path": path, "summary": summary, "text": text}).to_string();
+    let id = keep(library, &task_question(task, key), &format!("과제 {task}"), &body, &sender(None))?;
+    Ok(json!({"task": task, "key": key, "record": id}))
+}
+
+/// The latest value of a task's key, or None when nothing was put there.
+fn value_of(library: &str, task: &str, key: &str) -> Result<Option<String>, String> {
+    if crate::work::behind_gate(library) {
+        return match crate::work::to_gate(library, "task", vec!["get".into(), task.into(), key.into()]) {
+            Ok(reply) => Ok(reply["text"].as_str().map(String::from)),
+            Err(e) if e.contains(&format!("task {task} has no key {key}")) => Ok(None),
+            Err(e) => Err(e),
+        };
+    }
+    Ok(rows(library, "question", &task_question(task, key))?.pop().map(|r| material(&r)))
+}
+
+/// The answer of a handed work: the task's reply slot first; only when it is empty what the worker printed, marked
+/// as a fallback so it is counted apart from the work done in the meeting room. What was printed is a file here
+/// (`--fallback PATH`) or comes on standard input named like `task add --stdin PATH`, for a caller on another machine.
+fn answer(library: &str, task: &str, fallback: Option<&str>, piped: Option<&str>, as_text: bool) -> Result<(), String> {
+    if let Some(text) = value_of(library, task, REPLY)?.filter(|t| !t.trim().is_empty()) {
+        let text = with_newline(text);
+        if as_text {
+            crate::out::print(&text);
+        } else {
+            crate::out::line(json!({"task": task, "slot": REPLY, "from": "room", "answer": text}));
+        }
+        return Ok(());
+    }
+    let printed = match (fallback, piped) {
+        (Some(path), _) => std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("cannot read {path}: {e}"))?,
+        (None, Some(_)) => stdin_text()?,
+        (None, None) => String::new(),
+    };
+    if printed.trim().is_empty() {
+        return Err(format!("task {task} has nothing in {REPLY} and no printed answer to fall back on"));
+    }
+    let from = fallback.or(piped).unwrap_or_default();
+    if crate::local::korean() {
+        eprintln!("폴백: 회의실 과제 {task}의 {REPLY} 자리가 비어 표준출력({from})을 답으로 받았습니다");
+    } else {
+        eprintln!("fallback (폴백): the slot {REPLY} of task {task} is empty, so the printed output ({from}) is taken as the answer");
+    }
+    let text = with_newline(printed);
+    if as_text {
+        crate::out::print(&text);
+    } else {
+        crate::out::line(json!({"task": task, "slot": REPLY, "from": "fallback", "answer": text}));
+    }
+    Ok(())
+}
+
 pub fn task(args: &[String]) -> Result<(), String> {
     let mut args = args.to_vec();
     let library = crate::option(&mut args, "--library")?.unwrap_or_else(records::default_library);
@@ -75,9 +161,65 @@ pub fn task(args: &[String]) -> Result<(), String> {
     let summary = crate::option(&mut args, "--summary")?.unwrap_or_default();
     let span = crate::option(&mut args, "--lines")?;
     let piped = crate::option(&mut args, "--stdin")?;
+    let ask = crate::option(&mut args, "--ask")?;
+    let fallback = crate::option(&mut args, "--fallback")?;
     let as_text = text_mode(&mut args);
-    let usage = "use task open NAME (a meeting room numbered MN for one work, used as TASK), task add TASK (PATH | --stdin PATH) [--key KEY] [--summary TEXT], task list TASK, task get TASK KEY [--lines A-B] or task put TASK SLOT (value on standard input), each with optional --library KEY";
+    let usage = "use task open NAME (a meeting room numbered MN for one work, used as TASK), task add TASK (PATH | --stdin PATH) [--key KEY] [--summary TEXT], task list TASK, task get TASK KEY [--lines A-B], task put TASK SLOT (value on standard input), task hand TASK (PATH | --stdin PATH) --ask TEXT [--key KEY] [--summary TEXT] or task answer TASK [--fallback PATH | --stdin PATH], each with optional --library KEY";
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Handing a work over and taking its answer are made of add and get, so they go the same way here or through a gate.
+    match words.as_slice() {
+        ["hand", task, rest @ ..] => {
+            let ask = ask.filter(|a| !a.trim().is_empty()).ok_or("a hand needs the instruction (--ask TEXT)")?;
+            let (path, text) = match (rest, piped) {
+                ([], Some(path)) => (path, stdin_text()?),
+                ([path], None) => (path.to_string(), std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("cannot read {path}: {e}"))?),
+                _ => return Err(usage.into()),
+            };
+            let key = key.unwrap_or_else(|| MATERIAL.to_owned());
+            let material = add_value(&library, task, &key, &path, &summary, &text)?;
+            let instruction = add_value(&library, task, INSTRUCTION, "", "", &ask)?;
+            let request = request(task, &key, &library);
+            if as_text {
+                crate::out::print(&request);
+            } else {
+                crate::out::line(json!({"task": task, "request": request, "material": material, "instruction": instruction}));
+            }
+            return Ok(());
+        }
+        ["answer", task] => return answer(&library, task, fallback.as_deref(), piped.as_deref(), as_text),
+        _ => {}
+    }
+    // A library reached through its gate keeps its meeting rooms there: a value this side reads (standard input
+    // or a file here) goes along as the last word, since the gate takes no standard input of its own.
+    if crate::work::behind_gate(&library) {
+        let sent: Vec<String> = match words.as_slice() {
+            ["open", _] | ["list", _] => words.iter().map(|w| w.to_string()).collect(),
+            ["get", task, key] => {
+                let mut sent = vec!["get".into(), task.to_string(), key.to_string()];
+                if let Some(span) = &span {
+                    sent.extend(["--lines".into(), span.clone()]);
+                }
+                sent
+            }
+            ["put", task, slot] => vec!["put".into(), task.to_string(), slot.to_string(), stdin_text()?],
+            ["add", task, rest @ ..] => {
+                let (path, text) = match (rest, &piped) {
+                    ([], Some(path)) => (path.clone(), stdin_text()?),
+                    ([path], None) => (path.to_string(), std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?),
+                    _ => return Err(usage.into()),
+                };
+                let key = key.clone().unwrap_or_else(|| std::path::Path::new(&path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default());
+                vec!["add".into(), task.to_string(), key, text]
+            }
+            _ => return Err(usage.into()),
+        };
+        let reply = crate::work::to_gate(&library, "task", sent)?;
+        match reply["text"].as_str() {
+            Some(text) => crate::out::print(&with_newline(text.to_owned())),
+            None => crate::out::line(reply),
+        }
+        return Ok(());
+    }
     match words.as_slice() {
         // A meeting room for one work: 'M' and the number of the record that opened it, used as the task from then on,
         // so sessions and agents name the room by its number the way they name a reading room.
@@ -120,24 +262,40 @@ pub fn task(args: &[String]) -> Result<(), String> {
         }
         ["list", task] => {
             let prefix = format!("과제 {task}.");
-            let mut keys: Vec<(String, String)> = Vec::new();
+            // Each key once, the latest put winning: its summary, how many lines it holds, and whether the summary is
+            // a cut of the value (then the reader knows to take it out whole with task get).
+            let mut keys: Vec<(String, String, usize, bool)> = Vec::new();
             for row in rows(&library, "query", &format!("과제 {task}"))? {
                 let Some(k) = row["question"].as_str().and_then(|q| q.strip_prefix(&prefix)) else { continue };
                 let answer = row["answer"].as_str().unwrap_or("");
-                let summary = serde_json::from_str::<Value>(answer)
-                    .ok()
-                    .and_then(|v| v["summary"].as_str().map(String::from))
-                    .unwrap_or_else(|| answer.chars().take(80).collect());
-                match keys.iter_mut().find(|(x, _)| x == k) {
-                    Some(e) => e.1 = summary,
-                    None => keys.push((k.to_owned(), summary)),
+                let text = material(&row);
+                let lines = text.lines().count().max(1);
+                let given = serde_json::from_str::<Value>(answer).ok().and_then(|v| v["summary"].as_str().map(String::from));
+                let (summary, cut) = match given {
+                    Some(s) => (s, lines > 1 || text.chars().count() > PREVIEW),
+                    None if text.chars().count() > PREVIEW || lines > 1 => {
+                        let mut s: String = text.lines().next().unwrap_or("").chars().take(PREVIEW).collect();
+                        s.push('…');
+                        (s, true)
+                    }
+                    None => (text.trim_end().to_owned(), false),
+                };
+                match keys.iter_mut().find(|e| e.0 == k) {
+                    Some(e) => *e = (k.to_owned(), summary, lines, cut),
+                    None => keys.push((k.to_owned(), summary, lines, cut)),
                 }
             }
             if as_text {
-                let lines: Vec<String> = keys.iter().map(|(k, s)| format!("{k} — {s}")).collect();
+                let lines: Vec<String> = keys
+                    .iter()
+                    .map(|(k, s, n, cut)| match cut {
+                        true => format!("{k} — {s} ({n}줄 — 다 읽기: task get {task} {k})"),
+                        false => format!("{k} — {s}"),
+                    })
+                    .collect();
                 crate::out::line(if lines.is_empty() { "(과제에 재료 없음)".to_owned() } else { lines.join("\n") });
             } else {
-                crate::out::line(json!({"task": task, "keys": keys.iter().map(|(k, s)| json!({"key": k, "summary": s})).collect::<Vec<_>>()}));
+                crate::out::line(json!({"task": task, "keys": keys.iter().map(|(k, s, n, cut)| json!({"key": k, "summary": s, "lines": n, "cut": cut})).collect::<Vec<_>>()}));
             }
         }
         ["get", task, key] => {

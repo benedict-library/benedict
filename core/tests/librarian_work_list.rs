@@ -21,6 +21,8 @@ fn benedict(base: &Path) -> Command {
         .env_remove("LIBRARY_AGENT_COMMAND")
         .env_remove("LIBRARY_CHECK_COMMAND")
         .env_remove("LIBRARY_WORK_COMMAND")
+        .env_remove("LIBRARY_SORT_COMMAND")
+        .env_remove("LIBRARY_SORT_LIMIT")
         .env_remove("LIBRARY_PICK_COURIER");
     command
 }
@@ -236,4 +238,281 @@ fn a_work_round_looks_and_hands_without_the_rest_of_the_cycle() {
     assert!(row.get("steps").is_none(), "only the work list runs: {row}");
     let again = last_json(&benedict(base).args(["librarian", "--work-round"]).output().unwrap());
     assert_eq!(again["work_list"]["closed"], 1, "{again}");
+}
+
+/// Three pages, each with a link that names no page, found in three rounds: oats first, then bolts, then crates.
+fn three_items(base: &Path) {
+    for (page, missing) in [("oats", "silo"), ("bolts", "bin"), ("crates", "pallet")] {
+        fs::write(base.join(format!("wiki/entities/{page}.md")), format!("# {page}\n\nSee [[{missing}]].\n")).unwrap();
+        cycle(base, None);
+    }
+}
+
+fn targets(base: &Path) -> Vec<String> {
+    items(base).iter().map(|i| i["target"].as_str().unwrap().to_owned()).collect()
+}
+
+/// `librarian --work-value` with the values given for pages, by the number of their items.
+fn value(base: &Path, values: &[(&str, f64)]) -> Output {
+    use std::io::Write;
+    let listed = items(base);
+    let rows: Vec<Value> = values
+        .iter()
+        .map(|(page, value)| {
+            let item = listed.iter().find(|i| i["target"] == format!("entities/{page}.md")).unwrap();
+            json!({"id": item["id"], "value": value, "by": "code", "why": "a test"})
+        })
+        .collect();
+    give(base, &json!({"items": rows}).to_string(), |child, text| child.write_all(text).unwrap())
+}
+
+fn give(base: &Path, text: &str, write: impl FnOnce(&mut std::process::ChildStdin, &[u8])) -> Output {
+    let mut child = benedict(base)
+        .args(["librarian", "--work-value"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    write(child.stdin.as_mut().unwrap(), text.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn items_without_a_value_are_listed_and_handed_newest_first() {
+    let tmp = library();
+    let base = tmp.path();
+    three_items(base);
+    assert_eq!(targets(base), ["entities/crates.md", "entities/bolts.md", "entities/oats.md"]);
+    let row = cycle_with(base, &[("LIBRARY_WORK_COMMAND", "cat > fix.json; echo '{}'")]);
+    assert_eq!(row["list"]["fix"]["handed"].as_array().map(Vec::len), Some(1), "{row}");
+    let asked: Value = serde_json::from_str(&fs::read_to_string(base.join("fix.json")).unwrap()).unwrap();
+    assert_eq!(asked["item"]["target"], "entities/crates.md", "{asked}");
+}
+
+#[test]
+fn the_most_valued_item_is_listed_and_handed_first() {
+    let tmp = library();
+    let base = tmp.path();
+    three_items(base);
+    let out = value(base, &[("oats", 0.4), ("bolts", 0.9)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(last_json(&out)["valued"], 2);
+    assert_eq!(targets(base), ["entities/bolts.md", "entities/oats.md", "entities/crates.md"], "an item without a value waits behind");
+    let listed = items(base);
+    assert_eq!((&listed[0]["value"]["value"], &listed[0]["value"]["by"]), (&json!(0.9), &json!("code")), "{listed:?}");
+    assert!(listed[2].get("value").is_none(), "{listed:?}");
+    let row = cycle_with(base, &[("LIBRARY_WORK_COMMAND", "cat > fix.json; echo '{}'")]);
+    assert_eq!(row["list"]["fix"]["handed"].as_array().map(Vec::len), Some(1), "{row}");
+    let asked: Value = serde_json::from_str(&fs::read_to_string(base.join("fix.json")).unwrap()).unwrap();
+    assert_eq!(asked["item"]["target"], "entities/bolts.md", "{asked}");
+}
+
+#[test]
+fn a_later_value_replaces_an_earlier_one_and_stays_when_the_item_is_found_with_other_details() {
+    let tmp = library();
+    let base = tmp.path();
+    three_items(base);
+    value(base, &[("oats", 0.4), ("bolts", 0.9)]);
+    value(base, &[("oats", 0.95)]);
+    fs::write(base.join("wiki/entities/oats.md"), "# oats\n\nSee [[silo]] and [[mill]].\n").unwrap();
+    let row = cycle(base, None);
+    assert_eq!(row["list"]["updated"], 1, "{row}");
+    assert_eq!(targets(base)[0], "entities/oats.md");
+    assert_eq!(items(base)[0]["value"]["value"], 0.95);
+}
+
+#[test]
+fn a_value_that_is_not_a_share_or_names_no_open_item_is_refused() {
+    let tmp = library();
+    let base = tmp.path();
+    three_items(base);
+    let out = value(base, &[("oats", 0.4), ("bolts", 1.5)]);
+    assert!(!out.status.success(), "a value outside 0 to 1");
+    assert!(items(base).iter().all(|i| i.get("value").is_none()), "one wrong row keeps none");
+    use std::io::Write;
+    let out = give(base, r#"{"items":[{"id":999999,"value":0.5,"by":"code"}]}"#, |child, text| child.write_all(text).unwrap());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = last_json(&out);
+    assert_eq!((&said["valued"], &said["not_open"]), (&json!(0), &json!([999999])), "an item closed meanwhile is passed over: {said}");
+}
+
+/// A sorter that keeps what it was asked and answers `reply`.
+fn sorter(reply: &str) -> String {
+    format!("cat >> sorted.json; echo >> sorted.json; echo '{reply}'")
+}
+
+fn asked(base: &Path) -> Vec<Value> {
+    fs::read_to_string(base.join("sorted.json")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn what_code_or_a_judge_can_settle_is_written_by_the_librarian_and_never_handed_out() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/crates.md"), "# Crates\n\nSizes.\n").unwrap();
+    let page = "# Packing\n\nSee [[crate sizes]], [[crate sizes|the sizes]] and [[a wish|wishes]].\n\n| a |\n|---|\n| [[crate sizes]] |\n\n`[[crate sizes]]` stays.\n";
+    fs::write(base.join("wiki/entities/packing.md"), page).unwrap();
+    let sort = sorter(r#"{"hand":"judge","why":"one page has these words","replace":[{"word":"crate sizes","page":"entities/crates.md"},{"word":"a wish","page":null}]}"#);
+    let settings = [("LIBRARY_SORT_LIMIT", "4"), ("LIBRARY_SORT_COMMAND", sort.as_str()), ("LIBRARY_WORK_COMMAND", "cat > fix.json; echo '{}'")];
+    let first = cycle_with(base, &settings);
+    assert_eq!(first["list"]["sort"]["hands"], json!({"judge": 1}), "{first}");
+    assert_eq!(first["list"]["fix"]["handed"], json!([]), "settled work is not handed out: {first}");
+    assert!(!base.join("fix.json").exists());
+    let now = fs::read_to_string(base.join("wiki/entities/packing.md")).unwrap();
+    assert_eq!(now, "# Packing\n\nSee [[entities/crates|crate sizes]], [[entities/crates|the sizes]] and wishes.\n\n| a |\n|---|\n| [[entities/crates\\|crate sizes]] |\n\n`[[crate sizes]]` stays.\n");
+    let question = &asked(base)[0];
+    assert_eq!((&question["task"], &question["item"]["kind"]), (&json!("sort a work-list item"), &json!("broken_link")), "{question}");
+    assert!(question["hands"]["agent"].is_string() && question["how"].is_string(), "{question}");
+    let kept = last_json(&benedict(base).args(["recall", "--query", "librarian/work-hand"]).output().unwrap());
+    let kept: Value = serde_json::from_str(kept["records"][0]["answer"].as_str().unwrap()).unwrap();
+    assert_eq!((&kept["hand"], &kept["why"]), (&json!("judge"), &json!("one page has these words")), "{kept}");
+    assert_eq!(kept["lines"][0][0], "See [[crate sizes]], [[crate sizes|the sizes]] and [[a wish|wishes]].", "the line before is kept: {kept}");
+    let second = cycle_with(base, &settings);
+    assert_eq!((&second["list"]["closed"], &second["list"]["open"]), (&json!(1), &json!(0)), "{second}");
+}
+
+#[test]
+fn an_item_left_for_an_agent_is_sorted_once_and_handed_out() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/packing.md"), "# Packing\n\nSee [[crating]].\n").unwrap();
+    let sort = sorter(r#"{"hand":"agent","why":"two pages may be meant"}"#);
+    let settings = [("LIBRARY_SORT_LIMIT", "4"), ("LIBRARY_SORT_COMMAND", sort.as_str())];
+    let first = cycle_with(base, &settings);
+    assert_eq!(first["list"]["sort"]["hands"], json!({"agent": 1}), "{first}");
+    let listed = items(base);
+    assert_eq!((&listed[0]["hand"]["hand"], &listed[0]["hand"]["why"]), (&json!("agent"), &json!("two pages may be meant")), "{listed:?}");
+    cycle_with(base, &settings);
+    assert_eq!(asked(base).len(), 1, "asked once while the item stays as it is");
+    let handed = cycle_with(base, &[settings[0], settings[1], ("LIBRARY_WORK_COMMAND", "cat > fix.json; echo '{}'")]);
+    assert_eq!(handed["list"]["fix"]["handed"].as_array().map(Vec::len), Some(1), "{handed}");
+}
+
+#[test]
+fn a_half_settled_item_keeps_the_rest_for_an_agent() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/packing.md"), "# Packing\n\nSee [[a wish]] and [[crating]].\n").unwrap();
+    let sort = sorter(r#"{"hand":"judge","why":"no page is meant by a wish","replace":[{"word":"a wish","page":null}]}"#);
+    let settings = [("LIBRARY_SORT_LIMIT", "4"), ("LIBRARY_SORT_COMMAND", sort.as_str())];
+    let first = cycle_with(base, &settings);
+    assert_eq!(first["list"]["sort"]["hands"], json!({"agent": 1}), "a word is left: {first}");
+    cycle_with(base, &settings);
+    let listed = items(base);
+    assert_eq!(listed[0]["detail"]["missing"], json!(["crating"]), "{listed:?}");
+    assert_eq!(listed[0]["hand"]["hand"], "agent", "the rest is not asked again: {listed:?}");
+    assert_eq!(asked(base).len(), 1);
+}
+
+#[test]
+fn an_answer_the_librarian_cannot_use_leaves_the_page_alone_and_goes_to_an_agent() {
+    for reply in [
+        r#"{"hand":"judge","why":"x","replace":[{"word":"crating","page":"entities/nowhere.md"}]}"#,
+        r#"{"hand":"judge","why":"x","replace":[{"word":"crating","page":"../library.json"}]}"#,
+        r#"{"hand":"judge","why":"x","replace":[{"word":"shipping","page":null}]}"#,
+        r#"{"hand":"someone"}"#,
+    ] {
+        let tmp = library();
+        let base = tmp.path();
+        let page = "# Packing\n\nSee [[crating]] and [[shipping]].\n";
+        fs::write(base.join("wiki/entities/packing.md"), page).unwrap();
+        let sort = sorter(reply);
+        let row = cycle_with(base, &[("LIBRARY_SORT_LIMIT", "4"), ("LIBRARY_SORT_COMMAND", sort.as_str())]);
+        assert_eq!(row["list"]["sort"]["hands"], json!({"agent": 1}), "{reply}: {row}");
+        assert_eq!(fs::read_to_string(base.join("wiki/entities/packing.md")).unwrap(), page, "{reply}");
+        assert!(items(base)[0]["hand"]["why"].as_str().unwrap().contains("could not be used"), "{reply}");
+    }
+}
+
+#[test]
+fn a_sorter_that_fails_is_asked_again_and_nothing_is_handed_out_unsorted() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/packing.md"), "# Packing\n\nSee [[crating]].\n").unwrap();
+    let row = cycle_with(base, &[("LIBRARY_SORT_LIMIT", "4"), ("LIBRARY_SORT_COMMAND", "cat >/dev/null; exit 3"), ("LIBRARY_WORK_COMMAND", "cat > fix.json; echo '{}'")]);
+    assert_eq!(row["list"]["sort"]["failed"].as_array().map(Vec::len), Some(1), "{row}");
+    assert_eq!(row["list"]["fix"]["handed"], json!([]), "{row}");
+    assert!(items(base)[0]["hand"].is_null());
+}
+
+#[test]
+fn through_the_courier_a_sort_waits_as_a_request() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/packing.md"), "# Packing\n\nSee [[crating]].\n").unwrap();
+    let row = cycle_with(base, &[("LIBRARY_SORT_LIMIT", "4"), ("LIBRARY_PICK_COURIER", "1")]);
+    let waiting = row["list"]["sort"]["waiting"].as_array().cloned().unwrap_or_default();
+    assert_eq!(waiting.len(), 1, "{row}");
+    assert_eq!(row["list"]["fix"]["waiting"], json!([]), "an unsorted item is not handed out: {row}");
+    let asked = last_json(&benedict(base).args(["recall", "--question", &format!("sort item {}", waiting[0])]).output().unwrap());
+    assert_eq!(asked["records"][0]["source"], "courier:request", "{asked}");
+}
+
+#[test]
+fn a_work_limit_of_zero_sorts_and_hands_out_nothing() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/packing.md"), "# Packing\n\nSee [[crating]].\n").unwrap();
+    let sort = sorter(r#"{"hand":"agent","why":"someone has to read"}"#);
+    let row = cycle_with(base, &[("LIBRARY_WORK_LIMIT", "0"), ("LIBRARY_SORT_LIMIT", "4"), ("LIBRARY_SORT_COMMAND", sort.as_str()), ("LIBRARY_PICK_COURIER", "1")]);
+    assert_eq!(row["list"]["sort"]["hands"], json!({"agent": 1}), "{row}");
+    assert_eq!((&row["list"]["fix"]["handed"], &row["list"]["fix"]["waiting"]), (&json!([]), &json!([])), "{row}");
+}
+
+#[test]
+fn an_agent_settles_an_item_through_the_librarian_and_a_wrong_answer_changes_nothing() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/crates.md"), "# Crates\n\nSizes.\n").unwrap();
+    let page = "# Packing\n\nSee [[crating]] and [[a wish]].\n";
+    fs::write(base.join("wiki/entities/packing.md"), page).unwrap();
+    cycle(base, None);
+    let id = items(base)[0]["id"].clone();
+    let answer = |given: Value| {
+        let mut child = benedict(base).env("LIBRARY_AGENT", "helper").args(["librarian", "--work-answer"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), given.to_string().as_bytes()).unwrap();
+        last_json(&child.wait_with_output().unwrap())
+    };
+    for (id, replace) in [(id.clone(), json!([{"word": "crating", "page": "entities/nowhere.md"}])), (id.clone(), json!([])), (json!(999999), json!([{"word": "crating", "page": null}]))] {
+        let told = answer(json!({"items": [{"id": id, "why": "x", "replace": replace}]}));
+        assert_eq!((told["settled"].as_array().map(Vec::len), told["refused"].as_array().map(Vec::len)), (Some(0), Some(1)), "{told}");
+    }
+    assert_eq!(fs::read_to_string(base.join("wiki/entities/packing.md")).unwrap(), page);
+    let told = answer(json!({"items": [{"id": id, "why": "crates are what crating means", "replace": [{"word": "crating", "page": "entities/crates.md"}, {"word": "a wish", "page": null}]}]}));
+    assert_eq!(told["settled"][0]["left"], json!([]), "{told}");
+    assert_eq!(fs::read_to_string(base.join("wiki/entities/packing.md")).unwrap(), "# Packing\n\nSee [[entities/crates|crating]] and a wish.\n");
+    let kept = last_json(&benedict(base).args(["recall", "--query", "librarian/work-hand"]).output().unwrap());
+    assert_eq!(kept["records"][0]["agent"], "helper", "{kept}");
+    assert_eq!(cycle(base, None)["list"]["closed"], 1);
+}
+
+#[test]
+fn a_sort_alone_settles_the_list_as_it_stands_without_a_look() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/packing.md"), "# Packing\n\nSee [[a wish]].\n").unwrap();
+    cycle(base, None);
+    fs::write(base.join("wiki/entities/later.md"), "# Later\n\nSee [[nowhere]].\n").unwrap();
+    let sort = sorter(r#"{"hand":"judge","why":"no page is meant","replace":[{"word":"a wish","page":null}]}"#);
+    let alone = |limit: &str| benedict(base).env("LIBRARY_SORT_LIMIT", limit).env("LIBRARY_SORT_COMMAND", &sort).args(["librarian", "--work-sort"]).output().unwrap();
+    assert_eq!(last_json(&alone("4"))["sort"]["hands"], json!({"judge": 1}));
+    assert_eq!(fs::read_to_string(base.join("wiki/entities/packing.md")).unwrap(), "# Packing\n\nSee a wish.\n");
+    assert_eq!(items(base).len(), 1, "the settled item closes at the next look, and a new page is found then");
+    assert!(!alone("0").status.success());
+}
+
+#[test]
+fn a_link_fixed_during_a_look_does_not_come_back() {
+    let tmp = library();
+    let base = tmp.path();
+    fs::write(base.join("wiki/entities/packing.md"), "# Packing\n\nSee [[crating]].\n").unwrap();
+    fs::write(base.join("wiki/entities/bolts.md"), "# Bolts\n\nSee [[bin]] and [[tray]].\n").unwrap();
+    // The check command runs after the documents are read and before the list is written.
+    let fixes = r#"printf '# Packing\n\nSee crating.\n' > wiki/entities/packing.md; printf '# Bolts\n\nSee bin and [[tray]].\n' > wiki/entities/bolts.md; echo '{"items": []}'"#;
+    let row = cycle(base, Some(fixes));
+    let listed = items(base);
+    assert_eq!(listed.len(), 1, "{row} {listed:?}");
+    assert_eq!((&listed[0]["target"], &listed[0]["detail"]["missing"]), (&json!("entities/bolts.md"), &json!(["tray"])));
 }

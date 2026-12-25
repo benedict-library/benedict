@@ -23,8 +23,8 @@ pub fn wanted() -> bool {
     env::var("LIBRARY_SHARED").is_ok_and(|v| v == "1") && env::var_os(INSIDE).is_none()
 }
 
-/// The file that lists the account's libraries.
-pub fn list_file() -> Option<PathBuf> {
+/// The account's own Benedict folder: the list of its libraries, and the keys its agents prove themselves with.
+pub(crate) fn account_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -32,7 +32,12 @@ pub fn list_file() -> Option<PathBuf> {
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    base.map(|b| b.join("benedict").join("libraries"))
+    base.map(|b| b.join("benedict"))
+}
+
+/// The file that lists the account's libraries.
+pub fn list_file() -> Option<PathBuf> {
+    account_dir().map(|d| d.join("libraries"))
 }
 
 fn real(path: &Path) -> Option<PathBuf> {

@@ -32,7 +32,8 @@ fn closed_reader(args: &[&str]) -> Output {
     let temp = tempfile::tempdir().unwrap();
     let address = slow_gate(Duration::from_millis(300));
     let config = temp.path().join("library.json");
-    let registry = json!({"version": 1, "libraries": {"harbor": {"name": "Harbor library", "gate": address}}});
+    // With a pass the client sends one request, the one this stand-in answers.
+    let registry = json!({"version": 1, "libraries": {"harbor": {"name": "Harbor library", "gate": address, "token": "t"}}});
     fs::write(&config, registry.to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_benedict"))
         .current_dir(temp.path())

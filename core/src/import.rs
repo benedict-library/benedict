@@ -210,7 +210,7 @@ fn wiki(
     state: &Path,
 ) -> Result<Value> {
     let out = write_page(config, key, root, relative, staged, replace, state)?;
-    local::refresh(config, key, Some(&root.join(relative)))?;
+    local::refresh(config, key, &[root.join(relative)])?;
     Ok(out)
 }
 
@@ -487,7 +487,7 @@ fn skill(config: &Path, key: &str, snapshot: &Path, state: &Path) -> Result<Valu
         fs::rename(&candidate, &repo).map_err(err)?;
     }
     let mut result = publish(config, key, &repo, &name, false)?;
-    local::refresh(config, key, None)?;
+    local::index(config, key)?;
     result["status"] = json!("imported");
     result["shelf"] = json!(repo);
     Ok(result)
@@ -622,7 +622,7 @@ pub fn run(config: &Path, key: &str, args: &[String]) -> Result<Option<Value>> {
             let r = write_page(&config, key, &root, p, &snapshot.path().join(n), if replace { c.as_deref() } else { None }, &state)?;
             done.push(r);
         }
-        local::refresh(&config, key, None)?;
+        local::refresh(&config, key, &pages.iter().map(|p| root.join(p)).collect::<Vec<_>>())?;
         json!({"status":"imported","library":key,"pages":done})
     } else if kind == "wiki" {
         wiki(

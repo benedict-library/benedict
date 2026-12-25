@@ -1,4 +1,4 @@
-//! When the embedding server cannot be reached (#174) the librarian goes on by words and says why, whatever its pace
+//! When the embedding server cannot be reached the librarian goes on by words and says why, whatever its pace
 //! records hold, and the room's ping tells whether the server can be reached from where the room runs.
 mod common;
 use serde_json::Value;

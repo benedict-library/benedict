@@ -6,10 +6,9 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    process::{Child, Command},
 };
 
 fn cmd(data: &Path, verifier: &str) -> Command {
@@ -47,14 +46,7 @@ fn harbor(data: &Path, verifier: &str) -> (common::Room, Gate, String) {
     fs::write(data.join("wiki/entities/ferry.md"), "# Ferry\n\nThe ferry leaves at dawn.\n").unwrap();
     run(data, verifier, &["index"]);
     let room = common::Room::start(|| cmd(data, verifier));
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let address = format!("127.0.0.1:{port}");
-    let child = cmd(data, verifier).args(["gate", "--listen", &address]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let started = Instant::now();
-    while TcpStream::connect(&address).is_err() {
-        assert!(started.elapsed() < Duration::from_secs(10), "gate never opened");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (child, address) = common::open_gate(cmd(data, verifier));
     (room, Gate(child), address)
 }
 

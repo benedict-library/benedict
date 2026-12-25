@@ -5,6 +5,8 @@
 //! - The full output (stdout and stderr together) goes to a private file; the agent sees all of it when it is
 //!   short, otherwise the first and last lines and a note that names the file and the hidden line range.
 //! - Every run (and every refusal) is one JSON line in the ledger, with the reason.
+//! - A secret value in the reason, the command or the output is taken out of what is kept (the ledger, the output file,
+//!   the library's search and record); the command runs, and the agent sees its output, as they are.
 //! - An optional deny list (`COURIER_DENY`) refuses accidents such as `rm -rf`. It is not a security boundary:
 //!   encodings, indirection and other interpreters get past any pattern list. Isolation is the boundary; set
 //!   `COURIER_SANDBOX` to a command prefix (a container or sandbox tool) and every command runs inside it.
@@ -31,6 +33,9 @@ const NO_LIMIT: u64 = 365 * 86_400;
 
 mod file;
 mod handoff;
+/// The library's own masking of secret values, the same file: what the courier keeps and what the library keeps agree.
+#[path = "../../core/src/secrets.rs"]
+mod secrets;
 
 #[derive(Debug, PartialEq, Default)]
 pub struct Args {
@@ -40,11 +45,13 @@ pub struct Args {
     pub write: Option<String>,
     pub edit: Option<String>,
     pub replace: bool,
+    /// `--show N|all`: characters shown in full for this run, beside COURIER_SHOW.
+    pub show: Option<usize>,
 }
 
 pub fn parse(args: &[String]) -> Args {
     let (mut why, mut timeout, mut i) = (String::new(), None, 0);
-    let (mut write, mut edit, mut replace) = (None, None, false);
+    let (mut write, mut edit, mut replace, mut show) = (None, None, false, None);
     while i < args.len() {
         match args[i].as_str() {
             "--why" => {
@@ -67,6 +74,10 @@ pub fn parse(args: &[String]) -> Args {
                 replace = true;
                 i += 1;
             }
+            "--show" => {
+                show = args.get(i + 1).and_then(|s| if s == "all" { Some(usize::MAX) } else { s.parse().ok() });
+                i += 2;
+            }
             "--" => {
                 i += 1;
                 break;
@@ -79,11 +90,11 @@ pub fn parse(args: &[String]) -> Args {
     let rest = &args[i.min(args.len())..];
     let cmd = if rest.len() > 1 { rest.iter().map(|w| sq(w)).collect::<Vec<_>>().join(" ") } else { rest.join(" ") };
     let timeout = timeout.unwrap_or_else(|| if runs_capped(&cmd) { NO_LIMIT } else { default_timeout() });
-    Args { why: why.trim().to_string(), timeout, cmd, write, edit, replace }
+    Args { why: why.trim().to_string(), timeout, cmd, write, edit, replace, show }
 }
 
-/// courier가 capped를 실행하면 상한은 capped가 예측×배수로 정한다 — courier는 제 고정 상한을 걸지 않는다(261210
-/// 상한 결정: 손으로 적은 숫자 대신 예측×배수, 끊기면 하한으로 남기고 이어서). 전에는 capped --expect 420인 일을 300초에 끊었다.
+/// Whether the command is run by `capped`, a wrapper that sets a time limit of its own from an expected time: the
+/// courier then adds no fixed limit, which would stop long work before the wrapper does.
 fn runs_capped(cmd: &str) -> bool {
     let first = cmd.trim_start().trim_start_matches('\'').split_whitespace().next().unwrap_or("");
     let first = first.trim_end_matches('\'');
@@ -205,6 +216,60 @@ fn hand_over(why: &str, cmd: &str, code: i32, file: &str, shown: &str) -> (Strin
     }
 }
 
+/// How long the courier waits for the library's search of earlier runs before it runs the command without them
+/// (`COURIER_RECALL_SECONDS`, 0 for no search): the median `benedict search` in a courier ledger, 190 runs over
+/// seven days, was 5.0 s.
+const RECALL_SECONDS: u64 = 5;
+/// Earlier runs shown at most.
+const RECALL_SHOWN: usize = 3;
+
+/// Before a run, ask the library (`COURIER_LIBRARY … search --json`) with the reason and the command for earlier runs
+/// that other works kept (`work ran`), and show them with the command that opens their work, so the agent can take
+/// up what was done; the agent chooses. A search past the limit, or one that fails, is skipped and the run goes on.
+/// A library call is not searched for. The lines go to standard error so the command's output stays its own.
+fn recall(why: &str, cmd: &str) {
+    let Some(entry) = setting("COURIER_LIBRARY").filter(|s| !s.trim().is_empty()) else { return };
+    let seconds = setting("COURIER_RECALL_SECONDS").and_then(|s| s.trim().parse().ok()).unwrap_or(RECALL_SECONDS);
+    let words: Vec<&str> = entry.split_whitespace().collect();
+    let name = |w: &str| std::path::Path::new(w.trim_matches('\'')).file_name().map(|n| n.to_owned());
+    if seconds == 0 || cmd.split_whitespace().next().map(name) == Some(name(words[0])) {
+        return;
+    }
+    let query: String = format!("{why} {cmd}").chars().take(300).collect();
+    let mut command = Command::new(words[0]);
+    command.args(&words[1..]).args(["search", "--json", "--question", why, &query]);
+    let child = match own_group(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())).spawn() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    // A search that went by words only, its search by meaning failed, ends with 1 and still prints what it found:
+    // what it printed is read whatever its code.
+    let out = match rx.recv_timeout(Duration::from_secs(seconds)) {
+        Ok(Ok(out)) => out,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            stop_tree(pid);
+            eprintln!("[courier] earlier runs skipped: no answer in {seconds}s");
+            return;
+        }
+    };
+    let Ok(found) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return };
+    let runs = found["worked"].as_array().into_iter().flatten().filter(|r| r["answer"].as_str().is_some_and(|a| a.starts_with("ran (")));
+    for r in runs.take(RECALL_SHOWN) {
+        let first: String = r["answer"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(200).collect();
+        let at: String = r["at"].as_str().unwrap_or("").chars().take(16).collect();
+        eprintln!(
+            "[courier] earlier run · work {} ({}) · {} {at} · {first} · open: {entry} work show {}",
+            r["work"], r["question"].as_str().unwrap_or(""), r["agent"].as_str().unwrap_or(""), r["work"]
+        );
+    }
+}
+
 /// Deny file: one rule per line, `name: regex` (or just `regex`); blank lines and `#` lines are skipped.
 pub fn deny_rules(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -264,7 +329,7 @@ pub fn shown(out: &str, full: &str, show_all: usize) -> String {
         return lines.join("\n");
     }
     let mut s: Vec<String> = lines[..head].to_vec();
-    s.push(format!("… {cut} lines hidden (lines {}-{} of {full})", head + 1, head + cut));
+    s.push(format!("… {cut} lines hidden (lines {}-{} of {full}) — --show all prints every line", head + 1, head + cut));
     s.extend(lines[lines.len() - tail..].iter().cloned());
     s.join("\n")
 }
@@ -400,10 +465,11 @@ fn main() {
         }
     }
     if argv.is_empty() || matches!(argv.first().map(String::as_str), Some("-h" | "--help")) {
-        println!("courier --why \"<reason>\" [--timeout <seconds>] -- '<shell command>'\ncourier handoff ENTRY LIBRARY REQUEST_ID NEW_RECEIPT -- '<host command>'\ncourier deliver ENTRY RECEIPT");
+        println!("courier --why \"<reason>\" [--timeout <seconds>] [--show <chars>|all] -- '<shell command>'\ncourier handoff ENTRY LIBRARY REQUEST_ID NEW_RECEIPT -- '<host command>'\ncourier deliver ENTRY RECEIPT");
         return;
     }
-    let a = parse(&argv);
+    let mut a = parse(&argv);
+    a.why = secrets::mask(&a.why);
     if a.why.is_empty() {
         refuse("no reason → --why \"<reason>\"");
     }
@@ -414,7 +480,8 @@ fn main() {
     let _ = std::fs::create_dir_all(dir.join("runs"));
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (day, iso) = stamp(now);
-    let cmd_short: String = a.cmd.chars().take(300).collect();
+    // Masked before it is cut: a value cut in the middle is no longer known as one.
+    let cmd_short: String = secrets::mask(&a.cmd).chars().take(300).collect();
 
     // deny list (optional): not set is shown as "not set", a broken file is a failure
     let deny = match setting("COURIER_DENY") {
@@ -442,14 +509,16 @@ fn main() {
         }
     }
     let sandbox = setting("COURIER_SANDBOX").filter(|s| !s.trim().is_empty());
-    let show_all = setting("COURIER_SHOW").and_then(|s| s.parse().ok()).unwrap_or(3000usize);
+    let show_all = a.show.or_else(|| setting("COURIER_SHOW").and_then(|s| s.parse().ok())).unwrap_or(3000usize);
 
+    recall(&a.why, &cmd_short);
     let t0 = Instant::now();
     let mut child = match own_group(
         bash()
             .arg("-c")
             .arg(script(&a.cmd, sandbox.as_deref()))
-            .stdin(Stdio::null())
+            // The command reads what was piped to the courier, as it would run without it.
+            .stdin(Stdio::inherit())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
     )
@@ -500,15 +569,16 @@ fn main() {
     }
     let out = String::from_utf8_lossy(&collected.lock().unwrap()).into_owned();
     let ms = t0.elapsed().as_millis() as u64;
+    let kept = secrets::mask(&out);
     let full = dir.join("runs").join(format!("{day}-{}.txt", std::process::id()));
     if let Ok(mut f) = private(std::fs::OpenOptions::new().create(true).write(true).truncate(true)).open(&full) {
-        let _ = f.write_all(out.as_bytes());
+        let _ = f.write_all(kept.as_bytes());
     }
     let fp = full.to_string_lossy().into_owned();
     let preview_source = if std::env::var_os("COURIER_ROOM_PREVIEW").is_some() { "private host log" } else { &fp };
     let show = shown(&out, preview_source, show_all);
     let (n_out, n_show) = (out.chars().count(), show.chars().count());
-    let (work_note, work) = hand_over(&a.why, &cmd_short, code, &fp, &show);
+    let (work_note, work) = hand_over(&a.why, &cmd_short, code, &fp, &shown(&kept, preview_source, show_all));
     ledger(&dir, serde_json::json!({"at": iso, "why": a.why, "cmd": cmd_short, "code": code, "ms": ms,
                                     "out_chars": n_out, "shown_chars": n_show, "full": fp,
                                     "sandbox": sandbox.is_some(), "deny": deny.is_some(), "work": work}));
@@ -518,7 +588,7 @@ fn main() {
     }
     let given = argv.iter().any(|v| v == "--timeout") || std::env::var_os("CAPPED_LIMIT_SECONDS").is_some();
     let timeout_note = match (stopped, given) {
-        (true, false) => format!(" · stopped at {}s, no --timeout given (give --timeout SECONDS, or run under capped)", a.timeout),
+        (true, false) => format!(" · stopped at {}s, no --timeout given (give --timeout SECONDS)", a.timeout),
         (true, true) => format!(" · stopped at {}s limit", a.timeout),
         _ => String::new(),
     };
@@ -537,10 +607,10 @@ mod tests {
 
     #[test]
     fn under_capped_no_own_limit() {
-        // capped가 예측×배수로 상한을 정하므로, capped를 실행하는 courier는 자기 고정 상한을 걸지 않는다(261210 상한 결정).
+        // `capped` sets the limit, so a courier that runs it adds none of its own.
         let a = parse(&v(&["--why", "w", "capped", "--expect", "420", "bash", "-c", "sleep 1"]));
         assert_eq!(a.timeout, NO_LIMIT);
-        let b = parse(&v(&["--why", "w", "--", "capped --expect 60 ssh 24 true"]));
+        let b = parse(&v(&["--why", "w", "--", "capped --expect 60 ssh host true"]));
         assert_eq!(b.timeout, NO_LIMIT);
         let c = parse(&v(&["--why", "w", "/home/x/.local/bin/capped", "--expect", "5", "true"]));
         assert_eq!(c.timeout, NO_LIMIT);
@@ -575,7 +645,7 @@ mod tests {
         let long: String = (1..=200).map(|i| format!("line {i} {}\n", "x".repeat(30))).collect();
         let s = shown(&long, "/f", 3000);
         assert!(s.starts_with("line 1 "));
-        assert!(s.contains("… 140 lines hidden (lines 21-160 of /f)"));
+        assert!(s.contains("… 140 lines hidden (lines 21-160 of /f) — --show all"));
         assert!(s.trim_end().ends_with(&format!("line 200 {}", "x".repeat(30))));
     }
 
@@ -589,6 +659,17 @@ mod tests {
         assert!(s.contains("lines hidden (lines "), "{s}");
         let note = s.lines().find(|l| l.contains("lines hidden")).unwrap().chars().count();
         assert!(s.chars().count() <= 600 + note + 2, "{} chars", s.chars().count());
+    }
+
+    #[test]
+    fn show_takes_a_number_or_all_for_one_run() {
+        let a = |v: &[&str]| parse(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&["--why", "r", "--show", "all", "--", "ls"]).show, Some(usize::MAX));
+        assert_eq!(a(&["--why", "r", "--show", "8000", "--", "ls"]).show, Some(8000));
+        assert_eq!(a(&["--why", "r", "--", "ls"]).show, None);
+        // The note on hidden lines says how to see them in one go.
+        let long: String = (1..=200).map(|i| format!("line {i} {}\n", "x".repeat(30))).collect();
+        assert!(shown(&long, "/f", 3000).contains("--show all"));
     }
 
     #[test]

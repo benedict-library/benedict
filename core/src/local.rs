@@ -63,6 +63,7 @@ impl Registry {
                 && (gate.as_str().is_none_or(|s| s.trim().is_empty())
                     || obj.contains_key("wiki_root")
                     || obj.contains_key("shelf_root")
+                    || obj.contains_key("shelves")
                     || row["central"] == true)
             {
                 return Err(format!(
@@ -137,11 +138,24 @@ impl Registry {
         }
     }
 
+    /// The refusal for a key the registry does not have, with the keys it has and their names.
+    pub(crate) fn unknown(&self, key: &str) -> String {
+        let known: Vec<String> = self
+            .rows
+            .iter()
+            .map(|(k, row)| match row["name"].as_str() {
+                Some(name) => format!("{k} — {name}"),
+                None => k.clone(),
+            })
+            .collect();
+        format!("unknown library: {key}; libraries here: {}", known.join(", "))
+    }
+
     pub(crate) fn root(&self, key: &str) -> Result<PathBuf> {
         let row = self
             .rows
             .get(key)
-            .ok_or_else(|| format!("unknown library: {key}"))?;
+            .ok_or_else(|| self.unknown(key))?;
         if row["status"] == "closed" {
             return Err(format!("library is not active: {key}"));
         }
@@ -165,24 +179,37 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    pub(crate) fn shelf_root(&self, key: &str) -> Result<Option<PathBuf>> {
-        self.rows[key]
-            .get("shelf_root")
-            .map(|v| {
-                let path = v
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("invalid shelf_root")?;
-                Ok(self.path.parent().unwrap().join(path))
-            })
-            .transpose()
+    /// The library's shelf: its one folder (`shelf_root`) or its named folders (`shelves`, name → folder).
+    pub(crate) fn shelf(&self, key: &str) -> Result<Option<crate::shelf::Shelf>> {
+        let row = &self.rows[key];
+        let folder = |v: &Value, field: &str| -> Result<PathBuf> {
+            let path = v.as_str().filter(|s| !s.trim().is_empty()).ok_or(format!("invalid {field}"))?;
+            Ok(self.path.parent().unwrap().join(path))
+        };
+        match (row.get("shelf_root"), row.get("shelves")) {
+            (Some(_), Some(_)) => Err(format!("a library has shelf_root or shelves, not both: {key}")),
+            (Some(root), None) => Ok(Some(crate::shelf::Shelf::Folder(folder(root, "shelf_root")?))),
+            (None, Some(named)) => {
+                let named = named.as_object().filter(|m| !m.is_empty()).ok_or("invalid shelves")?;
+                let mut list = Vec::new();
+                for (name, path) in named {
+                    // A name is one folder name, as a mount at /shelf/<name> is.
+                    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '=', '\n']) {
+                        return Err(format!("invalid shelf name: {name}"));
+                    }
+                    list.push((crate::shelf::compose_hangul(name), folder(path, "shelves")?));
+                }
+                Ok(Some(crate::shelf::Shelf::Named(list)))
+            }
+            (None, None) => Ok(None),
+        }
     }
 
     /// The JSON index file of earlier releases; its lock file still serializes indexing.
     pub(crate) fn index_path(&self, key: &str) -> PathBuf {
         // Compatibility clients index wiki pages only. Keep their index separate
         // from a native index that holds shelf originals too.
-        let kind = if self.rows[key].get("shelf_root").is_some() {
+        let kind = if self.rows[key].get("shelf_root").is_some() || self.rows[key].get("shelves").is_some() {
             "\0shelf"
         } else {
             ""
@@ -199,8 +226,8 @@ impl Registry {
     pub(crate) fn roots(&self, key: &str) -> Result<(String, String)> {
         let root = self.root(key)?;
         let root = root.to_str().ok_or("wiki_root is not UTF-8")?.to_owned();
-        let shelf = match self.shelf_root(key)? {
-            Some(path) => path.to_str().ok_or("shelf_root is not UTF-8")?.to_owned(),
+        let shelf = match self.shelf(key)? {
+            Some(shelf) => shelf.text()?,
             None => String::new(),
         };
         Ok((root, shelf))
@@ -213,8 +240,8 @@ pub fn simple(config: &Path) -> Result<bool> {
 
 /// The fields a library row may hold. Rows with other fields (room-backed registries) were served by the Python
 /// compatibility adapter, which Benedict no longer starts.
-const NATIVE_FIELDS: [&str; 17] = [
-    "wiki_root", "shelf_root", "shelf_git", "shelf_passages", "central", "name", "status", "reads", "dirs", "cards", "gate",
+const NATIVE_FIELDS: [&str; 18] = [
+    "wiki_root", "shelf_root", "shelves", "shelf_git", "shelf_passages", "central", "name", "status", "reads", "dirs", "cards", "gate",
     "sections", "terms", "tools", "maxd", "token", "save_block",
 ];
 
@@ -344,6 +371,30 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// A wiki page as the index reads it.
+enum Page {
+    Text(String),
+    /// This account may not open it: it is skipped and named, not a reason to stop.
+    Unreadable,
+    /// Not a page of this wiki, or removed.
+    Gone,
+}
+
+fn page_text(root: &Path, path: &Path) -> Result<Page> {
+    let Ok(target) = crate::files::real_path(path) else {
+        return Ok(Page::Gone);
+    };
+    if !target.starts_with(root) || !target.is_file() {
+        return Ok(Page::Gone);
+    }
+    match fs::read(target) {
+        Ok(bytes) => Ok(Page::Text(normalize_newlines(&String::from_utf8_lossy(&bytes)))),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(Page::Unreadable),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Page::Gone),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Receives each document as (path, text), one at a time.
 type Visit<'a> = dyn FnMut(String, String) -> Result<()> + 'a;
 
@@ -389,22 +440,13 @@ fn discover(
         } else if path.extension().is_some_and(|e| e == "md") {
             let relative = slash(path.strip_prefix(root).unwrap());
             if relative != "log.md" && !seen.contains(&relative) {
-                let Ok(target) = crate::files::real_path(&path) else {
-                    continue;
-                };
-                if target.starts_with(root) && target.is_file() {
-                    // A page this account may not open is skipped and named, not a reason to stop.
-                    let bytes = match fs::read(target) {
-                        Ok(bytes) => bytes,
-                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                            unreadable.push(relative);
-                            continue;
-                        }
-                        Err(e) if gone(&e) => continue,
-                        Err(e) => return Err(format!("{}: {e}", path.display())),
-                    };
-                    seen.insert(relative.clone());
-                    visit(relative, normalize_newlines(&String::from_utf8_lossy(&bytes)))?;
+                match page_text(root, &path)? {
+                    Page::Text(text) => {
+                        seen.insert(relative.clone());
+                        visit(relative, text)?;
+                    }
+                    Page::Unreadable => unreadable.push(relative),
+                    Page::Gone => {}
                 }
             }
         }
@@ -442,7 +484,7 @@ fn each_document(
     } else {
         discover(root, root, &mut seen, unreadable, &mut wiki)?;
     }
-    if let Some(shelf) = reg.shelf_root(key)? {
+    if let Some(shelf) = reg.shelf(key)? {
         let passages = crate::passage::pattern(&reg.rows[key])?;
         let mut original = |path: String, text: String| {
             if pages.contains(&Sha256::digest(text.as_bytes())) {
@@ -491,7 +533,7 @@ impl EvaluationCorpus {
         })
     }
     pub fn search(&self, query: &str, top: usize) -> Result<Value> {
-        search_one(&self.registry, &self.key, query, top, false)
+        search_one(&self.registry, &self.key, query, top, false, None)
     }
     /// The wiki pages `keep` accepts that changed most recently, newest first.
     pub(crate) fn recent(&self, most: usize, keep: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
@@ -609,20 +651,94 @@ const MANY: &str = "more changed documents than are held";
 /// Index the library into the database. Only documents whose text changed are written again,
 /// documents that are gone are removed, and the new version is set in the same transaction.
 /// The documents are read before the transaction starts, so the room can record searches meanwhile.
-fn build_index(reg: &Registry, key: &str) -> Result<Value> {
-    let started = Instant::now();
-    let lock_path = reg.index_path(key).with_extension("lock");
-    let parent = lock_path.parent().unwrap();
+/// Locks of a library's index. "lock" is held for a whole full index, so two do not read at once; "write.lock" while
+/// the index is written, so a save waits for a write and not for the reading before it.
+fn index_lock(reg: &Registry, key: &str, extension: &str) -> Result<fs::File> {
+    let path = reg.index_path(key).with_extension(extension);
+    let parent = path.parent().unwrap();
     crate::files::no_link(parent)?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    crate::files::no_link(&lock_path)?;
-    let _lock = crate::files::lock(&lock_path)?;
+    crate::files::no_link(&path)?;
+    crate::files::lock(&path)
+}
+
+/// The folders a library's row names, when it indexes only those.
+fn row_dirs(reg: &Registry, key: &str) -> Option<Vec<PathBuf>> {
+    let dirs = reg.rows[key]["dirs"].as_array().filter(|l| !l.is_empty())?;
+    Some(dirs.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
+}
+
+/// Whether a path inside the wiki is one the index holds, as the walk over the wiki decides it.
+fn is_page(relative: &Path, dirs: Option<&[PathBuf]>) -> bool {
+    relative.extension().is_some_and(|e| e == "md")
+        && relative != Path::new("log.md")
+        && !relative.components().any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().starts_with('.')))
+        && dirs.is_none_or(|dirs| dirs.iter().any(|dir| relative.starts_with(dir)))
+}
+
+fn hash_of(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn new_state(root: &str, shelf_root: &str, documents: u64) -> IndexState {
+    IndexState {
+        root: root.to_owned(),
+        shelf_root: shelf_root.to_owned(),
+        indexed_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
+        documents,
+        vectors_at: String::new(),
+    }
+}
+
+/// Bring what a full index read up to the wiki as it is now. A page saved while it was reading is in the index with its
+/// new text already, and the older text must not replace it, nor a page written again be removed.
+fn settle(
+    root: &Path,
+    dirs: Option<&[PathBuf]>,
+    held: &mut Vec<IndexedDoc>,
+    left: &mut HashMap<String, String>,
+) -> Result<()> {
+    let mut now = Vec::with_capacity(held.len());
+    for doc in held.drain(..) {
+        if doc.path.starts_with("shelf:") {
+            now.push(doc);
+            continue;
+        }
+        match page_text(root, &root.join(&doc.path))? {
+            Page::Text(text) => {
+                let hash = hash_of(&text);
+                now.push(if hash == doc.hash { doc } else { indexed(doc.path, &text, hash) });
+            }
+            Page::Unreadable | Page::Gone => {
+                left.insert(doc.path, doc.hash);
+            }
+        }
+    }
+    *held = now;
+    let mut back = Vec::new();
+    for path in left.keys().filter(|p| !p.starts_with("shelf:") && is_page(Path::new(p), dirs)) {
+        if let Page::Text(text) = page_text(root, &root.join(path))? {
+            back.push(indexed(path.clone(), &text, hash_of(&text)));
+        }
+    }
+    for doc in back {
+        left.remove(&doc.path);
+        held.push(doc);
+    }
+    Ok(())
+}
+
+fn build_index(reg: &Registry, key: &str) -> Result<Value> {
+    let started = Instant::now();
+    let _lock = index_lock(reg, key, "lock")?;
     let root = reg.root(key)?;
     let (root_text, shelf_text) = reg.roots(key)?;
     let previous = index_store::state(key)?;
-    let reset = previous
-        .as_ref()
-        .is_none_or(|s| s.root != root_text || s.shelf_root != shelf_text);
+    // Only a first index starts empty. Documents are known by their path inside the library, so a library whose
+    // folders are reached by another path (moved out of a container, a disk mounted elsewhere) keeps what it has and
+    // writes again only the documents whose text changed; the new paths are set with the new version.
+    let reset = previous.is_none();
+    let moved = previous.as_ref().is_some_and(|s| s.root != root_text || s.shelf_root != shelf_text);
     let mut known = if reset {
         HashMap::new()
     } else {
@@ -634,22 +750,14 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
     let stale = |path: &str, text: &str| {
         titles.get(path).is_some_and(|t| *t != title(text).unwrap_or(path).replace('\0', ""))
     };
-    let (mut documents, mut changed, mut removed) = (0u64, 0u64, 0u64);
-    let new_state = |documents| IndexState {
-        root: root_text.clone(),
-        shelf_root: shelf_text.clone(),
-        indexed_at: Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false),
-        documents,
-        vectors_at: String::new(),
-    };
+    let (mut changed, mut removed) = (0u64, 0u64);
     // Read every document first and keep only the changed ones.
     let mut held = Vec::new();
     let mut left = known.clone();
     let mut unreadable = Vec::new();
     let read_first = !reset
         && match each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
-            documents += 1;
-            let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+            let hash = hash_of(&text);
             if left.remove(&path).as_deref() != Some(hash.as_str()) || stale(&path, &text) {
                 if held.len() == HELD {
                     return Err(MANY.into());
@@ -662,10 +770,16 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
             Err(e) if e == MANY => false,
             Err(e) => return Err(e),
         };
+    let _write = index_lock(reg, key, "write.lock")?;
     let written = if read_first {
+        settle(&root, row_dirs(reg, key).as_deref(), &mut held, &mut left)?;
+        let mut paths: HashSet<String> = index_store::hashes(key)?.into_keys().collect();
+        paths.retain(|path| !left.contains_key(path));
+        paths.extend(held.iter().map(|doc| doc.path.clone()));
+        let documents = paths.len() as u64;
         changed = held.len() as u64;
         removed = left.len() as u64;
-        if changed + removed == 0 {
+        if changed + removed == 0 && !moved {
             None
         } else {
             index_store::write(key, false, &mut |sink| {
@@ -675,17 +789,17 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
                 for (path, _) in left.drain() {
                     sink(IndexEntry::Removed(path))?;
                 }
-                Ok(Some(new_state(documents)))
+                Ok(Some(new_state(&root_text, &shelf_text, documents)))
             })?
         }
     } else {
         drop((held, left));
-        documents = 0;
+        let mut documents = 0;
         index_store::write(key, reset, &mut |sink| {
             unreadable.clear();
             each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
                 documents += 1;
-                let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+                let hash = hash_of(&text);
                 if known.remove(&path).as_deref() != Some(hash.as_str()) || stale(&path, &text) {
                     changed += 1;
                     sink(IndexEntry::Document(indexed(path, &text, hash)))?;
@@ -696,12 +810,12 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
                 removed += 1;
                 sink(IndexEntry::Removed(path))?;
             }
-            Ok((reset || changed > 0 || removed > 0).then(|| new_state(documents)))
+            Ok((reset || moved || changed > 0 || removed > 0).then(|| new_state(&root_text, &shelf_text, documents)))
         })?
     };
     let state = match written {
         Some(state) => state,
-        None => previous.ok_or("index state missing; rebuild index")?,
+        None => index_store::state(key)?.ok_or("index state missing; rebuild index")?,
     };
     let (catalog, vocabulary) = index_store::counts(key)?;
     let mut report = json!({"library":key,"documents":state.documents,"engine":"lexical-bm25","persistent":true,
@@ -750,7 +864,7 @@ pub(crate) fn folders(config: &Path, key: &str) -> Result<[u8; 32]> {
         children.sort();
         stack.extend(children.into_iter().rev());
     }
-    crate::shelf_git::mark(&reg.rows[key], reg.shelf_root(key)?.as_deref(), &mut hash)?;
+    crate::shelf_git::mark(&reg.rows[key], reg.shelf(key)?.as_ref(), &mut hash)?;
     Ok(hash.finalize().into())
 }
 
@@ -764,9 +878,74 @@ pub(crate) fn slash(path: &Path) -> String {
     }
 }
 
-/// Index again after a page was written. The room service reads the index itself.
-pub fn refresh(config: &Path, key: &str, _page: Option<&Path>) -> Result<()> {
-    index(config, key).map(|_| ())
+/// Index the pages just written, so a save does not read the whole wiki and shelf again. The room service reads the
+/// index itself. A library without an index yet, or whose folders moved, is indexed whole.
+pub fn refresh(config: &Path, key: &str, pages: &[PathBuf]) -> Result<()> {
+    let reg = Registry::open(config)?;
+    if !reg.simple()? || !index_pages(&reg, key, pages)? {
+        index(config, key)?;
+    }
+    Ok(())
+}
+
+/// Whether the index could take the pages alone.
+fn index_pages(reg: &Registry, key: &str, pages: &[PathBuf]) -> Result<bool> {
+    let root = reg.root(key)?;
+    let (root_text, shelf_text) = reg.roots(key)?;
+    let dirs = row_dirs(reg, key);
+    let mut wanted = Vec::new();
+    for page in pages {
+        let Ok(relative) = page.strip_prefix(&root) else {
+            return Ok(false);
+        };
+        if is_page(relative, dirs.as_deref()) {
+            wanted.push((slash(relative), page));
+        }
+    }
+    let _write = index_lock(reg, key, "write.lock")?;
+    if index_store::state(key)?.is_none_or(|s| s.root != root_text || s.shelf_root != shelf_text) {
+        return Ok(false);
+    }
+    let mut known = index_store::hashes(key)?;
+    let (mut documents, mut removed) = (Vec::new(), HashSet::new());
+    for (relative, page) in wanted {
+        let Page::Text(text) = page_text(&root, page)? else {
+            if known.remove(&relative).is_some() {
+                removed.insert(relative);
+            }
+            continue;
+        };
+        let hash = hash_of(&text);
+        // The page stands for a shelf original with the same text, and for that original's passages.
+        let same: Vec<String> =
+            known.iter().filter(|(p, h)| p.starts_with("shelf:") && **h == hash).map(|(p, _)| p.clone()).collect();
+        for original in same {
+            let passages = format!("{original}#L");
+            known.retain(|path, _| {
+                let gone = *path == original || path.starts_with(&passages);
+                if gone {
+                    removed.insert(path.clone());
+                }
+                !gone
+            });
+        }
+        if known.insert(relative.clone(), hash.clone()).as_deref() != Some(hash.as_str()) {
+            documents.push(indexed(relative, &text, hash));
+        }
+    }
+    if documents.is_empty() && removed.is_empty() {
+        return Ok(true);
+    }
+    index_store::write(key, false, &mut |sink| {
+        for path in removed.drain() {
+            sink(IndexEntry::Removed(path))?;
+        }
+        for doc in documents.drain(..) {
+            sink(IndexEntry::Document(doc))?;
+        }
+        Ok(Some(new_state(&root_text, &shelf_text, known.len() as u64)))
+    })?;
+    Ok(true)
 }
 
 /// One library's hits, from the search room that holds its index in memory. Without the room
@@ -815,6 +994,11 @@ pub(crate) fn send_at_gate(config: &Path, key: &str, cmd: &str, args: Vec<String
     }
 }
 
+/// Whether the library named `key` is reached through a gate.
+pub(crate) fn send_at_gate_known(config: &Path, key: &str) -> Result<bool> {
+    Ok(gate(&Registry::open(config)?, key).is_some())
+}
+
 fn read_args(path: &str, pages: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = pages.map(|p| vec!["--pages".into(), p.into()]).unwrap_or_default();
     args.push(path.into());
@@ -830,18 +1014,80 @@ pub(crate) fn search_in(
     top: usize,
     wait: std::time::Duration,
     vector: bool,
+    given: Option<&crate::embed::Given>,
 ) -> Result<Value> {
     match gate(reg, key) {
-        Some(g) => through_gate(g, "search", vec!["--top".into(), top.to_string(), query.into()], wait),
-        None => search_one(reg, key, query, top, vector),
+        Some(g) => {
+            let plain = vec!["--top".to_owned(), top.to_string(), query.to_owned()];
+            // The question's vector goes along when it fits the gate's request. A gate of an older Benedict
+            // refuses the option it does not know, in its own words or, older still, in the words of the command it
+            // passed it to; it is asked again without it, and embeds the question itself.
+            let carried = given.map(|(model, v)| crate::embed::carry(model, v)).filter(|c| c.len() <= CARRIED_MAX);
+            let Some(carried) = carried else { return through_gate(g, "search", plain, wait) };
+            let mut args = plain.clone();
+            args.splice(2..2, ["--vector".to_owned(), carried]);
+            match through_gate(g, "search", args, wait) {
+                Err(e) if refused_vector(&e) => through_gate(g, "search", plain, wait),
+                found => found,
+            }
+        }
+        None => search_one(reg, key, query, top, vector, given),
     }
+}
+
+/// Whether a gate's error says it does not know `--vector`.
+fn refused_vector(error: &str) -> bool {
+    ["option --vector is not available here", "unrecognized option: --vector"].iter().any(|w| error.contains(w))
+}
+
+/// The longest carried vector a gate request takes beside the query (the gate reads 16 KiB a request): 12 KiB of hex
+/// holds 1,536 dimensions.
+const CARRIED_MAX: usize = 12 * 1024;
+
+/// The question's vector from this library's room, made once for a central search and every library it reads.
+/// Nothing when the room has no embedding server or it does not answer: each library then embeds the question itself.
+fn question_vector(query: &str) -> Option<crate::embed::Given> {
+    let socket = crate::rooms::socket_path()?;
+    let project = crate::records::project().ok()?;
+    let found = crate::rooms::request(&socket, json!({"op":"embed","project":project,"query":query})).ok()?;
+    let vector: Vec<f32> = found["vector"].as_array()?.iter().filter_map(Value::as_f64).map(|x| x as f32).collect();
+    Some((found["model"].as_str()?.to_owned(), vector)).filter(|(_, v)| !v.is_empty())
 }
 
 /// One request to a library's gate (docs/gate.md): one JSON line out, one JSON line back.
 fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Duration) -> Result<Value> {
+    let mut request = json!({"cmd":cmd,"args":args});
+    // A signer the operator names (LIBRARY_GATE_SIGN_CMD) may prove a being for this request instead of the pass:
+    // what it answers goes beside the request; with no signer, or no answer from it, the pass is shown. Without a
+    // pass the agent proves itself with its own key (LIBRARY_AGENT, else this computer's name), made on first use.
+    match signed(gate.key, cmd, &request["args"]) {
+        Some(fields) => {
+            for (k, v) in fields {
+                request[k] = v;
+            }
+        }
+        None => match gate.token {
+            Some(token) => request["token"] = json!(token),
+            // A gate that gives no challenge takes passes only, and its own answer says so.
+            None => {
+                if let Some(nonce) = exchange(gate.address, &json!({"cmd":"nonce"}), wait)
+                    .ok()
+                    .and_then(|v| v["nonce"].as_str().map(str::to_owned))
+                {
+                    let name = crate::gate::agent_name();
+                    let key = crate::gate::own_key(&name)?;
+                    request["signed"] = crate::gate::sign(&name, &key, &nonce, cmd, &request["args"]);
+                }
+            }
+        },
+    }
+    exchange(gate.address, &request, wait)
+}
+
+/// One JSON line to a gate and its one JSON line back; an answer that is an error comes back as one.
+fn exchange(address: &str, request: &Value, wait: std::time::Duration) -> Result<Value> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpStream, ToSocketAddrs};
-    let address = gate.address;
     let fail = |e: &dyn std::fmt::Display| format!("gate {address}: {e}");
     let target = address
         .to_socket_addrs()
@@ -851,24 +1097,16 @@ fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Durat
     let stream = TcpStream::connect_timeout(&target, wait.min(std::time::Duration::from_secs(3)))
         .map_err(|e| fail(&e))?;
     stream.set_read_timeout(Some(wait)).map_err(|e| fail(&e))?;
-    let mut request = json!({"cmd":cmd,"args":args});
-    // A signer the operator names (LIBRARY_GATE_SIGN_CMD) may prove a being for this request instead of the pass:
-    // what it answers goes beside the request; with no signer, or no answer from it, the pass is shown.
-    match signed(gate.key, cmd, &request["args"]) {
-        Some(fields) => {
-            for (k, v) in fields {
-                request[k] = v;
-            }
-        }
-        None => {
-            if let Some(token) = gate.token {
-                request["token"] = json!(token);
-            }
-        }
-    }
     writeln!(&stream, "{request}").map_err(|e| fail(&e))?;
     let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).map_err(|e| fail(&e))?;
+    BufReader::new(&stream).read_line(&mut line).map_err(|e| match e.kind() {
+        // A read timeout shows as WouldBlock on Unix and TimedOut on Windows: say how long it was waited for.
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => fail(&format!(
+            "did not answer within {} s (LIBRARY_GATE_TIMEOUT sets how long a central search waits)",
+            wait.as_secs()
+        )),
+        _ => fail(&e),
+    })?;
     let value: Value = serde_json::from_str(line.trim()).map_err(|_| fail(&"no JSON answer"))?;
     if let Some(e) = value["error"].as_str() {
         return Err(fail(&e));
@@ -889,17 +1127,26 @@ fn signed(key: &str, cmd: &str, args: &Value) -> Option<serde_json::Map<String, 
     fields.as_object().filter(|m| !m.is_empty()).cloned()
 }
 
-fn search_one(reg: &Registry, key: &str, query: &str, top: usize, vector: bool) -> Result<Value> {
+fn search_one(
+    reg: &Registry,
+    key: &str,
+    query: &str,
+    top: usize,
+    vector: bool,
+    given: Option<&crate::embed::Given>,
+) -> Result<Value> {
     if words(query).next().is_none() {
         return Err("query must contain a word".into());
     }
     let socket =
         crate::rooms::socket_path().ok_or("search room not running: set LIBRARY_ROOM_SOCKET")?;
-    crate::rooms::request(
-        &socket,
-        json!({"op":"search","project":crate::records::project()?,"config":reg.path,
-               "library":key,"query":query,"top":top,"vector":vector}),
-    )
+    let mut message = json!({"op":"search","project":crate::records::project()?,"config":reg.path,
+           "library":key,"query":query,"top":top,"vector":vector});
+    if let Some((model, v)) = given {
+        message["query_model"] = json!(model);
+        message["query_vector"] = json!(v);
+    }
+    crate::rooms::request(&socket, message)
     .map_err(|e| match e.strip_prefix(crate::rooms::NOT_RUNNING) {
         Some(rest) => format!("search room not running{rest}"),
         None => e,
@@ -939,7 +1186,7 @@ pub(crate) fn read(reg: &Registry, key: &str, path: &str, pages: Option<&str>) -
     let root = reg.root(key)?;
     if let Some(name) = path.strip_prefix("shelf:") {
         let shelf = reg
-            .shelf_root(key)?
+            .shelf(key)?
             .ok_or("no shelf configured for the selected library")?;
         if let Some((original, first, last)) = crate::passage::parse(name) {
             let text = crate::shelf_text::text(&shelf, key, name)?;
@@ -1060,6 +1307,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     let mut config = "library.json";
     let mut key = None;
     let mut top = 5;
+    let mut each = None;
     let mut lang = "en";
     let mut question = "";
     let mut pages = None;
@@ -1073,6 +1321,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     let mut all = false;
     let mut view = crate::view::View::default();
     let (mut work, mut given, mut as_json) = (None, false, false);
+    let mut carried: Option<crate::embed::Given> = None;
     let mut args = args.iter();
     while let Some(s) = args.next() {
         if literal {
@@ -1108,6 +1357,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
             ("read", "--q") => view.words = Some(value()?),
             ("read", "--toc") if val.is_none() => view.toc = true,
             ("search", "--all") if val.is_none() => all = true,
+            ("search", "--vector") => carried = Some(crate::embed::carried(value()?)?),
             ("method", "--lang") => lang = value()?,
             ("index" | "search" | "read", "--config") => config = value()?,
             ("index" | "search" | "read", "--library") => key = Some(value()?),
@@ -1119,6 +1369,9 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                     .ok()
                     .filter(|n| *n >= 1)
                     .ok_or("top must be at least 1")?
+            }
+            ("search", "--near") => {
+                each = Some(value()?.parse::<usize>().ok().filter(|n| *n >= 1).ok_or("near must be at least 1")?)
             }
             _ => return Err(format!("unrecognized option: {opt}")),
         }
@@ -1150,9 +1403,12 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         return Ok(None);
     }
     let name = reg.key(key)?;
-    let side = if cmd == "search" { side_step(name, pos[0])? } else { None };
+    // A being a gate's verifier proved gets the hits of this library and nothing beside them: not the libraries it reads,
+    // the notes of its reading room, saved answers or what the operator shows beside a search.
+    let hits_only = std::env::var_os(crate::gate::HITS_ONLY).is_some();
+    let side = if cmd == "search" && !hits_only { side_step(name, pos[0])? } else { None };
     // A central search asks the libraries it reads while it searches itself; each answers on its own.
-    let reads: Vec<&str> = if cmd == "search" && key.is_none() {
+    let reads: Vec<&str> = if cmd == "search" && key.is_none() && !hits_only {
         reg.rows[name]["reads"]
             .as_array()
             .map(|v| v.iter().filter_map(Value::as_str).collect())
@@ -1162,10 +1418,13 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     };
     let wait = if reads.is_empty() { GATE_DIRECT } else { near_wait()? };
     let (query, reg) = (pos.first().copied().unwrap_or(""), &reg);
+    // The libraries it reads share the question: its vector is made once and handed to each.
+    let shared = carried.or_else(|| (!reads.is_empty() && gate(reg, name).is_none()).then(|| question_vector(query)).flatten());
+    let shared = shared.as_ref();
     let (mut output, near) = std::thread::scope(|s| -> Result<(Value, Vec<Value>)> {
         let asked: Vec<_> = reads
             .iter()
-            .map(|&other| (other, s.spawn(move || search_in(reg, other, query, 3, wait, false))))
+            .map(|&other| (other, s.spawn(move || search_in(reg, other, query, each.unwrap_or(3), wait, false, shared))))
             .collect();
         let output = match cmd {
             "read" if given => outside(name, query)?,
@@ -1177,11 +1436,12 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                 return Err(format!("{name} is indexed in its own container, behind its gate"));
             }
             "index" => build_index(reg, name)?,
-            _ => search_in(reg, name, query, top, GATE_DIRECT, side.is_some())?,
+            _ => search_in(reg, name, query, top, GATE_DIRECT, side.is_some(), shared)?,
         };
         // The central row's `maxd` keeps only the hits of a read library within that vector distance of the
-        // question; a hit whose library measured no distance cannot be judged and stays.
-        let maxd = reg.rows[name]["maxd"].as_f64();
+        // question; a hit whose library measured no distance cannot be judged and stays. A caller that says how many
+        // hits it takes of each library (`--near`) ranks them itself and gets them all.
+        let maxd = reg.rows[name]["maxd"].as_f64().filter(|_| each.is_none());
         let near = asked
             .into_iter()
             .map(|(other, handle)| {
@@ -1213,10 +1473,10 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     if let Some(step) = side {
         output["side"] = step.finish(vector.as_deref())?;
     }
-    if cmd == "search" {
+    if cmd == "search" && !hits_only {
         sections(reg, name, question, pos[0], session.as_deref(), all, &mut output);
     }
-    if cmd == "search" && crate::records::enabled() {
+    if cmd == "search" && !hits_only && crate::records::enabled() {
         // Earlier saved answers sit beside the ranked hits and never take a place from them.
         match crate::records::asked(name, question, pos[0], 3) {
             Ok(rows) => output["asked"] = Value::Array(rows),
@@ -1246,7 +1506,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         match cmd {
             "read" => {
                 let path = output["path"].as_str().ok_or("missing source")?.to_owned();
-                let kept = crate::records::store(
+                let kept = crate::records::store_with(
                     name,
                     "reading",
                     question,
@@ -1256,6 +1516,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                         .or_else(|| output["note"].as_str())
                         .ok_or("missing text")?,
                     &path,
+                    &crate::records::Extra { session: session.unwrap_or(""), turns: "", kind: "event" },
                 )?;
                 output["record_id"] = kept["id"].clone();
                 let did = if name == home { format!("read {path}") } else { format!("read {path} (library {name})") };
@@ -1272,13 +1533,14 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                         paths.push(json!({"library":lib["library"],"path":hit["path"]}));
                     }
                 }
-                output["record_id"] = crate::records::store(
+                output["record_id"] = crate::records::store_with(
                     name,
                     "search",
                     question,
                     pos[0],
                     "",
                     &serde_json::to_string(&paths).map_err(|e| e.to_string())?,
+                    &crate::records::Extra { session: session.unwrap_or(""), turns: "", kind: "event" },
                 )?["id"]
                     .clone();
                 let record = output["record_id"].to_string();
@@ -1400,6 +1662,11 @@ fn outside(key: &str, path: &str) -> Result<Value> {
     }
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err(format!(
+            "read --stdin got nothing on standard input for {path}: pipe the file in (read --stdin {path} < {path})"
+        ));
+    }
     let text = normalize_newlines(&String::from_utf8_lossy(&bytes));
     Ok(json!({"library":key, "path":path, "outside":true, "sha256":format!("{:x}", Sha256::digest(&bytes)), "text":text}))
 }
@@ -1461,7 +1728,7 @@ fn text(cmd: &str, reg: &Registry, name: &str, out: &Value, view: &crate::view::
     }
     for a in out["asked"].as_array().into_iter().flatten() {
         if let Some(q) = a["question"].as_str().filter(|q| !q.is_empty()) {
-            // The answer kept only as a record is read here, so its first line and source come with it (#188).
+            // The answer kept only as a record is read here, so its first line and source come with it.
             let first: String = a["answer"].as_str().unwrap_or("").lines().next().unwrap_or("").chars().take(160).collect();
             let source = a["source"].as_str().unwrap_or("").lines().next().unwrap_or("");
             let source = if source.is_empty() { String::new() } else { format!(" [{source}]") };
@@ -1499,18 +1766,26 @@ fn text(cmd: &str, reg: &Registry, name: &str, out: &Value, view: &crate::view::
             format!("# {n} side lines this session was already shown are left out (--all shows them)\n")
         };
     }
+    // Libraries with nothing near share one line, so the ones that found something are not pushed down.
+    let mut nothing: Vec<String> = Vec::new();
+    let mut nothing_limit = String::new();
     for n in out["near"].as_array().into_iter().flatten() {
-        let other = n["name"].as_str().or_else(|| n["library"].as_str()).unwrap_or("");
+        // The name for a person, and the key a later --library needs.
+        let other = match (n["name"].as_str(), n["library"].as_str()) {
+            (Some(name), Some(key)) => format!("{name} [{key}]"),
+            (Some(one), None) | (None, Some(one)) => one.to_string(),
+            (None, None) => String::new(),
+        };
         let hits = n["hits"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if let Some(e) = n["error"].as_str() {
             s += &format!("## {} — {other}: {} ({e})\n", label("other"), label("failed"));
         } else if hits.is_empty() {
-            let limit = match (n["maxd"].as_f64(), korean()) {
+            nothing_limit = match (n["maxd"].as_f64(), korean()) {
                 (Some(m), true) => format!(" (거리 {m} 안)"),
                 (Some(m), false) => format!(" (within distance {m})"),
                 (None, _) => String::new(),
             };
-            s += &format!("## {} — {other}: {}{limit}\n", label("other"), label("none"));
+            nothing.push(other);
         } else {
             let top = if korean() { format!("그 도서관 순위 {}건", hits.len()) } else { format!("its top {}", hits.len()) };
             s += &format!("## {} — {other} ({top})\n", label("other"));
@@ -1519,6 +1794,9 @@ fn text(cmd: &str, reg: &Registry, name: &str, out: &Value, view: &crate::view::
                 s.push('\n');
             }
         }
+    }
+    if !nothing.is_empty() {
+        s += &format!("## {} — {}{nothing_limit}: {}\n", label("other"), label("none"), nothing.join(", "));
     }
     if let Some(web) = out["web"]["output"].as_str() {
         s += web;
@@ -1635,7 +1913,7 @@ fn side_step(key: &str, query: &str) -> Result<Option<Step>> {
     Step::start("side", &cmd, key, query, limit, true).map(Some)
 }
 
-fn seconds(name: &str, default: u64) -> Result<u64> {
+pub(crate) fn seconds(name: &str, default: u64) -> Result<u64> {
     match std::env::var(name) {
         Ok(s) => s
             .trim()
@@ -1646,9 +1924,9 @@ fn seconds(name: &str, default: u64) -> Result<u64> {
 }
 
 /// A deployment's command line (`crate::command_line`: `sh` on Unix, the program itself on Windows) with the library
-/// key and the search terms as its last two arguments
+/// key and the search terms (the intake folder, for the librarian's intake) as its last two arguments
 /// and nothing else. It is stopped when its limit passes, and when the search ends without collecting it.
-struct Step {
+pub(crate) struct Step {
     what: &'static str,
     child: std::process::Child,
     input: Option<std::process::ChildStdin>,
@@ -1659,7 +1937,7 @@ struct Step {
 }
 
 impl Step {
-    fn start(what: &'static str, cmd: &str, key: &str, query: &str, limit: u64, piped: bool) -> Result<Step> {
+    pub(crate) fn start(what: &'static str, cmd: &str, key: &str, query: &str, limit: u64, piped: bool) -> Result<Step> {
         use std::process::Stdio;
         let io = |e: std::io::Error| format!("{what} step: {e}");
         let out = tempfile::tempfile().map_err(io)?;
@@ -1680,7 +1958,7 @@ impl Step {
 
     /// Its exit code (124 when it was stopped at the limit), what it printed, and why it failed. `input` is written
     /// to its standard input first, which then closes.
-    fn finish(mut self, input: Option<&str>) -> Result<Value> {
+    pub(crate) fn finish(mut self, input: Option<&str>) -> Result<Value> {
         use std::io::{Read, Seek, Write};
         if let Some(mut pipe) = self.input.take()
             && let Some(line) = input
@@ -1725,5 +2003,49 @@ impl Drop for Step {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A full index read "old" text, then a save wrote the pages before the index was written.
+    #[test]
+    fn a_page_saved_while_a_full_index_reads_keeps_its_new_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::files::real_path(tmp.path()).unwrap();
+        for (name, text) in [("Saved.md", "# Saved\nnew"), ("Back.md", "# Back\nagain"), ("Same.md", "# Same\nas read")] {
+            fs::write(root.join(name), text).unwrap();
+        }
+        fs::create_dir(root.join("other")).unwrap();
+        fs::write(root.join("other/Out.md"), "# Out\nof the named folders").unwrap();
+        let doc = |path: &str, text: &str| indexed(path.into(), text, hash_of(text));
+        let mut held = vec![
+            doc("Saved.md", "# Saved\nold"),
+            doc("Same.md", "# Same\nas read"),
+            doc("Deleted.md", "# Deleted\nsince"),
+            doc("shelf:x.md", "# X"),
+        ];
+        let mut left: HashMap<String, String> =
+            ["Back.md", "Gone.md", "other/Out.md", "shelf:y.md"].map(|p| (p.to_owned(), String::new())).into();
+        // The named folders do not include other/, so its page leaves the index though the file is there.
+        let dirs = ["Back.md", "Saved.md"].map(PathBuf::from);
+        settle(&root, Some(&dirs), &mut held, &mut left).unwrap();
+        let mut now: Vec<(String, String)> = held.into_iter().map(|d| (d.path, d.hash)).collect();
+        now.sort();
+        let want = |path: &str, text: &str| (path.to_owned(), hash_of(text));
+        assert_eq!(
+            now,
+            [
+                want("Back.md", "# Back\nagain"),
+                want("Same.md", "# Same\nas read"),
+                want("Saved.md", "# Saved\nnew"),
+                want("shelf:x.md", "# X")
+            ]
+        );
+        let mut gone: Vec<String> = left.into_keys().collect();
+        gone.sort();
+        assert_eq!(gone, ["Deleted.md", "Gone.md", "other/Out.md", "shelf:y.md"]);
     }
 }

@@ -62,11 +62,71 @@ case $(uname -s) in
     *) [ -f "$home/.config/systemd/user/benedict-room.service" ] && grep -qx -- '--user restart benedict-room.service' "$home/systemctl.asked" ;;
 esac || fail "the room does not start by default: $said"
 case $said in *"room serve"*) fail "a started room is still left to the person: $said" ;; esac
+# The librarian keeps the library on its schedule beside the room, as in a Docker installation.
+case $(uname -s) in
+    Darwin) grep -q '<string>librarian</string>' "$home/Library/LaunchAgents/library.benedict.librarian.plist" ;;
+    *) grep -q '^ExecStart=.*/benedict librarian --iterations ' "$home/.config/systemd/user/benedict-librarian.service" &&
+        grep -qx -- '--user restart benedict-librarian.service' "$home/systemctl.asked" ;;
+esac || fail "the librarian does not start by default: $said"
+# Each service has a memory limit, 1G by default as a Docker installation's (--memory SIZE).
+if [ "$(uname -s)" = Linux ]; then
+    for u in benedict-room benedict-librarian; do
+        grep -qx 'MemoryMax=1G' "$home/.config/systemd/user/$u.service" || fail "$u has no memory limit"
+    done
+fi
+# Settings of the operator's own (another embedding server, a judge, gate commands) sit in the library's settings.env:
+# the services and the shell read it after the installer's, and the installer never writes it.
+if [ "$(uname -s)" = Linux ]; then
+    for u in benedict-room benedict-librarian; do
+        grep -qx "EnvironmentFile=-$home/.local/share/benedict/library/settings.env" "$home/.config/systemd/user/$u.service" ||
+            fail "$u does not read the library's settings.env"
+    done
+fi
+echo 'LIBRARY_GATE_TIMEOUT=7' > "$home/.local/share/benedict/library/settings.env"
+[ "$(sh -c ". \"$home/.config/benedict/env\"; echo \$LIBRARY_GATE_TIMEOUT")" = 7 ] || fail "the shell does not read settings.env"
+# launchd reads no settings file: the room and the librarian start through a shell that reads settings.env first.
+if [ "$(uname -s)" = Darwin ]; then
+    for a in room librarian; do
+        args=$(tr -d '\n' < "$home/Library/LaunchAgents/library.benedict.$a.plist" | sed 's|.*<key>ProgramArguments</key><array>\(.*\)</array>.*|\1|; s|</string><string>|\n|g; s|^<string>||; s|</string>$||')
+        first=$(printf '%s\n' "$args" | sed -n 1p) flag=$(printf '%s\n' "$args" | sed -n 2p)
+        script=$(printf '%s\n' "$args" | sed -n 3p) file=$(printf '%s\n' "$args" | sed -n 4p)
+        [ "$("$first" "$flag" "$script" "$file" sh -c 'echo $LIBRARY_GATE_TIMEOUT')" = 7 ] || fail "the $a service does not read the library's settings.env"
+    done
+fi
+said=$(sh "$here/install.sh" --archive "$archive" --start example --no-hooks) || fail "reinstall: $said"
+grep -qx 'LIBRARY_GATE_TIMEOUT=7' "$home/.local/share/benedict/library/settings.env" || fail "the installer changed settings.env"
 # --no-autostart leaves the room to the person and says how to start it.
 said=$(sh "$here/install.sh" --archive "$archive" --name off --start empty --no-hooks --no-autostart) || fail "install --no-autostart: $said"
 [ ! -e "$home/.config/systemd/user/benedict-room-off.service" ] && [ ! -e "$home/Library/LaunchAgents/library.benedict.room.off.plist" ] || fail "--no-autostart still set up the room service"
+[ ! -e "$home/.config/systemd/user/benedict-librarian-off.service" ] && [ ! -e "$home/Library/LaunchAgents/library.benedict.librarian.off.plist" ] || fail "--no-autostart still set up the librarian"
 case $said in *"benedict room serve"*) ;; *) fail "--no-autostart does not say how to start the room: $said" ;; esac
 sh "$here/install.sh" --name off --uninstall >/dev/null
+said=$(sh "$here/install.sh" --archive "$archive" --name mem --start empty --no-hooks --memory 2G) || fail "install --memory 2G: $said"
+[ "$(uname -s)" != Linux ] || grep -qx 'MemoryMax=2G' "$home/.config/systemd/user/benedict-room-mem.service" || fail "--memory 2G is not the room's limit"
+sh "$here/install.sh" --name mem --uninstall >/dev/null
+! sh "$here/install.sh" --archive "$archive" --name bad --start empty --no-hooks --memory lots >/dev/null 2>&1 || fail "--memory took a size that is not one"
+# --librarian off: the room alone, as install-project --librarian off.
+said=$(sh "$here/install.sh" --archive "$archive" --name nolib --start empty --no-hooks --librarian off) || fail "install --librarian off: $said"
+[ ! -e "$home/.config/systemd/user/benedict-librarian-nolib.service" ] && [ ! -e "$home/Library/LaunchAgents/library.benedict.librarian.nolib.plist" ] || fail "--librarian off still set up the librarian"
+sh "$here/install.sh" --name nolib --uninstall >/dev/null
+# Installing one library replaces the program every library of the account runs: the other rooms and librarians
+# restart with it, or their gates cannot start commands from a replaced program file. The same program leaves
+# them running.
+other_restarts() { grep -cxE -- '--user restart benedict-(room|librarian)\.service' "$home/systemctl.asked" || true; }
+if [ "$(uname -s)" = Linux ]; then
+    before=$(other_restarts)
+    started_from=$(ls -i "$home/.local/bin/benedict")
+    said=$(sh "$here/install.sh" --archive "$archive" --name same --start empty --no-hooks) || fail "install same: $said"
+    [ "$(other_restarts)" = "$before" ] || fail "the same program restarted the other libraries: $said"
+    # Nor is the file put there again: the running rooms keep the very file they started from.
+    [ "$(ls -i "$home/.local/bin/benedict")" = "$started_from" ] || fail "the same program was put in place again under the running rooms"
+    printf '\n' >> "$home/.local/bin/benedict"
+    said=$(sh "$here/install.sh" --archive "$archive" --name newer --start empty --no-hooks) || fail "install newer: $said"
+    [ "$(other_restarts)" = "$((before + 2))" ] || fail "a replaced program left the other room and librarian on the old one: $said"
+    case $said in *" benedict-room"*) ;; *) fail "nothing names the services restarted with the new program: $said" ;; esac
+    sh "$here/install.sh" --name same --uninstall >/dev/null
+    sh "$here/install.sh" --name newer --uninstall >/dev/null
+fi
 # Where the account has no systemd of its own (a container, WSL without it) the install still ends and says so.
 if [ "$(uname -s)" = Linux ]; then
     touch "$home/no-systemd"
@@ -123,6 +183,7 @@ id=$(printf %s "$out" | sed -n 's/.*"record_id":\([0-9]*\).*/\1/p')
 benedict file --id "$id" >/dev/null || fail "file --id $id"
 kill "$room"; wait "$room" 2>/dev/null || true; room=
 sh "$here/install.sh" --uninstall >/dev/null
+[ ! -e "$home/.config/systemd/user/benedict-librarian.service" ] && [ ! -e "$home/Library/LaunchAgents/library.benedict.librarian.plist" ] || fail "uninstall left the librarian"
 for f in .profile .zprofile; do ! grep -q '# benedict env' "$home/$f" 2>/dev/null || fail "uninstall left the line in $f"; done
 grep -q my-own-courier "$home/.local/bin/courier" 2>/dev/null || fail "uninstall did not put back the courier that was there"
 [ ! -e "$home/.local/bin/courier.before-benedict" ] || fail "uninstall left courier.before-benedict"
@@ -205,4 +266,22 @@ mkdir -p "$home/notes"; echo '# One' > "$home/notes/a.md"
 sh "$here/install.sh" --archive "$archive" --name notes --folder notes >/dev/null || fail "--folder was refused"
 grep -q "$home/notes" "$home/.local/share/benedict/notes/library.json" || fail "--folder is not the library's shelf"
 sh "$here/install.sh" --name notes --uninstall >/dev/null
+# A shared library: what the programs inside its sandbox can write is never read by the owner's shell or services.
+cat > "$home/programs/bwrap" <<'STANDIN'
+#!/bin/sh
+while [ "$1" != -- ]; do shift; done
+shift
+exec "$@"
+STANDIN
+chmod 755 "$home/programs/bwrap"
+case $(uname -s) in Linux)
+    PATH="$home/programs:$PATH" sh "$here/install.sh" --archive "$archive" --name guests --shared --start empty >/dev/null || fail "--shared was refused"
+    guests=$home/.local/share/benedict/guests
+    [ -d "$guests" ] || fail "no shared library in $guests"
+    echo 'LIBRARY_GATE_TIMEOUT=9; touch "$HOME/escaped"' > "$guests/settings.env"
+    sh -c ". \"$home/.config/benedict/guests.env\""
+    [ ! -e "$home/escaped" ] || fail "the owner's shell ran what the shared library's folder holds"
+    ! grep -rqs "$guests/settings.env" "$home/.config" || fail "a service of the shared library reads settings from its folder"
+    PATH="$home/programs:$PATH" sh "$here/install.sh" --name guests --uninstall >/dev/null ;;
+esac
 echo "PASS install.sh: plugin for Claude Code and Codex, save and file after install, sh and zsh login files, uninstall, long library folder serves, the project you are in becomes the library"

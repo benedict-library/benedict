@@ -5,10 +5,9 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     path::Path,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    process::{Child, Command},
 };
 
 fn cmd(data: &Path) -> Command {
@@ -44,14 +43,7 @@ fn harbor(data: &Path) -> (common::Room, Gate, String) {
     fs::write(data.join("wiki/entities/ferry.md"), "# Ferry\n\nThe ferry leaves at dawn.\n").unwrap();
     run(data, &["index"]);
     let room = common::Room::start(|| cmd(data));
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let address = format!("127.0.0.1:{port}");
-    let child = cmd(data).args(["gate", "--listen", &address]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let started = Instant::now();
-    while TcpStream::connect(&address).is_err() {
-        assert!(started.elapsed() < Duration::from_secs(10), "gate never opened");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (child, address) = common::open_gate(cmd(data));
     (room, Gate(child), address)
 }
 
@@ -109,11 +101,17 @@ fn a_central_library_reads_through_a_gate_with_the_pass_in_its_registry() {
     fs::write(&path, reg.to_string()).unwrap();
     let page = run(&near, &["read", "--library", "harbor", "entities/ferry.md"]);
     assert!(page["text"].as_str().unwrap().contains("dawn"), "{page}");
-    // Without the pass the same read is refused.
+    // Without the pass, the central library on this computer proves itself with its own key, kept on its first call.
     reg["libraries"]["harbor"] = json!({"name":"Harbor library","gate":address});
     fs::write(&path, reg.to_string()).unwrap();
-    let out = cmd(&near).args(["read", "--library", "harbor", "entities/ferry.md"]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("pass"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = cmd(&near)
+        .env("LIBRARY_AGENT", "central")
+        .env("XDG_CONFIG_HOME", near.join("config"))
+        .env("LOCALAPPDATA", near.join("config"))
+        .args(["read", "--library", "harbor", "entities/ferry.md"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("dawn"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(run(&far, &["gate", "keys", "list"])["beings"], json!(["central"]));
 }
 

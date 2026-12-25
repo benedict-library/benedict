@@ -42,7 +42,7 @@ pub fn run(args: &[String], default_config: String) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut brought: Vec<String> = Vec::new();
     for question in &questions {
-        let found = local::search_in(&registry, key, question, top, local::near_wait()?, false)?;
+        let found = local::search_in(&registry, key, question, top, local::near_wait()?, false, None)?;
         for hit in found["hits"].as_array().into_iter().flatten() {
             let path = hit["original"].as_str().or_else(|| hit["path"].as_str()).unwrap_or("");
             if seen.insert(path.to_owned()) {

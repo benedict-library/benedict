@@ -15,6 +15,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|arg| arg == "--") {
         args.remove(0);
     }
+    if let Some(reply) = at_gate(&library, action, &args)? {
+        println!("{reply}");
+        return Ok(());
+    }
     let result = match (action.as_str(), args.as_slice()) {
         ("open", [question, initial])
             if !question.trim().is_empty() && !initial.trim().is_empty() =>
@@ -26,23 +30,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
             json!({"work_id":entry["id"], "initial":entry, "recent_work":recent["records"],
                    "earlier_work":earlier})
         }
+        // A note keeps the session that wrote it, so a judgment left on another session's work is told apart.
         ("note", [id, judgment, ..])
             if (args.len() == 2 || args.len() == 3) && !judgment.trim().is_empty() =>
         {
             let origin = open_record(&library, id)?;
-            records::store(
+            let source = args.get(2).map_or("", String::as_str);
+            records::store_with(
                 &library,
                 "reading",
                 origin["question"].as_str().ok_or("missing work question")?,
                 &format!("work/{}", origin["id"]),
-                judgment,
-                args.get(2).map_or("", String::as_str),
+                &with_source(judgment, source),
+                source,
+                &of(&named),
             )?
         }
         ("condition", [id, condition, choice @ ..]) if !condition.trim().is_empty() => {
             add_condition(&library, id, condition, choice)?
         }
-        // One run the courier hands over: kept on the work --work names, else on the session's work (benedict#199).
+        // One run the courier hands over: kept on the work --work names, else on the session's work.
         ("ran", [why, command, code, file, shown]) if !why.trim().is_empty() && !command.trim().is_empty() => {
             let did = ran_note(why, command, code, shown);
             let session = (!named.is_empty()).then_some(named.as_str());
@@ -50,8 +57,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         // The latest ten work records with their questions, so a session finds work it does not know the ID of.
         ("list", []) => json!({"recent_work":records::recall(&library, "recent_work", "")?["records"]}),
+        // Opening a work is kept apart from its notes, with the session that opened it: activity then shows which
+        // session went on from which work.
         ("show", [id]) => {
             let origin = open_record(&library, id)?;
+            let question = origin["question"].as_str().ok_or("missing work question")?;
+            let work_id = origin["id"].to_string();
+            records::store_with(&library, "reading", question, &format!("work/{work_id}/shown"), &format!("show work {work_id}"),
+                &work_id, &of(&named))?;
             let notes = records::recall(&library, "query", &format!("work/{}", origin["id"]))?;
             json!({"initial":origin, "notes":notes["records"].as_array().ok_or("invalid work notes")?.iter()
                    .filter(|note| note["room"]=="reading").collect::<Vec<_>>(),
@@ -66,6 +79,34 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     println!("{result}");
     Ok(())
+}
+
+/// A judgment whose source is a file on this machine keeps the file's head and tail beside it, so a later session
+/// reads the evidence in the reading room, not only a path it may not reach. Other sources stay as given.
+fn with_source(judgment: &str, source: &str) -> String {
+    // A caller at the gate names no file of this computer.
+    if std::env::var_os(crate::gate::THROUGH_GATE).is_some() {
+        return judgment.to_string();
+    }
+    const HEAD: usize = 40;
+    const TAIL: usize = 20;
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let path = std::path::Path::new(source);
+    let fits = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES);
+    let Some(text) = fits.then(|| std::fs::read(path).ok()).flatten().map(|b| String::from_utf8_lossy(&b).into_owned())
+    else {
+        return judgment.to_string();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut note = format!("{judgment}\n--- {source} ---\n");
+    if lines.len() <= HEAD + TAIL {
+        note.push_str(&lines.join("\n"));
+    } else {
+        note.push_str(&lines[..HEAD].join("\n"));
+        note.push_str(&format!("\n… {} lines left out …\n", lines.len() - HEAD - TAIL));
+        note.push_str(&lines[lines.len() - TAIL..].join("\n"));
+    }
+    note
 }
 
 /// One courier run as a work note: what ran and why, how it ended, and the head of what it showed. The whole output
@@ -83,6 +124,39 @@ fn ran_note(why: &str, command: &str, code: &str, shown: &str) -> String {
         note.push_str(&format!("\n… [+{more} chars in the file]"));
     }
     note
+}
+
+/// A library reached through its gate keeps its works there: the work goes to that gate and its answer comes
+/// back as it is. None for a library here, and always inside a command the gate runs.
+fn at_gate(library: &str, action: &str, args: &[String]) -> Result<Option<Value>, String> {
+    if !behind_gate(library) {
+        return Ok(None);
+    }
+    let mut sent = vec![action.to_owned()];
+    sent.extend_from_slice(args);
+    to_gate(library, "work", sent).map(Some)
+}
+
+/// Whether `library` is reached through its gate from here; never inside a command the gate runs.
+pub(crate) fn behind_gate(library: &str) -> bool {
+    if std::env::var_os(crate::gate::THROUGH_GATE).is_some() {
+        return false;
+    }
+    let config = gate_config();
+    config.is_file() && crate::local::send_at_gate_known(&config, library).unwrap_or(false)
+}
+
+/// One command sent to that library's gate; the gate's refusal comes back as this command's error.
+pub(crate) fn to_gate(library: &str, cmd: &str, args: Vec<String>) -> Result<Value, String> {
+    let reply = crate::local::send_at_gate(&gate_config(), library, cmd, args)?.ok_or("the gate gave no answer")?;
+    match reply["error"].as_str() {
+        Some(e) => Err(e.to_owned()),
+        None => Ok(reply),
+    }
+}
+
+fn gate_config() -> std::path::PathBuf {
+    std::env::var("LIBRARY_CONFIG").unwrap_or_else(|_| "library.json".into()).into()
 }
 
 /// The session a command belongs to: LIBRARY_SESSION, the name the caller's program gives one conversation.
@@ -126,7 +200,7 @@ pub(crate) fn pile(
         (None, None) => return Ok(None),
     };
     let question = origin["question"].as_str().ok_or("missing work question")?;
-    records::store(library, "reading", question, &format!("work/{}", origin["id"]), did, source)?;
+    records::store_with(library, "reading", question, &format!("work/{}", origin["id"]), did, source, &of(session.unwrap_or("")))?;
     Ok(Some(json!({"id":origin["id"], "opened":opened})))
 }
 

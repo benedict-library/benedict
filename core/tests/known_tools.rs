@@ -1,5 +1,5 @@
-// What a library already has for the work an agent asks about (#48), and the reading-room work a session can list
-// without knowing its ID (#84).
+// What a library already has for the work an agent asks about, and the reading-room work a session can list
+// without knowing its ID.
 mod common;
 use serde_json::{Value, json};
 use std::{
