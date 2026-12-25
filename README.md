@@ -22,7 +22,7 @@ cd your-project
 curl -fsSL https://raw.githubusercontent.com/benedict-library/benedict/main/install.sh | sh
 ```
 
-**Then**, in a new terminal (the room already runs):
+**Then**, in a new terminal (the room, the library's server, already runs unless the installer told you to start it):
 
 ```bash
 benedict search WORDS      # find a past decision of the project
@@ -57,24 +57,29 @@ benedict read PATH         # read the original the search names
 
 - **Score:** 91.7 with the library, 56.6 without.
 - **Time:** 65 seconds instead of 240, about six times as many points per minute.
-- **Questions:** higher on 12 of 16, the same on 2.
+- **Questions:** higher on 12 of 16, the same on 2, lower on 2.
 
 ![Score per question with and without the library, sorted by the gap.](docs/ab-by-question.en.svg)
 
 **Earlier decisions in real work (0.5.20).** We took 62 decisions the lead of a working team had made in earlier sessions. In each one the lead had turned down the agent's recommendation, and a wrong guess would have been costly. A new agent got the same situation and options and picked what the lead would choose: once with the library, once without it (no library, no session logs). A third run was handed the recorded decision, to check that every case could be answered. Claude Opus 5.5, one run per case.
 
 - **Correct:** 54 of 62 (87%) with the library, 21 of 62 (34%) without.
-- **Split cases:** in 35 cases only one side was right, and 34 of them were the library side (sign test, p ≈ 1×10⁻⁹).
+- **Split cases:** in 35 cases only one side was right, and 34 of them were the library side (two-sided sign test, p ≈ 2×10⁻⁹).
 - **Check:** 62 of 62 when the decision was handed over.
 
 ## Library structure
 
-![Library structure. Four rooms use shelf originals and record work in memory and a database. The librarian curates the wiki. The courier carries external tasks and returns their results.](docs/architecture.en.svg)
+A library has a shelf of originals and four rooms. Agents find earlier work in the search room, read and judge in the reading room, and work together in the meeting room, while the librarian keeps the collection in order. The records they leave let work continue when the session or the model changes.
+
+![Library structure. Four rooms use shelf originals. Room conversations are kept in memory and on the shelf. Questions, conclusions and sources saved by agents are kept in the database. The librarian curates the wiki. The courier carries external tasks and returns their results.](docs/architecture.en.svg)
 
 - **Shelf:** originals, mounted read-only.
-- **Four rooms:** search, reading, meeting and librarian rooms; each keeps its work in memory and a dated transcript on the shelf.
-- **Librarian:** writes each document's catalog record to the database and files curated knowledge in the wiki.
-- **Courier:** carries external work (`room dispatch`); a later session reads the reply (`room responses`). [Courier guide](docs/courier.md)
+- **Search room:** finds past decisions and skills. A central library, which connects several libraries, searches those too. An agent can check what was already decided before it starts.
+- **Reading room:** keeps the list of what an agent read and the judgments it noted under one work ID. The next session can continue from there instead of searching again.
+- **Meeting room:** holds the material in one shared task. Other agents get only the task's name and the commands to read the material and submit an answer, so nobody has to paste long documents into every conversation.
+- **Librarian room:** the librarian refreshes the index, looks for broken links and writes each document's catalog record to the database. Answers checked against their sources and filed in the wiki can be found again in later searches.
+- **Courier:** runs commands and outside work for the agents. Connected to a library, it first shows up to three earlier runs like the one about to start. It masks values it recognizes as passwords, tokens or keys before keeping a record; the [courier guide](docs/courier.md) says what it can miss.
+- **Records:** each room's conversation is kept on the shelf by date, and saved questions, conclusions and sources are kept in the database.
 
 ## How agents work here
 
@@ -99,7 +104,7 @@ bin/install-project --start example ~/projects/notes
 - **Keep the checkout:** the project opens its library with its settings.
 - **Your own wiki:** `--wiki WIKI_FOLDER` instead of `--start example`.
 - **Done when** `room ping` shows `"ready":true` and the version.
-- **After an update** `room ping --shelf check` shows how many originals the shelf holds; `"empty":true` means no shelf is attached.
+- **After an update** `room ping --shelf check` shows how many originals the shelf holds; `"empty":true` means it found no originals to read, so check the shelf setting.
 - **Try it:** open an agent session in that folder and ask, "Find the return window with its source, and leave it so the next session can continue."
 - **Choices** are shown in the summary (`--memory`, `--database`, `--shelf`, `--autostart`, `--librarian`, `--semantic`). [Embedding choices](docs/embedding.md) · [Installation guide](docs/docker-setup.md)
 - **Upgrade:** `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"`, then `bin/install-project ~/projects/notes`.
