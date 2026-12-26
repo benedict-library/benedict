@@ -1,4 +1,26 @@
-# Install a library with an agent
+# Install with Docker (an option)
+
+Most people do not need this page: the [one-line install](../README.md#install-in-one-line) has the same rooms, librarian and search, without Docker.
+
+This option is for those who need PostgreSQL or want to run the library in containers. It requires Docker and jq (on Windows, use Ubuntu on [WSL 2](https://docs.docker.com/desktop/features/wsl/)). If the installer cannot pull the release image, it builds the image from source.
+
+```bash
+git clone https://github.com/benedict-library/benedict.git
+cd benedict
+git checkout "$(git describe --tags --abbrev=0)"
+bin/install-project --start example ~/projects/notes
+~/projects/notes/.benedict/library room ping
+```
+
+- **Keep the checkout:** the project opens its library with its settings.
+- **Your own wiki:** `--wiki WIKI_FOLDER` instead of `--start example`.
+- **Done when** `room ping` shows `"ready":true` and the version.
+- **After an update** `room ping --shelf check` shows how many originals the shelf holds; `"empty":true` means it found no originals to read, so check the shelf setting.
+- **Try it:** open an agent session in that folder and ask, "Find the return window with its source, and leave it so the next session can continue."
+- **Choices** are shown in the summary (`--memory`, `--database`, `--shelf`, `--autostart`, `--librarian`, `--semantic`). [Embedding choices](embedding.md)
+- **Upgrade:** `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"`, then `bin/install-project ~/projects/notes`.
+
+## Install a library with an agent
 
 An agent can build the Docker image, create an installation profile and activate it.
 The host needs Docker, Compose and jq. From a source checkout, resolve the start choice before building the image with `docker compose build library`. A checkout at a release tag (for example `v0.3.0`) uses that release's image from `ghcr.io/benedict-library/benedict` instead of compiling; `BENEDICT_RELEASE_IMAGE` names another registry, and `--image` uses an image already on the machine. Each release also attaches the `benedict` and `courier` programs for Linux and macOS with a `SHA256SUMS` file. Installer and runtime commands execute inside that image.

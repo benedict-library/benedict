@@ -31,7 +31,7 @@ benedict read 경로         # 검색이 알려 준 원문 읽기
 
 - **프로젝트 문서로 만드는 도서관:** 설치기가 지금 폴더의 문서로 도서관을 만들지 먼저 묻습니다. 동의하면 그 폴더의 `.md`·`.txt` 문서가 첫 검색부터 나옵니다. 깃(git)이 무시하는 파일은 빠지고, 폴더의 파일은 읽기만 합니다. 문서를 고치면 바뀐 내용이 검색에 자동으로 반영됩니다. 다른 폴더를 쓰려면 `--folder 폴더`를 붙입니다(윈도우는 먼저 `$env:BENEDICT_FOLDER='폴더'` 실행).
 - **옵션 붙이는 법:** 리눅스·맥에서는 설치 명령 끝의 `sh`를 `sh -s -- 옵션`으로 바꿉니다. 예를 들면 `sh -s -- --folder ~/notes`입니다.
-- **에이전트에게 맡기기:** 에이전트에게 "이 프로젝트에 베네딕트를 설치해 줘"라고 하면 에이전트가 [install.md](install.md)를 따라 설치합니다. 기본은 한 줄 설치이고, 도커는 원할 때만 씁니다.
+- **에이전트에게 맡기기:** 에이전트에게 "이 프로젝트에 베네딕트를 설치해 줘"라고 하면 에이전트가 [install.md](install.md)를 따라 설치합니다. 위의 한 줄 설치를 그대로 씁니다.
 - **클로드 코드·코덱스:** 리눅스·맥에서는 설치기가 플러그인을 함께 설치합니다. 그러면 대화를 시작할 때 도서관 안내가 나오고, 질문할 때마다 도서관에 있는 앞선 답과 관련 문장이 에이전트에게 전달됩니다. 이 내용은 질문과 함께 에이전트의 모델을 운영하는 회사(앤트로픽·오픈AI)의 서버로 전송됩니다. 코덱스에서는 `/hooks`에서 승인해야 작동합니다. 설치하지 않으려면 `--no-hooks`를 붙입니다. [훅 안내](docs/hooks.md)
 - **낱말 검색과 임베딩 검색:** 임베딩 검색은 낱말이 달라도 뜻이 비슷한 문서를 찾는 방식입니다. 설치기가 내 컴퓨터에 작은 임베딩 서버도 설치합니다. 처음에 340MB를 한 번 내려받고, 방이 켜져 있는 동안 메모리를 0.5~0.7GB 씁니다. 질문과 다른 언어로 쓴 문서도 찾을 수 있습니다. 낱말 검색은 바로 쓸 수 있고, 임베딩 검색에는 처리가 끝난 문서부터 차례로 나옵니다. 설치하지 않으려면 `--semantic off`를 붙입니다(윈도우는 먼저 `$env:BENEDICT_SEMANTIC='off'` 실행). [임베딩 안내](docs/embedding.ko.md)
 - **아직 문서가 없다면 예제 도서관:** 리눅스·맥은 명령 끝의 `sh`를 `sh -s -- --start example`로 바꿔 실행합니다. 윈도우는 먼저 `$env:BENEDICT_START='example'`을 실행합니다.
@@ -39,7 +39,7 @@ benedict read 경로         # 검색이 알려 준 원문 읽기
 - **방은 자동으로 켜집니다:** 설치할 때와 로그인할 때마다 켜집니다. 필요할 때만 `benedict room serve`로 직접 켜려면 설치할 때 `--no-autostart`를 붙입니다(윈도우는 먼저 `$env:BENEDICT_AUTOSTART='0'` 실행). 컨테이너처럼 사용자용 systemd가 없는 환경에서는 직접 켜라는 안내가 나옵니다.
 - **도서관 하나 더:** `--name work`(윈도우 `-Name work`)로 다시 실행합니다.
 - **여러 사람·에이전트가 함께 쓸 때:** `--shared`(`-Shared`)로 설치하면 방이 운영체제의 샌드박스 안에서 실행됩니다. [다른 에이전트의 접속 안내](docs/gate.md)
-- **지우기:** `--uninstall`(`-Uninstall`). 도서관 폴더는 남깁니다.
+- **지우기:** 리눅스·맥은 설치 명령 끝의 `sh`를 `sh -s -- --uninstall`로 바꿔 실행합니다. 윈도우는 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/benedict-library/benedict/main/install.ps1))) -Uninstall`을 실행합니다. 도서관 폴더는 지우지 않고 남깁니다.
 
 ![수도원 도서관에서 한 에이전트가 다른 에이전트에게 펼쳐진 책을 건넵니다.](docs/benedict-library.jpg)
 
@@ -90,24 +90,4 @@ benedict read 경로         # 검색이 알려 준 원문 읽기
 
 - **여러 도서관 쓰기:** 중앙도서관 하나로 시작해 프로젝트나 분야마다 도서관을 따로 만들 수 있습니다. 어느 도서관이 다른 도서관을 읽을 수 있는지 직접 정합니다. [도서관 운영 방법](docs/method.ko.md) · [보안 안내](SECURITY.md)
 
-## 도커로 설치하기
-
-PostgreSQL을 쓰거나 도서관을 컨테이너 안에 두고 싶을 때 씁니다. 도서관 사서와 임베딩 검색은 위의 한 줄 설치에도 들어 있습니다. 준비물은 도커와 jq입니다(윈도우는 [WSL 2](https://docs.docker.com/desktop/features/wsl/)의 우분투).
-
-```bash
-git clone https://github.com/benedict-library/benedict.git
-cd benedict
-git checkout "$(git describe --tags --abbrev=0)"
-bin/install-project --start example ~/projects/notes
-~/projects/notes/.benedict/library room ping
-```
-
-- **`git clone`으로 받은 폴더는 지우지 않습니다:** 프로젝트가 이 폴더의 설정으로 도서관을 엽니다.
-- **내 위키로 시작:** `--start example` 대신 `--wiki 위키_폴더`를 씁니다.
-- **설치 끝:** `room ping`에 `"ready":true`와 버전이 나오면 끝입니다.
-- **업데이트한 뒤:** `room ping --shelf check`로 서가의 원본 수를 확인합니다. `"empty":true`가 나오면 서가에서 읽을 원본이 없는 것이므로 연결 설정을 확인합니다.
-- **써 보기:** 예제 도서관으로 설치했다면 `~/projects/notes`에서 에이전트 세션을 열고 "반품 기한이 며칠인지 근거와 함께 찾아 주고, 다음 세션이 이어서 할 수 있게 남겨 줘."라고 부탁합니다.
-- **선택한 옵션:** 설치가 끝날 때 나오는 요약에서 확인합니다(`--memory`, `--database`, `--shelf`, `--autostart`, `--librarian`, `--semantic`). [임베딩 고르기](docs/embedding.ko.md) · [설치 안내](docs/docker-setup.md)
-- **새 버전으로:** `git fetch --tags && git checkout "$(git describe --tags --abbrev=0 origin/main)"` 뒤 `bin/install-project ~/projects/notes`를 다시 실행합니다.
-
-[설치 환경과 저장소](docs/portability.md) · [네 실의 명령](docs/agent-usage.md) · [검증 방법](docs/verification.md) · [보안](SECURITY.md) · [기여](CONTRIBUTING.md) · [MIT 라이선스](LICENSE)
+[설치 환경과 저장소](docs/portability.md) · [네 실의 명령](docs/agent-usage.md) · [검증 방법](docs/verification.md) · [도커로 설치하기(선택, 영문)](docs/docker-setup.md) · [보안](SECURITY.md) · [기여](CONTRIBUTING.md) · [MIT 라이선스](LICENSE)
