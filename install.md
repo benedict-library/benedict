@@ -2,7 +2,7 @@
 
 This file is for the agent that installs Benedict for a user. Read it to the end before running any installation command.
 
-OBJECTIVE: Make the user's project folder a Benedict library, so that a question about the project finds its earlier decisions, while asking the user as little as possible. Use the one-line installer: it needs no Docker, no jq and no administrator rights. Use the Docker installation only when the user asks for it, or for what only it gives: a PostgreSQL database. The one-line installer starts the librarian's daily cycle beside the room as well (`--librarian off` leaves it out).
+OBJECTIVE: Make the user's project folder a Benedict library, so that a question about the project finds its earlier decisions, while asking the user as little as possible. Use the one-line installer: it needs no Docker, no jq and no administrator rights. Use the Docker installation only when the user asks for Docker or a PostgreSQL database, and do not suggest it. The one-line installer starts the librarian's daily cycle beside the room as well (`--librarian off` leaves it out).
 
 DONE WHEN:
 
@@ -32,7 +32,7 @@ DONE WHEN:
 3. Do what its last lines say. Load the settings it names in your shell (`. ~/.config/benedict/env`). When it says the account has no systemd of its own (a container, WSL without systemd), start the room yourself in the background: `benedict room serve`.
 4. Run `benedict room ping`, then `benedict search WORDS` with words of a decision the project made, and show the user what the installer reported.
 5. Originals in more than one place: give each place a short name with `benedict shelf add NAME DIR`, once for each, and `benedict shelf remove NAME` to take one away. Each is only read, and an original is then read as `shelf:NAME/PATH`, as in a Docker installation. A library installed with the project folder (`--folder`) gives that folder up first with `benedict shelf remove unnamed` and adds it again by name.
-6. Settings of the user's own (an embedding server they already run, a judge, gate commands): write them in the library's `settings.env` (for a library installed with `--shared`, in the file the installer names, outside the library's folder), one `NAME=VALUE` a line, with a value that holds spaces in double quotes (`NAME="a b"`). The shell, the room and the librarian read it after the installer's settings, and a later install never changes it; restart the room and the librarian after changing it.
+6. Settings of the user's own (an embedding server they already run, a judge, gate commands): write them in the library's `settings.env` (for a library installed with `--shared`, in the file the installer names, outside the library's folder), one `NAME=VALUE` a line, with a value that holds spaces in double quotes (`NAME="a b"`). The shell, the room and the librarian read it after the installer's settings, and a later install never changes it; restart the room and the librarian after changing it. The Windows installer does not read this file yet: set such a value as a user environment variable there, and start the room again.
 
 Do not check Docker or jq for this installation.
 
