@@ -9,7 +9,7 @@ A library can opt into a shelf with its own `shelf_root`. Search indexes its Mar
 The librarian (and `benedict index`) writes each library's index to the database: a catalog record per document
 (path, title, summary from its front matter title and description or its first line, and SHA-256 hash, without the
 text), word counts and lengths, with one version row per library. Only documents whose text changed are written
-again, in one transaction. The search room loads the index into memory when the room service starts and answers
+again, a large change in parts so that searches go on between them; the version changes once, at the end. The search room loads the index into memory when the room service starts and answers
 `benedict search` from it; there is no index file. When the librarian writes a new version, the room answers from
 the old one until the new one is loaded. Results list up to three catalog records under `catalog` apart from the
 ranked `hits`. Hits open their originals for the excerpt; a shelf original that changed since the index stays in
@@ -107,12 +107,18 @@ yet.
 
 Do not copy deployment values into this repository.
 
+No wait has a fixed default. Another program (a gate, the room, the embedding server) is waited for while it is alive:
+as long as it answers when asked on a second connection whether it is there. A command runs until it ends. Only the side
+step and a web original, which show no sign of life, are stopped, at thirty times the slowest of the last fifty times
+theirs took; those times are in `waits.jsonl` beside `library.json`. A setting below that names seconds puts a time in
+place of this.
+
 - Web search: `benedict search --web` runs `LIBRARY_WEB_CMD` after the inside results and puts its exit code and output
   under `web`. The setting is a shell command line; the library key and the search terms are its last two arguments,
-  and nothing else is sent. `LIBRARY_WEB_TIMEOUT` (seconds, default 540) bounds it. It normally runs
+  and nothing else is sent. `LIBRARY_WEB_TIMEOUT` (seconds) bounds it. It normally runs
   `benedict web` on the machine holding the shelf (`LIBRARY_WEB_CMD="benedict web"`). There, `LIBRARY_WEB_SEARCH_CMD`
-  (environment, else `LIBRARY_SEARCH_ENV` or `~/.config/library/search.env`; `LIBRARY_WEB_SEARCH_TIMEOUT` seconds, default
-  360) is the means: it gets the question as its last argument and prints
+  (environment, else `LIBRARY_SEARCH_ENV` or `~/.config/library/search.env`; `LIBRARY_WEB_SEARCH_TIMEOUT` seconds
+  bounds it) is the means: it gets the question as its last argument and prints
   `{"summary": text, "sources": [{"url": ..., "note": ...}]}`. Which means runs is a deployment choice; a means that costs
   money is the deployment's decision. Originals go to the library's own `<wiki_root>/.web-shelf` (the shelf `web-source`
   uses), so they stay inside its information boundary, and the answer becomes the library's filing page. Exit codes:
@@ -125,9 +131,12 @@ Do not copy deployment values into this repository.
   files it brings in (mail, chat, news lists) into that folder, and the same cycle indexes them as `shelf:intake/...`.
   The intake folder is `LIBRARY_INTAKE_DIR` (default `intake`), a folder inside the library's shelf; in a Docker
   installation add it with `bin/install-project --shelf-add-intake intake=DIR PROJECT`, which mounts it writable for
-  the librarian and read-only elsewhere. `LIBRARY_INTAKE_TIMEOUT` (seconds, default 600) bounds it. Its exit code,
+  the librarian and read-only elsewhere. `LIBRARY_INTAKE_TIMEOUT` (seconds) bounds it. Its exit code,
   output and error are kept under `steps.intake` of the cycle; a command that fails makes the cycle a warning, the rest
   of the cycle goes on, and the next cycle runs it again. Benedict sends nothing else and keeps no source of its own.
+  `LIBRARY_INTAKE_SECONDS` runs the command between the cycles too, on the multiples of that many seconds of the clock
+  (`3600`: every full hour), for mail or news someone reads at a set time. That run only writes the files: `read` shows
+  them at once, and the next cycle indexes them. Each run is kept as a `librarian/intake` record.
   To follow a git repository, make a clone of its own for the library, add it as a named shelf and pull it there:
   `LIBRARY_INTAKE_DIR=handbook` and `LIBRARY_INTAKE_CMD="sh -c 'git -C \"$2\" pull --quiet --ff-only' intake"`. Name a clone
   nobody works in, not a project folder. A clone that has commits of its own is left as it is and the step fails. The
@@ -136,7 +145,7 @@ Do not copy deployment values into this repository.
   its exit code and output under `side`. Like the web step it gets the library key and the search terms as its last
   two arguments, and nothing else is sent. It is for what a deployment shows beside the hits, such as today's pages,
   meeting-room variables, decision records or glossary terms. It starts before the search and is collected after it;
-  `LIBRARY_SIDE_TIMEOUT` (seconds, default 2, the wait for a query embedding) bounds it. A side step that fails or is
+  `LIBRARY_SIDE_TIMEOUT` (seconds, else measured) bounds it. A side step that fails or is
   stopped leaves the hits and the exit code of the search as they are and says why under `side.error`. Its output is
   masked like the rest of the result. Without the setting the result has no `side`. Its standard input brings the
   question's vector the search made, one JSON array on one line, as soon as the search has it, so the command need not

@@ -18,6 +18,12 @@ pub(crate) fn inside() -> bool {
     INSIDE.load(Ordering::Relaxed)
 }
 
+/// Whether this library is kept on a computer of one's own. The room and the librarian beside it both answer this from the
+/// setting they share, so they keep the same vectors; `inside` is true in the room alone.
+pub(crate) fn own() -> bool {
+    std::env::var("LIBRARY_CARE").is_ok_and(|v| v == "1")
+}
+
 /// The embedding server takes a few seconds to read its model; without it the first cycle makes no vectors.
 const READY: Duration = Duration::from_secs(60);
 /// A cycle that failed is tried again after this long.
@@ -54,7 +60,7 @@ pub(crate) fn after_rest(ask: fn()) {
 }
 
 pub(crate) fn start(config: &Path) {
-    if !std::env::var("LIBRARY_CARE").is_ok_and(|v| v == "1") {
+    if !own() {
         return;
     }
     INSIDE.store(true, Ordering::Relaxed);

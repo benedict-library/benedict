@@ -1,7 +1,7 @@
 //! The search room. It loads each library's index from the database into memory once (catalog,
 //! word counts and lengths, no document text) and answers searches from it. When the librarian
 //! writes a new version, the room keeps answering from the old one until the new one is loaded.
-use crate::index_store::{self, IndexRow, IndexState};
+use crate::index_store::{self, Changes, IndexRow, IndexState};
 use crate::local::{Registry, hangul, read, stem, words};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use std::fs;
 use std::io::BufRead;
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,22 @@ const MISMATCH: &str = "index does not match selected library; rebuild index";
 /// Loading runs on its own thread. A search waits at most this long for it, so the room's other
 /// requests are not held up; a small index is ready within it.
 const LOAD_WAIT: Duration = Duration::from_millis(300);
+
+/// A search that finds the index behind waits this long for the changes to be taken in. They are read by document, so
+/// it is short: a whole load of 96,000 documents took one to four minutes, and a document just written was not found
+/// until its end.
+const CHANGES_WAIT: Duration = Duration::from_secs(2);
+/// More changed documents than this are taken in by a whole load.
+const CHANGES_MOST: usize = 500;
+
+/// How often each word is in a text.
+fn counted(text: &str) -> BTreeMap<String, u32> {
+    let mut counter = BTreeMap::new();
+    for word in words(text) {
+        *counter.entry(word).or_insert(0) += 1;
+    }
+    counter
+}
 
 /// One library's index in memory.
 pub(crate) struct Index {
@@ -39,6 +55,22 @@ pub(crate) struct Index {
     korean: bool,
     /// Unit-length vectors of document parts, when the librarian has embedded them.
     vectors: Vec<(u32, Vec<f32>)>,
+    /// How many documents have a vector, and whether that is every document; counted by the first search.
+    covered: OnceLock<(usize, bool)>,
+}
+
+/// The dot product, eight sums side by side: added one after another, the compiler may not use wide registers, and
+/// comparing the question with 183,409 vectors was most of a search's work.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (left, right) = (a.chunks_exact(8), b.chunks_exact(8));
+    let rest: f32 = left.remainder().iter().zip(right.remainder()).map(|(x, y)| x * y).sum();
+    let mut sums = [0f32; 8];
+    for (x, y) in left.zip(right) {
+        for i in 0..8 {
+            sums[i] += x[i] * y[i];
+        }
+    }
+    sums.iter().sum::<f32>() + rest
 }
 
 /// Reciprocal rank fusion constant. With a small constant the document one ranking puts first stays above documents
@@ -182,13 +214,7 @@ impl Index {
         let title_words = titles.iter().map(|t| words(t).collect()).collect();
         let summary_words = summaries
             .iter()
-            .map(|s| {
-                let mut counter = BTreeMap::new();
-                for word in words(s) {
-                    *counter.entry(word).or_insert(0) += 1;
-                }
-                counter
-            })
+            .map(|s| counted(s))
             .collect();
         let korean = postings.keys().any(|w| w.chars().any(hangul));
         let mut names: HashMap<String, Vec<u32>> = HashMap::new();
@@ -208,6 +234,7 @@ impl Index {
             names,
             korean,
             vectors: Vec::new(),
+            covered: OnceLock::new(),
         }
     }
 
@@ -216,6 +243,99 @@ impl Index {
         let mut builder = Builder::default();
         let state = index_store::load(key, &mut |row| builder.row(row))?;
         state.map(|state| builder.finish(state)).transpose()
+    }
+
+    /// How many documents the index holds; the empty number of one that is gone is none.
+    fn live(&self) -> usize {
+        self.paths.iter().filter(|p| !p.is_empty()).count()
+    }
+
+    /// The document at a path.
+    fn at(&self, path: &str) -> Option<u32> {
+        self.names.get(file_name(path))?.iter().copied().find(|&doc| self.paths[doc as usize] == path)
+    }
+
+    /// What changed in the database since this index was loaded; None when it is loaded whole instead.
+    fn changes(&self, key: &str) -> Result<Option<Changes>> {
+        let had = self.paths.iter().zip(&self.hashes).filter(|(p, _)| !p.is_empty());
+        index_store::changes(key, &had.map(|(p, h)| (p.as_str(), h.as_str())).collect(), CHANGES_MOST)
+    }
+
+    /// Take the changes in. A document written again keeps its number; the number of one that is gone stays empty, so
+    /// no ranking finds it, until the next whole load. The vectors of the others stay those of the version loaded.
+    fn take(&mut self, changes: Changes) -> Result<()> {
+        let mut rows: Vec<(u32, IndexRow)> = Vec::with_capacity(changes.rows.len());
+        let mut old: HashSet<u32> = changes.gone.iter().filter_map(|path| self.at(path)).collect();
+        for path in &changes.gone {
+            if let Some(doc) = self.at(path) {
+                if let Some(same) = self.names.get_mut(file_name(path)) {
+                    same.retain(|&d| d != doc);
+                }
+                let doc = doc as usize;
+                for column in [&mut self.paths, &mut self.titles, &mut self.summaries, &mut self.hashes] {
+                    column[doc].clear();
+                }
+                self.lengths[doc] = 0;
+                self.title_words[doc].clear();
+                self.summary_words[doc].clear();
+            }
+        }
+        for row in changes.rows {
+            let path = match &row {
+                IndexRow::Catalog { path, .. }
+                | IndexRow::Length { path, .. }
+                | IndexRow::Term { path, .. }
+                | IndexRow::Vector { path, .. } => path,
+            };
+            let doc = match self.at(path) {
+                Some(doc) => {
+                    if matches!(row, IndexRow::Catalog { .. }) && !self.hashes[doc as usize].is_empty() {
+                        old.insert(doc);
+                    }
+                    doc
+                }
+                None => {
+                    let doc = u32::try_from(self.paths.len()).map_err(|_| INVALID)?;
+                    self.names.entry(file_name(path).to_owned()).or_default().push(doc);
+                    self.paths.push(path.clone());
+                    for column in [&mut self.titles, &mut self.summaries, &mut self.hashes] {
+                        column.push(String::new());
+                    }
+                    self.lengths.push(0);
+                    self.title_words.push(Vec::new());
+                    self.summary_words.push(BTreeMap::new());
+                    doc
+                }
+            };
+            rows.push((doc, row));
+        }
+        if !old.is_empty() {
+            self.postings.retain(|_, docs| {
+                docs.retain(|(doc, _)| !old.contains(doc));
+                !docs.is_empty()
+            });
+            self.vectors.retain(|(doc, _)| !old.contains(doc));
+        }
+        for (doc, row) in rows {
+            let at = doc as usize;
+            match row {
+                IndexRow::Catalog { title, summary, hash, .. } => {
+                    self.title_words[at] = words(&title).collect();
+                    self.summary_words[at] = counted(&summary);
+                    (self.titles[at], self.summaries[at], self.hashes[at]) = (title, summary, hash);
+                }
+                IndexRow::Length { length, .. } => self.lengths[at] = length,
+                IndexRow::Term { word, freq, .. } => {
+                    self.korean |= word.chars().any(hangul);
+                    self.postings.entry(word).or_default().push((doc, u32::try_from(freq).map_err(|_| INVALID)?));
+                }
+                IndexRow::Vector { vec, .. } => self.vectors.push((doc, vec)),
+            }
+        }
+        self.covered = OnceLock::new();
+        let vectors_at = std::mem::take(&mut self.state.vectors_at);
+        self.state = IndexState { vectors_at, ..changes.state };
+        Ok(())
     }
 
     fn first_from(&self, part: &str) -> Option<&str> {
@@ -257,7 +377,7 @@ impl Index {
 
     /// BM25 over the documents, highest score first, then by path.
     fn rank(&self, found: &[Found<'_>], top: usize) -> Vec<(f64, u32)> {
-        let n = self.paths.len() as f64;
+        let n = self.live() as f64;
         let total: f64 = self.lengths.iter().map(|&l| l as f64).sum();
         let average = if total == 0.0 { 1.0 } else { total / n };
         let candidates: BTreeSet<u32> = found.iter().flat_map(|f| f.docs.keys().copied()).collect();
@@ -311,7 +431,7 @@ impl Index {
             .iter()
             .map(|column| column.iter().filter(|&&c| c > 0).count() as f64)
             .collect();
-        let n = self.paths.len() as f64;
+        let n = self.live() as f64;
         let lengths: Vec<f64> = self
             .summary_words
             .iter()
@@ -358,10 +478,25 @@ impl Index {
 
     /// A document's text now, and whether it is a shelf original that changed since the index or cannot be read.
     /// A wiki page shows its current text.
-    fn original(&self, reg: &Registry, key: &str, shelf: Option<&crate::shelf::Shelf>, doc: usize) -> (String, bool) {
+    /// `kept` holds the texts the librarian keeps of shelf originals (None: it keeps none, so the original is read).
+    fn original(
+        &self,
+        reg: &Registry,
+        key: &str,
+        shelf: Option<&crate::shelf::Shelf>,
+        doc: usize,
+        kept: &mut HashMap<String, Option<String>>,
+    ) -> (String, bool) {
         let path = &self.paths[doc];
         if let (Some(root), Some(name)) = (shelf, path.strip_prefix("shelf:")) {
-            let text = crate::shelf_text::text(root, key, name).unwrap_or_default();
+            self.keep_texts(key, [doc], kept);
+            let (original, part) = crate::passage::parse(name).map_or((name, None), |(o, first, last)| (o, Some((first, last))));
+            let read = || crate::shelf::read(root, original).map(|(text, _)| text).unwrap_or_default();
+            let full = kept.get(original).cloned().flatten().unwrap_or_else(read);
+            let text = match part {
+                Some((first, last)) if !full.is_empty() => crate::passage::text(original, &full, first, last),
+                _ => full,
+            };
             let changed = format!("{:x}", Sha256::digest(text.as_bytes())) != self.hashes[doc];
             return (text, changed);
         }
@@ -370,6 +505,23 @@ impl Index {
             .and_then(|v| v["text"].as_str().map(str::to_owned))
             .unwrap_or_default();
         (text, false)
+    }
+
+    /// Reads into `kept`, in one query, the kept texts of the shelf originals among `docs` that it does not hold yet.
+    fn keep_texts(&self, key: &str, docs: impl IntoIterator<Item = usize>, kept: &mut HashMap<String, Option<String>>) {
+        let names: BTreeSet<String> = docs
+            .into_iter()
+            .filter_map(|doc| self.paths[doc].strip_prefix("shelf:"))
+            .map(|name| crate::passage::parse(name).map_or(name, |(original, _, _)| original))
+            .filter(|name| !kept.contains_key(*name))
+            .map(str::to_owned)
+            .collect();
+        let names: Vec<String> = names.into_iter().collect();
+        let mut found = crate::shelf_text::stored_many(key, &names);
+        for name in names {
+            let text = found.remove(&name);
+            kept.insert(name, text);
+        }
     }
 
     /// The document a filed answer's source names: its path, its shelf path, or its file name. When several
@@ -450,6 +602,25 @@ impl Index {
         (ranked, by)
     }
 
+    /// The ranking with the documents the question names first: those whose title, or file name without its extension,
+    /// is the question itself. The words of a name are often common in the library, so the ranking alone can leave the
+    /// document someone asks for by name behind every document that merely uses them. A passage is not a document.
+    fn named_first(&self, question: &str, ranked: Vec<(f64, u32)>) -> Vec<(f64, u32)> {
+        let named = |doc: u32| {
+            let path = &self.paths[doc as usize];
+            let name = file_name(path);
+            let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            (same_name(stem, question) || same_name(&self.titles[doc as usize], question))
+                && crate::passage::parse(path).is_none()
+        };
+        let best = ranked.first().map_or(1.0, |r| r.0);
+        // Those the ranking already holds keep its order; the others follow by path.
+        let (mut first, rest): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|r| named(r.1));
+        let held: HashSet<u32> = first.iter().map(|r| r.1).collect();
+        first.extend((0..self.paths.len() as u32).filter(|doc| !held.contains(doc) && named(*doc)).map(|doc| (best, doc)));
+        first.into_iter().map(|(_, doc)| (best, doc)).chain(rest).collect()
+    }
+
     /// BM25 alone, or BM25 and the vector ranking fused with RRF when the library has vectors.
     /// No absolute similarity threshold: only the order of each ranking counts.
     /// The last part is every document that has a vector, nearest in meaning first (empty without vectors).
@@ -464,18 +635,21 @@ impl Index {
         let Some(url) = embed::url() else {
             return (self.rank(found, top), "lexical-bm25", json!({"status":"not_configured"}), Vec::new(), None);
         };
-        let covered: BTreeSet<u32> = self.vectors.iter().map(|(doc, _)| *doc).collect();
-        if covered.is_empty() {
+        let (covered, whole) = *self.covered.get_or_init(|| {
+            let covered: BTreeSet<u32> = self.vectors.iter().map(|(doc, _)| *doc).collect();
+            (covered.len(), crate::passage::covered(&self.paths, &covered))
+        });
+        if covered == 0 {
             return (self.rank(found, top), "lexical-bm25", json!({"status":"partial","documents":0}), Vec::new(), None);
         }
-        let status = if crate::passage::covered(&self.paths, &covered) { "ok" } else { "partial" };
-        let failed = |e: String| json!({"status":"failed","error":e,"documents":covered.len()});
+        let status = if whole { "ok" } else { "partial" };
+        let failed = |e: String| json!({"status":"failed","error":e,"documents":covered});
         // A vector the central search made with this library's model is the question's vector here too;
         // one from another model, or of another length, is not, and the question is embedded here.
         let dimensions = self.vectors[0].1.len();
         let question = match given.filter(|(model, v)| *model == embed::model() && v.len() == dimensions) {
             Some((_, v)) => v.clone(),
-            None => match embed::embed(&url, &[embed::query_text(query)], embed::QUERY_WAIT) {
+            None => match embed::question(&url, embed::query_text(query)) {
                 Ok(mut v) => v.remove(0),
                 Err(e) => return (self.rank(found, top), "lexical-bm25", failed(e), Vec::new(), None),
             },
@@ -485,20 +659,19 @@ impl Index {
             return (self.rank(found, top), "lexical-bm25", failed, Vec::new(), None);
         }
         // SIMPLIFY: a linear scan; a vector index waits until a library is too large for it.
-        let mut best: HashMap<u32, f32> = HashMap::new();
+        let mut best = vec![f32::MIN; self.paths.len()];
         for (doc, v) in &self.vectors {
-            let s: f32 = v.iter().zip(&question).map(|(a, b)| a * b).sum();
-            let e = best.entry(*doc).or_insert(f32::MIN);
-            *e = e.max(s);
+            let e = &mut best[*doc as usize];
+            *e = e.max(dot(v, &question));
         }
-        let mut by_vector: Vec<(f32, u32)> = best.into_iter().map(|(doc, s)| (s, doc)).collect();
+        let mut by_vector: Vec<(f32, u32)> = best.into_iter().zip(0..).filter(|(s, _)| *s > f32::MIN).collect();
         by_vector.sort_by(|a, b| b.0.total_cmp(&a.0).then(self.paths[a.1 as usize].cmp(&self.paths[b.1 as usize])));
         let nearest: Vec<u32> = by_vector.iter().map(|(_, doc)| *doc).collect();
         let by_words: Vec<u32> = self.rank(found, CANDIDATES.max(top)).iter().map(|(_, doc)| *doc).collect();
         let mut ranked = fuse(&by_words, &nearest[..nearest.len().min(CANDIDATES)]);
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(self.paths[a.1 as usize].cmp(&self.paths[b.1 as usize])));
         ranked.truncate(top);
-        (ranked, "hybrid-rrf", json!({"status":status,"documents":covered.len()}), nearest, Some(question))
+        (ranked, "hybrid-rrf", json!({"status":status,"documents":covered}), nearest, Some(question))
     }
 
     /// With `vector` the result also holds the question's vector (`query_vector`) when one was made.
@@ -518,14 +691,16 @@ impl Index {
         let (ranked, engine, semantic, nearest, question) = self.ranked(query, &found, top.saturating_mul(3), given);
         // A filed answer brings the documents it was made from; their text is read once.
         let mut texts: HashMap<usize, (String, bool)> = HashMap::new();
+        let mut stored: HashMap<String, Option<String>> = HashMap::new();
         let (ranked, cited_by) = self.cite(ranked, &found, &mut |answer| {
             let answer = answer as usize;
-            let (text, changed) = self.original(reg, key, shelf.as_ref(), answer);
+            let (text, changed) = self.original(reg, key, shelf.as_ref(), answer, &mut stored);
             let cited = sources(&self.paths[answer], &text);
             let correction = front(&text, "corrected_by");
             texts.insert(answer, (text, changed));
             (cited, correction)
         });
+        let ranked = self.named_first(query, ranked);
         let mut hits: Vec<Value> = Vec::new();
         // Shelf originals among the hits that changed since the index.
         let mut stale: Vec<Value> = Vec::new();
@@ -536,8 +711,19 @@ impl Index {
         let mut kept: Vec<(usize, String)> = Vec::new();
         // One original shows its two nearest passages at most.
         let mut passages: HashMap<String, u8> = HashMap::new();
-        for (score, ranked_doc) in ranked {
+        for (at, &(score, ranked_doc)) in ranked.iter().enumerate() {
             let mut doc = ranked_doc as usize;
+            // The texts of the next hits come together, a page of them at a time, with the version each stands for.
+            if at % top.max(1) == 0 && shelf.is_some() {
+                let next: Vec<usize> = ranked[at..].iter().take(top).map(|r| r.1 as usize).collect();
+                let latest = next.iter().filter_map(|&doc| {
+                    let path = &self.paths[doc];
+                    let original = crate::passage::parse(path).map_or(path.as_str(), |(o, _, _)| o);
+                    self.paths.binary_search(&shelf_families.get(original)?.0).ok()
+                });
+                let all: Vec<usize> = next.iter().copied().chain(latest).collect();
+                self.keep_texts(key, all, &mut stored);
+            }
             if let Some((original, _, _)) = crate::passage::parse(&self.paths[doc]) {
                 let shown = passages.entry(original.to_owned()).or_insert(0);
                 if *shown == 2 {
@@ -546,7 +732,7 @@ impl Index {
                 *shown += 1;
             }
             let (mut text, mut changed) =
-                texts.remove(&doc).unwrap_or_else(|| self.original(reg, key, shelf.as_ref(), doc));
+                texts.remove(&doc).unwrap_or_else(|| self.original(reg, key, shelf.as_ref(), doc, &mut stored));
             let version = family(&text).or_else(|| {
                 let path = &self.paths[doc];
                 let original = crate::passage::parse(path).map_or(path.as_str(), |(o, _, _)| o);
@@ -575,7 +761,7 @@ impl Index {
                 {
                     others.push(json!(self.paths[doc]));
                     doc = at;
-                    (text, changed) = self.original(reg, key, shelf.as_ref(), doc);
+                    (text, changed) = self.original(reg, key, shelf.as_ref(), doc, &mut stored);
                     hit["path"] = json!(self.paths[doc]);
                     hit["title"] = json!(self.titles[doc]);
                 }
@@ -649,7 +835,7 @@ impl Index {
                 if parts.is_empty() || (parts.len() == 1 && text.chars().count() > crate::vectors::PART) {
                     continue;
                 }
-                let similarity = |v: &Vec<f32>| v.iter().zip(question).map(|(a, b)| a * b).sum::<f32>();
+                let similarity = |v: &Vec<f32>| dot(v, question);
                 let best = (0..parts.len()).max_by(|&a, &b| similarity(parts[a]).total_cmp(&similarity(parts[b])));
                 let Some(best) = best else { continue };
                 for line in crate::passage::part_lines(text, crate::vectors::PART, best, MEANING_LINES) {
@@ -667,7 +853,7 @@ impl Index {
             let mut best: HashMap<usize, f32> = kept.iter().map(|(doc, _)| (*doc, f32::MIN)).collect();
             for (doc, v) in &self.vectors {
                 if let Some(b) = best.get_mut(&(*doc as usize)) {
-                    *b = b.max(v.iter().zip(question).map(|(a, q)| a * q).sum::<f32>());
+                    *b = b.max(dot(v, question));
                 }
             }
             for (hit, (doc, _)) in hits.iter_mut().zip(&kept) {
@@ -775,6 +961,11 @@ impl Index {
 struct Slot {
     current: Option<Arc<Index>>,
     loading: Option<(String, JoinHandle<Result<Option<Index>>>)>,
+    /// The changes being read for the index with this version, and then those that wait for searches to let it go.
+    changing: Option<(String, JoinHandle<Result<Option<Changes>>>)>,
+    changes: Option<(String, Changes)>,
+    /// The version that was too far from the loaded index to take in: it is loaded whole.
+    whole: Option<String>,
 }
 
 impl Slot {
@@ -788,6 +979,44 @@ impl Slot {
             }
         }
         self.current.is_none() && self.loading.is_some()
+    }
+
+    /// Take the documents written since the loaded index into it, so a search finds them without a whole load. True while
+    /// that is under way. The changes are read on their own thread and taken in when no search holds the index.
+    fn catch_up(&mut self, key: &str, state: &IndexState) -> bool {
+        if self.changing.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
+            let (base, handle) = self.changing.take().unwrap();
+            match handle.join() {
+                Ok(Ok(Some(changes))) => self.changes = Some((base, changes)),
+                _ => self.whole = Some(state.indexed_at.clone()),
+            }
+        }
+        let Some(current) = &mut self.current else { return false };
+        let loaded = version(&current.state);
+        // A whole load that ended meanwhile gave another index.
+        self.changes.take_if(|(base, _)| *base != loaded);
+        if self.changes.is_some() {
+            let Some(index) = Arc::get_mut(current) else { return true };
+            let (_, changes) = self.changes.take().unwrap();
+            if index.take(changes).is_err() {
+                self.whole = Some(state.indexed_at.clone());
+                return false;
+            }
+        }
+        if current.state.indexed_at == state.indexed_at || self.whole.as_ref() == Some(&state.indexed_at) {
+            return false;
+        }
+        if self.changing.is_none() {
+            let (index, key) = (current.clone(), key.to_owned());
+            self.changing = Some((version(&current.state), std::thread::spawn(move || index.changes(&key))));
+        }
+        true
+    }
+
+    /// Whether the version is loaded whole: there is no index yet, its vectors changed, or it is too far away.
+    fn needs_load(&self, state: &IndexState) -> bool {
+        self.current.as_ref().is_none_or(|index| index.state.vectors_at != state.vectors_at)
+            || self.whole.as_ref() == Some(&state.indexed_at)
     }
 
     /// Starts loading `wanted` unless that version is loaded or a load is running. A running load is kept even
@@ -812,15 +1041,20 @@ fn start_load(key: &str) -> JoinHandle<Result<Option<Index>>> {
     std::thread::spawn(move || Index::load(&key))
 }
 
-/// The room's indexes, by library.
+/// The room's indexes, by library. The lock is held only to take an index or a finished load, never while a search
+/// reads, waits or ranks.
 #[derive(Default)]
 pub(crate) struct SearchRoom {
-    slots: HashMap<String, Slot>,
+    slots: Mutex<HashMap<String, Slot>>,
 }
 
 impl SearchRoom {
+    fn slots(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Start loading every library that has an index, so the first search need not wait.
-    pub(crate) fn preload(&mut self, config: &Path) {
+    pub(crate) fn preload(&self, config: &Path) {
         let Ok(reg) = Registry::open(config) else {
             return;
         };
@@ -829,16 +1063,16 @@ impl SearchRoom {
         }
         for key in reg.rows.keys() {
             if let Ok(Some(state)) = index_store::state(key) {
-                self.slots.entry(key.clone()).or_default().loading = Some((version(&state), start_load(key)));
+                self.slots().entry(key.clone()).or_default().loading = Some((version(&state), start_load(key)));
             }
         }
     }
 
     /// The libraries whose first index is still loading. The room is not ready while there are any, so a
     /// health check that passes means searches are answered.
-    pub(crate) fn loading(&mut self) -> Vec<String> {
+    pub(crate) fn loading(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
-            .slots
+            .slots()
             .iter_mut()
             .filter_map(|(key, slot)| slot.first_load().then(|| key.clone()))
             .collect();
@@ -847,7 +1081,7 @@ impl SearchRoom {
     }
 
     pub(crate) fn search(
-        &mut self,
+        &self,
         config: &Path,
         key: &str,
         query: &str,
@@ -869,34 +1103,44 @@ impl SearchRoom {
         if !matching(&state) {
             return Err(MISMATCH.into());
         }
-        let slot = self.slots.entry(key.to_owned()).or_default();
         let wanted = version(&state);
-        let fresh = |slot: &Slot| slot.current.as_ref().is_some_and(|index| version(&index.state) == wanted);
-        slot.want(&wanted, || start_load(key));
-        // Take a finished load; wait a little for one in progress, then answer from what is loaded.
-        let deadline = Instant::now() + LOAD_WAIT;
+        // Take a finished load and what changed since; wait a little for either in progress, then answer from what is
+        // loaded.
+        let started = Instant::now();
         let mut failure = None;
-        loop {
+        let index = loop {
+            // The index a finished load replaces is let go after the lock: freeing a large one takes a while.
+            let mut replaced = None;
+            let mut slots = self.slots();
+            let slot = slots.entry(key.to_owned()).or_default();
             if slot.loading.as_ref().is_some_and(|(_, handle)| handle.is_finished()) {
                 let (_, handle) = slot.loading.take().unwrap();
                 match handle.join() {
-                    Ok(Ok(Some(index))) => {
-                        slot.current = Some(Arc::new(index));
-                        // A load that started before a newer version answers now; the newer one loads next.
-                        slot.want(&wanted, || start_load(key));
-                    }
+                    // A load that started before a newer version answers now; what changed since is taken in below.
+                    Ok(Ok(Some(index))) => replaced = slot.current.replace(Arc::new(index)),
                     Ok(Ok(None)) => failure = Some(MISSING.to_string()),
                     Ok(Err(e)) => failure = Some(e),
                     Err(_) => failure = Some("index load failed".to_string()),
                 }
             }
-            if fresh(slot) || slot.loading.is_none() || Instant::now() >= deadline {
-                break;
+            let behind = slot.catch_up(key, &state);
+            if failure.is_none() && slot.needs_load(&state) {
+                slot.want(&wanted, || start_load(key));
             }
+            let fresh = slot.current.as_ref().is_some_and(|index| version(&index.state) == wanted);
+            let wait = if behind { CHANGES_WAIT } else { LOAD_WAIT };
+            let done = fresh || !behind && slot.loading.is_none() || started.elapsed() >= wait;
+            let current = slot.current.clone();
+            drop(slots);
+            drop(replaced);
+            if done {
+                break current;
+            }
+            drop(current);
             std::thread::sleep(Duration::from_millis(5));
-        }
-        let index = match (&slot.current, failure) {
-            (Some(index), _) => Arc::clone(index),
+        };
+        let index = match (index, failure) {
+            (Some(index), _) => index,
             (None, Some(e)) => return Err(e),
             (None, None) => {
                 return Err("the search room is still loading the index; search again in a few seconds".into());
@@ -1238,6 +1482,12 @@ fn front(text: &str, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Whether a name is the question itself, whatever its case and the marks between its words.
+fn same_name(name: &str, question: &str) -> bool {
+    let plain = |s| str::chars(s).filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase);
+    plain(question).next().is_some() && plain(name).eq(plain(question))
+}
+
 /// A path's file name, without a shelf prefix or folders.
 fn file_name(path: &str) -> &str {
     let path = path.strip_prefix("shelf:").unwrap_or(path);
@@ -1279,9 +1529,9 @@ mod tests {
 
     #[test]
     fn the_room_names_a_library_whose_first_index_still_loads() {
-        let mut room = SearchRoom::default();
+        let room = SearchRoom::default();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        room.slots.entry("main".into()).or_default().want("v1", move || {
+        room.slots().entry("main".into()).or_default().want("v1", move || {
             std::thread::spawn(move || -> Result<Option<Index>> {
                 let _ = rx.recv();
                 Ok(None)
@@ -1293,6 +1543,14 @@ mod tests {
         while !room.loading().is_empty() {
             assert!(Instant::now() < deadline, "the finished load was not taken");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn sums_side_by_side_are_the_dot_product() {
+        for n in [0, 1, 7, 8, 9, 24, 27] {
+            let (a, b): (Vec<f32>, Vec<f32>) = (0..n).map(|i| (i as f32, (i % 5) as f32)).unzip();
+            assert_eq!(dot(&a, &b), a.iter().zip(&b).map(|(x, y)| x * y).sum::<f32>(), "{n}");
         }
     }
 

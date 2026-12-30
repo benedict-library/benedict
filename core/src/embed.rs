@@ -14,8 +14,6 @@ const QUERY: &str = "task: search result | query: ";
 /// request may wait as long as its own wait: a virtual machine's network can stall a connection for
 /// seconds under load (seen after a few hundred requests in a row) while the server is healthy.
 const CONNECT: Duration = Duration::from_secs(2);
-/// A query took about 50 ms on two cores without a GPU; two seconds leaves room for a busy server.
-pub(crate) const QUERY_WAIT: Duration = Duration::from_secs(2);
 /// The words that mark a request cut because the wait ran out while the server was still working.
 const CUT: &str = "no answer within";
 /// The words that mark a server this place cannot connect to.
@@ -78,14 +76,20 @@ fn plain_words(text: &str) -> String {
 
 /// One unit-length vector for each text, in order.
 pub(crate) fn embed(url: &str, texts: &[String], wait: Duration) -> Result<Vec<Vec<f32>>> {
-    request(url, &texts.iter().map(|t| json!(plain_words(t))).collect::<Vec<_>>(), wait)
+    request(url, &texts.iter().map(|t| json!(plain_words(t))).collect::<Vec<_>>(), Some(wait))
+}
+
+/// The vector of a question, waited for while the server is alive: it answers one request at a time, so a question may
+/// stand behind batches of documents, and a time learned from questions asked alone cut those asked together.
+pub(crate) fn question(url: &str, text: String) -> Result<Vec<Vec<f32>>> {
+    request(url, &[json!(plain_words(&text))], None)
 }
 
 /// One vector of a picture and its text together, for a model that reads both: the input is
 /// `{"text": "... <|image|>", "image": BASE64}`, the picture standing at the token.
 pub(crate) fn embed_picture(url: &str, text: &str, picture: &[u8], wait: Duration) -> Result<Vec<Vec<f32>>> {
     let text = format!("{}\n<|image|>", plain_words(text));
-    request(url, &[json!({"text": text, "image": crate::picture::base64(picture)})], wait)
+    request(url, &[json!({"text": text, "image": crate::picture::base64(picture)})], Some(wait))
 }
 
 /// Whether an error is the server's answer that it does not take this input, not one of a server that is down or slow.
@@ -93,7 +97,8 @@ pub(crate) fn refused(error: &str) -> bool {
     error.contains(REFUSED)
 }
 
-fn request(url: &str, inputs: &[Value], wait: Duration) -> Result<Vec<Vec<f32>>> {
+/// One request to the server; without a wait it is waited for while the server answers when asked whether it is there.
+fn request(url: &str, inputs: &[Value], wait: Option<Duration>) -> Result<Vec<Vec<f32>>> {
     let rest = url
         .strip_prefix("http://")
         .ok_or("LIBRARY_EMBED_URL must start with http://")?;
@@ -105,16 +110,19 @@ fn request(url: &str, inputs: &[Value], wait: Duration) -> Result<Vec<Vec<f32>>>
         .ok_or_else(|| format!("embedding server {host}: no address"))?;
     let io = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-            format!("embedding server {host}: {CUT} {:.1} s", wait.as_secs_f64())
+            match wait {
+                Some(w) => format!("embedding server {host}: {CUT} {:.1} s", w.as_secs_f64()),
+                None => format!("embedding server {host}: {e}"),
+            }
         }
         _ => format!("embedding server {host}: {e}"),
     };
     // A connection that does not open is a server that cannot be reached (down, or a firewall between), not one
     // still working: it is not a cut, so the wait is not lengthened for it.
-    let mut stream = TcpStream::connect_timeout(&address, wait.max(CONNECT))
+    let mut stream = TcpStream::connect_timeout(&address, wait.unwrap_or(CONNECT).max(CONNECT))
         .map_err(|e| format!("embedding server {host}: {UNREACHABLE}: {e}"))?;
-    stream.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(wait)).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(wait.unwrap_or(crate::alive::BEAT))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(wait).map_err(|e| e.to_string())?;
     let body = json!({"input": inputs}).to_string();
     let request = format!(
         "POST /v1/embeddings HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -122,7 +130,13 @@ fn request(url: &str, inputs: &[Value], wait: Duration) -> Result<Vec<Vec<f32>>>
     );
     stream.write_all(request.as_bytes()).map_err(io)?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).map_err(io)?;
+    if wait.is_some() {
+        stream.read_to_end(&mut response).map_err(io)?;
+    } else {
+        // Any answer is a sign of life, the server's own health page or an error page.
+        let ask = format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        crate::alive::Patient::new(&stream, || crate::alive::answers(&address, &ask)).read_to_end(&mut response).map_err(io)?;
+    }
     let split = response
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -244,23 +258,23 @@ mod tests {
     fn reads_plain_and_chunked_responses_and_normalizes() {
         let body = r#"{"data":[{"index":0,"embedding":[3,4]},{"index":1,"embedding":[0,2]}]}"#;
         let plain = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        let v = embed(&serve(plain), &["a".into(), "b".into()], QUERY_WAIT).unwrap();
+        let v = embed(&serve(plain), &["a".into(), "b".into()], Duration::from_secs(2)).unwrap();
         assert_eq!(v, vec![vec![0.6, 0.8], vec![0.0, 1.0]]);
         let chunked = format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
         );
-        assert_eq!(embed(&serve(chunked), &["a".into(), "b".into()], QUERY_WAIT).unwrap().len(), 2);
+        assert_eq!(embed(&serve(chunked), &["a".into(), "b".into()], Duration::from_secs(2)).unwrap().len(), 2);
     }
 
     #[test]
     fn reports_a_server_error_and_a_missing_server() {
-        let e = embed(&serve("HTTP/1.1 503 Busy\r\n\r\nloading".into()), &["a".into()], QUERY_WAIT).unwrap_err();
+        let e = embed(&serve("HTTP/1.1 503 Busy\r\n\r\nloading".into()), &["a".into()], Duration::from_secs(2)).unwrap_err();
         assert!(e.contains("HTTP 503"), "{e}");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let gone = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        assert!(embed(&gone, &["a".into()], QUERY_WAIT).is_err());
+        assert!(embed(&gone, &["a".into()], Duration::from_secs(2)).is_err());
     }
 
     #[test]
@@ -289,7 +303,7 @@ mod tests {
         });
         let e = embed(&format!("http://{address}"), &["a".into()], Duration::from_millis(50)).unwrap_err();
         assert!(was_cut(&e), "{e}");
-        let e = embed(&serve("HTTP/1.1 503 Busy\r\n\r\nloading".into()), &["a".into()], QUERY_WAIT).unwrap_err();
+        let e = embed(&serve("HTTP/1.1 503 Busy\r\n\r\nloading".into()), &["a".into()], Duration::from_secs(2)).unwrap_err();
         assert!(!was_cut(&e), "{e}");
     }
 
@@ -312,7 +326,7 @@ mod tests {
             let body = r#"{"data":[{"index":0,"embedding":[1,0]}]}"#;
             s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
         });
-        embed(&format!("http://{address}"), &["사진 <|image|> 토큰과 <start_of_turn>".into()], QUERY_WAIT).unwrap();
+        embed(&format!("http://{address}"), &["사진 <|image|> 토큰과 <start_of_turn>".into()], Duration::from_secs(2)).unwrap();
         let sent = rx.recv().unwrap();
         assert!(!sent.contains("<|image|>"), "control token reached the server: {sent}");
         assert!(sent.contains("image"), "the word itself was lost: {sent}");

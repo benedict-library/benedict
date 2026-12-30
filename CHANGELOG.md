@@ -5,6 +5,60 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+A library can be shared through a private git repository, many can search at once without waiting for each other, a document just written is found by the next search, and mail on the shelf is read with its attachments. The [README](README.md#what-the-library-changes) has a new example of what a library is for: an agent checks in the decision records who chose an existing approach.
+
+### Added
+
+- `benedict share` puts a library's pages in a private git repository for another library to read. `--scope` says the first time what goes: the pages the library made, or those and the text originals of the shelf. A document with a secret value or personal data is held before git sees it, and a repository anyone can read is refused ([docs/share.md](docs/share.md)).
+- `benedict shelf follow NAME REPOSITORY` reads a library someone shares as a shelf of this one. It is found at once, and the librarian brings it up to date in each scheduled cycle; `shelf remove NAME` stops it and deletes the copy.
+- A mail kept as it arrived (`.eml`) is read like an archive: page 1 is its headers, its body and the list of its files, and the next pages are the files it carries. With `eml` in `LIBRARY_SHELF_READ` a mail is found by what it says and by what is in its attachments.
+- `benedict index --original shelf:PATH` reads and indexes one shelf original that was just written, without a walk over the wiki and the shelf. Its vector is made by a later cycle; until then its name and words find it. For an original that is no longer on the shelf it takes it out of the index. A shelf that does not open, or is empty, removes nothing.
+- `LIBRARY_INTAKE_SECONDS`: the intake command also runs between the daily cycles, on the clock (`3600`: every full hour).
+- The librarian finds shelf originals that no page names. With `LIBRARY_SOURCE_LIMIT` set, each is an item of the work list (`new_source`): whoever takes it is asked to add to the page about the same thing or to write one, and it closes when a page names the original or its folder. Off unless set ([docs/agent-usage.md](docs/agent-usage.md)).
+- `benedict librarian --pick-round`: only the pick of a cycle, for a schedule that writes up quiet workplaces beside the librarian.
+- The `shelf_text` step of a librarian cycle has `unread`: how many originals have no text, by the reason the reader gave.
+- `LIBRARY_SHELF_PRIVATE_EXCEPT`: originals whose own file name matches are read although their path matches `LIBRARY_SHELF_PRIVATE`, such as a contract in a folder of certificates.
+- A guide for moving a library to another computer ([docs/move.md](docs/move.md)).
+- `tests/install-ps1.ps1` installs, uses and removes a library with the Windows installer, and the Windows check runs it.
+
+### Changed
+
+- The room answers searches side by side. It took one request at a time, so searches that came together waited for each other. The SQLite inside is 3.51.3, which this needs; it also fixes a rare loss of a write beside a checkpoint.
+- Another program is waited for while it is alive, not for a time. A central search asks another library's gate, a search asks the room and a question asks the embedding server on a second connection whether it is there; a sign of life starts the count again, and five asked in vain end the wait. Fixed limits had cut work that was only slow. The settings that name seconds (`LIBRARY_GATE_TIMEOUT` and the like) limit the wait as before.
+- The courier sets no time limit (it stopped a command at 300 seconds). `--timeout` is accepted and limits nothing, and `COURIER_TIMEOUT` is not read. A library slower than 15 seconds still gets the record of a run.
+- A gate asked by many at once lets them wait their turn, where it refused the ninth.
+- A cycle that a change in the wiki starts reads the wiki pages only. New originals are read by a requested or a scheduled cycle, as before. The look for upkeep work takes the names and titles of originals from the index instead of reading the shelf again.
+- `benedict backup snapshot` gives Git its documents as lists instead of running it four times for each. A snapshot of 3,000 documents took 21 seconds and takes 1; the archive holds the same documents.
+- A search is faster: the kept texts of the originals among its hits are read in one query, the question is compared with the vectors faster, and earlier answers and work notes are looked up while the search runs.
+- `benedict mask` masks a text whole instead of line by line, so a table keeps the heads of its columns. `--jsonl` still goes line by line.
+
+### Fixed
+
+- A document just written is found by the next search. The room loaded the whole index again for every new version and answered from the old one until then, one to four minutes in a library of 96,000 documents. It now reads the documents that changed; more than 500 changes, new vectors and PostgreSQL still load it whole.
+- Searches go on while a large change is indexed. The index held the database while it read the whole wiki and shelf. Documents are now read with nothing held, and what changed is written in short parts. With 3,000 changed pages among 90,000 documents, the slowest search during the index took 0.4 seconds in both of two runs, and 1.8 and 26.4 seconds before. A first index is written as before.
+- A document asked for by its own file name or title comes first in a search.
+- Documents that came last get their vectors first, and within a day the shorter pages first. A cycle took them in the order of their paths, so a new original could wait behind many older ones.
+- A search finds what other sessions found or decided on their reading-room work however old it is. It looked at the latest 3,000 notes only.
+- The librarian no longer hands over a quiet workplace whose notes only say what was searched, read or run, and it finds the quiet workplaces in one read of the records.
+- The librarian beside a room keeps the same vectors as the room. It made the vector of a long original again, cycle after cycle.
+- Work handed to a room that is held up is no longer lost. A client gave up after 30 seconds; it now waits as long as the room lives.
+- What an agent reads no longer shows a birth date after its label or under it in a table, the unit of a building or the home address of a person. The street address of a company stays.
+- npm tokens, Slack webhook addresses, bot tokens of the form NUMBER:KEY and PGP private keys are taken out of what is kept, as other secret values are.
+- `LIBRARY_SHELF_PRIVATE` also holds for the files inside an archive or a mail, and the originals follow it when it changes.
+- An office document (HWPX, DOCX, XLSX, PPTX) whose pictures unzip to more than the reader's 256 MB is read from its text parts. It was refused with `ZIP_BOMB`.
+- The lock file an office program keeps beside an open document (`~$name`) is no longer taken as an original.
+- A link whose name holds brackets, such as `[[[Notice] Plan]]`, can be repaired.
+- An ordinary Korean word before a title is no longer starred as a name (`정리해 대표님` became `정*해 대표님`). Common words and what follows them are told apart by a word list; a word that could also be a surname and a given name is masked as before.
+- What an agent is asked to do for pages with the same title says which line is the title.
+- On PostgreSQL a search no longer reads every record, and reading the records no longer locks their table.
+- A record written while another process writes the SQLite database waits until it is free; it gave up after 10 seconds.
+- The room's memory no longer grows with the clients it serves on Linux.
+- What an agent saves, or keeps in a reading room or a meeting room, through a gate that gives no challenge (a relay in front of a library on another computer) goes with the agent's name (`"agent"`), so the record there can say who kept it.
+- Removing Benedict on Windows leaves the user's `Path` as it was before, with the `;` it may end in.
+- On Windows the room reads the library's `settings.env`, as it does on Linux and macOS. Each line is taken as a value and never run. A library installed with `-Shared` reads them from `NAME.settings.env` beside its settings script.
+
 ## [0.6.0] - 2026-12-25
 
 A library installed in one line now runs its own librarian, reads several shelves and brings outside sources in; agents on other computers come in with their own key and, where the owner lets them, save and work in the rooms; a run is shown the earlier runs like it; and secret values stay out of the records.

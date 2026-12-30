@@ -16,4 +16,6 @@ Open an issue for an installation blocker, a reproducible bug, or a workflow you
 
 Anyone can propose or review a change. Repository maintainers decide what to merge and release. If a change affects how existing libraries are read or written, describe what happens to earlier records. Use the [changelog](CHANGELOG.md) to see what is pending for release.
 
+A published version ends in a multiple of ten: 0.7.0, 0.7.10, 0.7.20, then 0.8.0. The versions between them are steps the maintainers try in their own libraries first, and the next published one holds them all with a changelog section each. The changelog is published as it is written, so an entry names no issue number; put it in the commit and the pull request.
+
 The [community conduct guidelines](CODE_OF_CONDUCT.md) apply in issues and reviews.

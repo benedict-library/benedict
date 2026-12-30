@@ -20,9 +20,8 @@ type Result<T> = std::result::Result<T, String>;
 pub const MAX_QUESTION: usize = 300;
 /// One original.
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
-const CONNECT_WAIT: Duration = Duration::from_secs(15);
-/// One original, start to end.
-const TOTAL_WAIT: Duration = Duration::from_secs(40);
+/// Opening a connection to a site that is there takes far less; one that is gone does not answer at all.
+pub(crate) const CONNECT_WAIT: Duration = Duration::from_secs(15);
 /// Fewer letters on an HTML page: a script shell or a block page, not the article.
 const THIN_TEXT: usize = 200;
 const MAX_REDIRECTS: usize = 10;
@@ -208,15 +207,26 @@ pub struct Received {
 
 /// One whole body, following redirects by hand. Every hop is checked by `guard` and pinned to the addresses it
 /// approved, without proxies.
+/// It is given up past the time originals took here (`waits`).
 pub fn receive(url: &str, guard: &Guard) -> Result<Received> {
-    let deadline = Instant::now() + TOTAL_WAIT;
+    const KIND: &str = "web original";
+    let (limit, began) = (crate::waits::plan(KIND), Instant::now());
+    let got = receive_within(url, guard, limit.map(|l| began + l));
+    let cut = got.is_err() && limit.is_some_and(|l| began.elapsed() >= l);
+    if got.is_ok() || cut {
+        crate::waits::keep(KIND, began.elapsed(), cut);
+    }
+    if cut { Err(format!("{}초 넘음", began.elapsed().as_secs())) } else { got }
+}
+
+fn receive_within(url: &str, guard: &Guard, deadline: Option<Instant>) -> Result<Received> {
     let mut current = url::Url::parse(url).map_err(|e| format!("주소 해석 실패: {e}"))?;
     for _ in 0..=MAX_REDIRECTS {
         let addrs = guard(&current)?;
         let host = current.host_str().ok_or("http(s) 주소 아님")?.to_string();
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(format!("{}초 넘음", TOTAL_WAIT.as_secs()));
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            return Err("시간 넘음".into());
         }
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -263,9 +273,6 @@ pub fn receive(url: &str, guard: &Guard) -> Result<Received> {
             .map_err(|e| e.to_string())?;
         if body.len() as u64 > MAX_BYTES {
             return Err(format!("{MAX_BYTES}B 넘음"));
-        }
-        if Instant::now() > deadline {
-            return Err(format!("{}초 넘음", TOTAL_WAIT.as_secs()));
         }
         return Ok(Received { status: status.as_u16(), final_url, content_type, body });
     }

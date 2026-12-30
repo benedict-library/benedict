@@ -23,6 +23,7 @@ fn benedict(base: &Path) -> Command {
         .env_remove("LIBRARY_WORK_COMMAND")
         .env_remove("LIBRARY_SORT_COMMAND")
         .env_remove("LIBRARY_SORT_LIMIT")
+        .env_remove("LIBRARY_SOURCE_LIMIT")
         .env_remove("LIBRARY_PICK_COURIER");
     command
 }
@@ -515,4 +516,196 @@ fn a_link_fixed_during_a_look_does_not_come_back() {
     let listed = items(base);
     assert_eq!(listed.len(), 1, "{row} {listed:?}");
     assert_eq!((&listed[0]["target"], &listed[0]["detail"]["missing"]), (&json!("entities/bolts.md"), &json!(["tray"])));
+}
+
+/// The originals listed as new, with one cycle that looks for up to `limit` of them.
+fn new_sources(base: &Path, limit: &str, more: &[(&str, &str)]) -> (Value, Vec<String>) {
+    let row = cycle_with(base, &[&[("LIBRARY_SOURCE_LIMIT", limit)], more].concat());
+    let mut listed: Vec<String> =
+        items(base).iter().filter(|i| i["kind"] == "new_source").map(|i| i["target"].as_str().unwrap().to_owned()).collect();
+    listed.sort();
+    (row, listed)
+}
+
+/// A library whose shelf holds two originals no page names.
+fn two_originals(base: &Path) {
+    let registry = base.join("library.json");
+    let mut rows: Value = serde_json::from_str(&fs::read_to_string(&registry).unwrap()).unwrap();
+    rows["libraries"]["main"]["shelf_root"] = json!("shelf");
+    fs::write(&registry, rows.to_string()).unwrap();
+    fs::create_dir_all(base.join("shelf/plans")).unwrap();
+    fs::write(base.join("shelf/plans/dock (v2).txt"), "The dock opens at seven.\n").unwrap();
+    fs::write(base.join("shelf/plans/yard.txt"), "The yard holds forty crates.\n").unwrap();
+}
+
+#[test]
+fn an_original_no_page_names_is_listed_only_when_asked_for_and_closes_once_a_page_names_it() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    assert!(cycle(base, None)["list"]["kinds"]["new_source"].is_null(), "off unless the setting asks for it");
+    let (_, listed) = new_sources(base, "99", &[]);
+    assert_eq!(listed, ["shelf:plans/dock (v2).txt", "shelf:plans/yard.txt"]);
+    fs::create_dir_all(base.join("wiki/queries")).unwrap();
+    fs::write(base.join("wiki/queries/yard.md"), "# How big is the yard?\n\nForty crates, `shelf:plans/yard.txt`.\n").unwrap();
+    assert_eq!(new_sources(base, "99", &[]).1.len(), 2, "a filed answer is not a page about it");
+    fs::write(base.join("wiki/entities/dock.md"), "---\nsources: [\"/srv/shelf/plans/dock (v2).txt\"]\n---\n# Dock\n\nOpens at seven.\n").unwrap();
+    fs::write(base.join("wiki/entities/yard.md"), "# Yard\n\nForty crates (`Yard.txt`).\n").unwrap();
+    let (row, listed) = new_sources(base, "99", &[]);
+    assert!(listed.is_empty(), "{listed:?}");
+    assert_eq!(row["list"]["closed"], 2, "{row}");
+}
+
+#[test]
+fn a_page_may_name_an_original_in_a_written_link_or_with_its_lines() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    for (dock, yard) in [
+        ("[notice](</srv/shelf/plans/dock (v2).txt:12>)", "[plan](../shelf/plans/yard.txt#L3-9)"),
+        ("[notice](/srv/shelf/plans/dock (v2).txt)", "`shelf:plans/yard.txt:3-9`"),
+    ] {
+        assert_eq!(new_sources(base, "99", &[]).1.len(), 2);
+        fs::write(base.join("wiki/entities/both.md"), format!("# Both\n\nSeven {dock}, forty {yard}.\n")).unwrap();
+        assert!(new_sources(base, "99", &[]).1.is_empty(), "{dock} {yard}");
+        fs::remove_file(base.join("wiki/entities/both.md")).unwrap();
+    }
+}
+
+#[test]
+fn an_original_of_a_named_shelf_is_named_by_its_folder_path() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    let registry = base.join("library.json");
+    let mut rows: Value = serde_json::from_str(&fs::read_to_string(&registry).unwrap()).unwrap();
+    let row = rows["libraries"]["main"].as_object_mut().unwrap();
+    row.remove("shelf_root");
+    row.insert("shelves".into(), json!({"papers": "shelf"}));
+    fs::write(&registry, rows.to_string()).unwrap();
+    fs::create_dir_all(base.join("shelf/old")).unwrap();
+    fs::write(base.join("shelf/old/yard.txt"), "The yard held ten crates.\n").unwrap();
+    fs::write(base.join("wiki/entities/yard.md"), "---\nsources:\n  - /srv/shelf/plans/yard.txt\n---\n# Yard\n").unwrap();
+    assert_eq!(new_sources(base, "99", &[]).1, ["shelf:papers/old/yard.txt", "shelf:papers/plans/dock (v2).txt"]);
+}
+
+/// The originals of a shelf called papers, with folders in it.
+fn papers(base: &Path) {
+    two_originals(base);
+    let registry = base.join("library.json");
+    let mut rows: Value = serde_json::from_str(&fs::read_to_string(&registry).unwrap()).unwrap();
+    let row = rows["libraries"]["main"].as_object_mut().unwrap();
+    row.remove("shelf_root");
+    row.insert("shelves".into(), json!({"papers": "shelf"}));
+    fs::write(&registry, rows.to_string()).unwrap();
+    for (path, text) in [("plans/2026/crane.txt", "One crane.\n"), ("old/2026/hut.txt", "One hut.\n")] {
+        fs::create_dir_all(base.join("shelf").join(path).parent().unwrap()).unwrap();
+        fs::write(base.join("shelf").join(path), text).unwrap();
+    }
+}
+
+#[test]
+fn a_page_that_names_a_folder_names_every_original_in_it() {
+    let tmp = library();
+    let base = tmp.path();
+    papers(base);
+    for name in ["`shelf:papers/plans/`", "`papers/plans`", "[plans](/srv/shelf/plans/)", "`plans/`"] {
+        assert_eq!(new_sources(base, "99", &[]).1.len(), 4);
+        fs::write(base.join("wiki/entities/plans.md"), format!("# Plans\n\nAll of {name}.\n")).unwrap();
+        assert_eq!(new_sources(base, "99", &[]).1, ["shelf:papers/old/2026/hut.txt"], "{name}");
+        fs::remove_file(base.join("wiki/entities/plans.md")).unwrap();
+    }
+}
+
+#[test]
+fn a_word_a_whole_shelf_a_shared_folder_name_and_an_address_name_no_folder() {
+    let tmp = library();
+    let base = tmp.path();
+    papers(base);
+    for name in ["`plans`", "`shelf:papers/`", "`papers/`", "`2026/`", "[site](https://example.org/plans/)"] {
+        fs::write(base.join("wiki/entities/plans.md"), format!("# Plans\n\nAll of {name}.\n")).unwrap();
+        assert_eq!(new_sources(base, "99", &[]).1.len(), 4, "{name}");
+    }
+}
+
+#[test]
+fn a_file_name_two_originals_share_names_neither() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    fs::create_dir_all(base.join("shelf/old")).unwrap();
+    fs::write(base.join("shelf/old/yard.txt"), "The yard held ten crates.\n").unwrap();
+    fs::write(base.join("wiki/entities/yard.md"), "---\nsource: yard.txt\n---\n# Yard\n").unwrap();
+    assert_eq!(new_sources(base, "99", &[]).1, ["shelf:old/yard.txt", "shelf:plans/dock (v2).txt", "shelf:plans/yard.txt"]);
+}
+
+#[test]
+fn a_long_original_split_into_passages_is_one_item() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    let (_, listed) = new_sources(base, "99", &[("LIBRARY_SHELF_PASSAGES", "yard")]);
+    assert_eq!(listed, ["shelf:plans/dock (v2).txt", "shelf:plans/yard.txt"]);
+}
+
+#[test]
+fn only_so_many_originals_are_open_at_once_and_the_open_ones_stay() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    let (_, first) = new_sources(base, "1", &[]);
+    assert_eq!(first.len(), 1, "{first:?}");
+    fs::write(base.join("shelf/plans/a-gate.txt"), "The gate is green.\n").unwrap();
+    assert_eq!(new_sources(base, "1", &[]).1, first, "a later original does not push out the open one");
+}
+
+#[test]
+fn an_original_with_nothing_to_write_is_settled_and_comes_back_only_when_it_changes() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    let sort = sorter(r#"{"hand":"judge","why":"a copy"}"#);
+    let settings = [("LIBRARY_SORT_LIMIT", "9"), ("LIBRARY_SORT_COMMAND", sort.as_str()), ("LIBRARY_WORK_COMMAND", "cat > fix.json; echo '{}'")];
+    let (row, _) = new_sources(base, "99", &settings);
+    assert_eq!(row["list"]["sort"]["hands"]["judge"], 2, "{row}");
+    assert!(!base.join("fix.json").exists(), "what is settled is not handed out: {row}");
+    assert!(new_sources(base, "99", &[]).1.is_empty(), "settled");
+    fs::write(base.join("shelf/plans/yard.txt"), "The yard holds fifty crates.\n").unwrap();
+    assert_eq!(new_sources(base, "99", &[]).1, ["shelf:plans/yard.txt"], "the original changed");
+}
+
+#[test]
+fn an_agent_is_told_how_to_write_and_may_say_there_is_nothing_to_write() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    new_sources(base, "1", &[("LIBRARY_WORK_COMMAND", "cat > fix.json; echo '{}'")]);
+    let asked: Value = serde_json::from_str(&fs::read_to_string(base.join("fix.json")).unwrap()).unwrap();
+    assert_eq!(asked["item"]["kind"], "new_source", "{asked}");
+    assert!(asked["how"].as_str().unwrap().contains("name the original in the page's `sources`"), "{asked}");
+    let send = |why: &str| {
+        let mut child = benedict(base).args(["librarian", "--work-answer"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), json!({"items": [{"id": asked["item"]["id"], "why": why}]}).to_string().as_bytes()).unwrap();
+        last_json(&child.wait_with_output().unwrap())
+    };
+    assert_eq!(send(" ")["refused"].as_array().unwrap().len(), 1, "a reason is needed");
+    assert_eq!(send("a draft of the yard plan")["settled"].as_array().unwrap().len(), 1);
+    let target = asked["item"]["target"].as_str().unwrap().to_owned();
+    assert!(!new_sources(base, "99", &[]).1.contains(&target));
+}
+
+/// A look takes the shelf's names and titles from the index: a shelf on a slow disk is not read again for them.
+#[test]
+fn a_look_does_not_read_the_shelf_again() {
+    let tmp = library();
+    let base = tmp.path();
+    two_originals(base);
+    fs::write(base.join("wiki/named.md"), "# Named\n\nSee [[Quarry notes]].\n").unwrap();
+    fs::write(base.join("shelf/plans/quarry.md"), "# Quarry notes\n\nstone\n").unwrap();
+    assert!(benedict(base).arg("index").output().unwrap().status.success());
+    fs::rename(base.join("shelf"), base.join("away")).unwrap();
+    fs::create_dir(base.join("shelf")).unwrap();
+    let out = benedict(base).args(["librarian", "--work-round", "--interval", "60"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(targets(base).iter().all(|t| t != "named.md"), "{:?}", items(base));
 }

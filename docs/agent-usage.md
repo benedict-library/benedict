@@ -157,10 +157,11 @@ of extensions without the dot; none is set by default.
 
 | Setting | What the librarian does with these originals |
 |---|---|
-| `LIBRARY_SHELF_READ` | reads their text with the readers (`pdf,hwp,hwpx,docx,xlsx,pptx,zip`), newest first, for up to `LIBRARY_SHELF_READ_SECONDS` (default 900) a cycle |
+| `LIBRARY_SHELF_READ` | reads their text with the readers (`pdf,hwp,hwpx,docx,xlsx,pptx,zip,eml`), newest first, for up to `LIBRARY_SHELF_READ_SECONDS` (default 900) a cycle |
 | `LIBRARY_SHELF_PICTURES` | keeps their name, folders, size and time, and makes their vector from the picture and that text together (`jpg,jpeg,png,webp,gif,bmp`) |
 | `LIBRARY_SHELF_NAMES` | keeps their name, folders, size and time (`mp4,mov,m4a,mp3,msg`) |
-| `LIBRARY_SHELF_PRIVATE` | a pattern: an original whose path matches is kept by name only, whatever its extension, and is neither read nor embedded as a picture |
+| `LIBRARY_SHELF_PRIVATE` | a pattern: an original whose path matches is kept by name only, whatever its extension, and is neither read nor embedded as a picture; a file inside an archive or a mail whose name matches is not read either |
+| `LIBRARY_SHELF_PRIVATE_EXCEPT` | a pattern: an original whose own file name matches is read although its path matches `LIBRARY_SHELF_PRIVATE`. What `read` and a search show of it is masked as everything else is |
 
 A picture is found by what it shows when the embedding server's model reads pictures: see
 [pictures](embedding.md#pictures). Otherwise it is found by its name and folders.
@@ -199,18 +200,21 @@ While it waits, the librarian looks at the wiki folders every `LIBRARY_WATCH_SEC
 off). A page that another tool adds, removes or renames starts a cycle then, so a page written outside Benedict is
 found within about half a minute. A tool that writes a page and needs it found at once runs `benedict librarian
 --request` in the room; the librarian starts within a second. Such a cycle updates the index and vectors only and
-its row has `"trigger":"watch"` or `"trigger":"request"`; the full cycle runs on the schedule.
+its row has `"trigger":"watch"` or `"trigger":"request"`; the full cycle runs on the schedule. A cycle the wiki starts
+reads the wiki pages only; new shelf originals are read by a requested or a scheduled cycle.
 
 The scheduled cycle also picks what goes into the filing. Agents keep finished answers with `benedict save`; only the
 librarian files them. With `LIBRARY_JUDGE_COMMAND` set, each saved answer not yet filed or judged goes to that command
 as JSON on standard input (`question`, `options` `file`/`keep`, `basis`, `reference`); the last line it prints is
 JSON with `choice` `file` or `keep`. A `file` is filed as `benedict file --id` would, and every choice is kept in
 the librarian room (`librarian/pick`), so an answer is judged once. Without the command the answers wait and the
-cycle row counts them. With `LIBRARY_AGENT_COMMAND` set, a reading-room workplace with no note during the last interval
-goes to that command (`work_id`, `question`, `notes`, `how`), which chooses who writes its finished answer with
+cycle row counts them. With `LIBRARY_AGENT_COMMAND` set, a reading-room workplace that found or decided something and
+has no note during the last interval goes to that command (`work_id`, `question`, `notes`, `how`), which chooses who writes its finished answer with
 `benedict save`; it is handed over again only after new notes (`librarian/agent`). `LIBRARY_PICK_LIMIT` (default 20)
 and `LIBRARY_AGENT_LIMIT` (default 1) cap each cycle, `LIBRARY_PICK_BASIS` replaces what the judge weighs, and a
 command gets `LIBRARY_PICK_SECONDS` (default: the interval) to answer.
+`benedict librarian --pick-round` runs only this step. Set `LIBRARY_AGENT_COMMAND` for that command alone when writing
+takes long: the librarian that keeps the index then does not wait for it.
 With `LIBRARY_PICK_COURIER=1` and no command set, the librarian asks through the courier instead: it leaves one
 request in its room per question (`judge record ID` or `write work ID`, the input JSON in its answer), a host runs
 `courier handoff` for it, and a later cycle reads the delivered answer; a failed answer leaves a new request.
@@ -236,6 +240,15 @@ standard input, or with `LIBRARY_PICK_COURIER=1` as one `fix item ID` request fo
 An agent that took a `broken_link` from the list settles it with `benedict librarian --work-answer`, which reads
 `{"items": [{"id", "why", "replace"}]}` on standard input: the librarian writes the page, keeps the answer under the
 agent's name with the lines before and after, and tells back what it refused and why.
+With `LIBRARY_SOURCE_LIMIT` above 0 code also finds each readable shelf original that no page of knowledge names
+(`new_source`), and keeps up to that many open at once. A page names an original in the `sources` of its front matter, in
+a `[[link]]`, in a written link `[text](path)` or in a code span, with or without the lines it speaks of: by its path, or
+by an ending of it, down to the file name, that no other original has. A folder written as a path names the originals in it; a whole
+shelf does not. A filed answer in `queries/` does not count. The
+item closes when a page names the original. A sorter's `code` or `judge` settles it when nothing in it has to be written,
+and an agent says the same with `--work-answer` and `{"id", "why"}`; a settled original comes back only when its text
+changes. Set the limit for libraries whose originals are meant to become pages, and leave it unset where another program
+writes them.
 `benedict librarian --work-sort` only sorts the list as it stands, without the look that reads every document.
 `benedict librarian --work-round` runs only this step, without the index, vectors and evaluation of a full cycle.
 

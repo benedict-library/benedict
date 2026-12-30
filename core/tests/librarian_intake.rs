@@ -161,6 +161,54 @@ fn a_clone_as_the_intake_folder_follows_its_repository() {
     assert!(clone.join("note.md").exists() && !clone.join("closing.md").exists());
 }
 
+/// Mail and news come all day, and the scheduled cycle comes once a day. With `LIBRARY_INTAKE_SECONDS` the command also
+/// runs between the cycles, on the clock, and no cycle is started for it.
+#[test]
+fn the_intake_also_runs_on_the_clock_between_the_cycles() {
+    let dir = tempdir().unwrap();
+    let (home, project) = (dir.path().join("library"), dir.path().join("originals"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("plan.md"), "# Plan\nThe garden plan.\n").unwrap();
+    let out = command(&home).args(["init", "--folder", project.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _room = common::Room::start(|| command(&home));
+
+    let (log, times) = (dir.path().join("rows"), dir.path().join("times"));
+    let script = dir.path().join("intake.sh");
+    fs::write(&script, format!("date +%s >> '{}'\n", times.display())).unwrap();
+    let mut librarian = command(&home)
+        .env("LIBRARY_INTAKE_CMD", format!("sh '{}'", script.display()))
+        .env("LIBRARY_INTAKE_SECONDS", "5")
+        .args(["librarian", "--iterations", "2", "--interval", "3600"])
+        .stdout(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let ran = || -> Vec<u64> {
+        fs::read_to_string(&times).unwrap_or_default().lines().map(|l| l.parse().unwrap()).collect()
+    };
+    let start = std::time::Instant::now();
+    while ran().len() < 4 && start.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let _ = librarian.kill();
+    let _ = librarian.wait();
+    let ran = ran();
+    assert!(ran.len() >= 4, "the command ran {} times", ran.len());
+    // The first run belongs to the cycle; the ones after it are on the clock.
+    assert!(ran[1..].iter().all(|t| t % 5 <= 1), "{ran:?}");
+    let rows: Vec<Value> =
+        fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let (between, cycles): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|r| r["trigger"] == "intake");
+    assert_eq!(cycles.len(), 1, "{rows:?}");
+    assert!(between.len() >= 3, "{rows:?}");
+    for row in between {
+        assert_eq!(row["steps"]["intake"]["status"], "ok", "{row}");
+        assert_eq!(row["steps"].as_object().unwrap().len(), 1, "only the intake: {row}");
+    }
+}
+
 /// A request or a wiki change starts an extra cycle. The scheduled cycle, the only one with the intake, must still come
 /// after its interval however often extra cycles run in between.
 #[test]

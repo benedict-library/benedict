@@ -439,6 +439,10 @@ fn many_changed_pages_are_written_while_they_are_read() {
     assert_eq!(indexed["changed"], pages);
     assert_eq!(indexed["documents"], pages);
     let _room = library.room();
+    // On a busy computer the room still loads this many pages when the first search comes, and says to ask again.
+    while String::from_utf8_lossy(&library.call(&["search", "second"]).stderr).contains("still loading the index") {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert!(!paths(&library.ok(&["search", "second"])).is_empty());
     assert!(paths(&library.ok(&["search", "first"])).is_empty());
 }
@@ -653,6 +657,202 @@ fn the_librarian_reads_a_pdf_on_the_shelf_and_search_finds_its_text() {
         named["hits"].as_array().unwrap().iter().any(|h| h["path"] == "shelf:private-id.pdf"),
         "a personal paper is found by its name: {named}"
     );
+}
+
+/// A room that took the changes in answers as one that loaded the index whole: written again, new and gone documents.
+#[test]
+fn a_room_that_takes_changes_in_answers_as_one_that_loaded_everything() {
+    let library = Library::fixture();
+    let page = |name: &str, text: &str| fs::write(library.path().join("wiki").join(name), text).unwrap();
+    for i in 0..40 {
+        page(&format!("bird-{i}.md"), &format!("# Bird {i}\n\nheron marsh {}\n", "reed ".repeat(i % 7 + 1)));
+    }
+    page("same.md", "# Same\n\nheron\n");
+    fs::create_dir_all(library.path().join("wiki/other")).unwrap();
+    page("other/same.md", "# Same elsewhere\n\nheron otter\n");
+    library.ok(&["index"]);
+    let asked = ["heron", "heron marsh reed", "otter", "두루미 논", "bird 3", "kingfisher", "same"];
+    let answers = || -> Vec<Value> {
+        let answer = |q: &&str| {
+            let found = library.ok(&["search", "--top", "9", q]);
+            json!({"hits": found["hits"], "catalog": found["catalog"]})
+        };
+        asked.iter().map(answer).collect()
+    };
+    let room = library.room();
+    answers();
+    page("bird-3.md", "# Kingfisher\n\nkingfisher river\n");
+    page("bird-4.md", "# 두루미\n\n두루미가 논에 있다. heron\n");
+    page("new.md", "# New\n\nheron marsh kingfisher otter\n");
+    fs::remove_file(library.path().join("wiki/other/same.md")).unwrap();
+    fs::remove_file(library.path().join("wiki/bird-9.md")).unwrap();
+    library.ok(&["index"]);
+    // The first search already finds what was written: it waits for the changes, not for a whole load.
+    assert!(paths(&library.ok(&["search", "kingfisher"])).contains(&"new.md".to_owned()));
+    page("bird-9.md", "# Back\n\nheron back again\n");
+    page("new.md", "# New\n\nheron only\n");
+    library.ok(&["index"]);
+    let taken = answers();
+    drop(room);
+    let _room = library.room();
+    let whole = answers();
+    for ((q, taken), whole) in asked.iter().zip(&taken).zip(&whole) {
+        assert_eq!(taken, whole, "{q}");
+    }
+}
+
+/// What the readers could not read is counted by reason in the cycle's row, and the lock file an office program leaves
+/// beside an open document (`~$name`) is not an original.
+#[test]
+fn the_cycle_says_how_many_originals_were_not_read_and_why_and_leaves_office_lock_files_out() {
+    let library = Library::fixture();
+    let reader = library.path().join("reader.sh");
+    fs::write(
+        &reader,
+        "#!/bin/sh\ncase \"$(cat \"$1\")\" in *bomb*) echo '{\"code\":\"ZIP_BOMB\",\"error\":\"too large\"}' >&2; exit 2;; *locked*) echo '{\"code\":\"ENCRYPTED\",\"error\":\"password\"}' >&2; exit 2;; esac\nprintf 'read' > \"$3\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reader, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (name, body) in [("one.docx", "bomb"), ("two.docx", "bomb"), ("three.docx", "locked"), ("four.docx", "fine"), ("~$four.docx", "bomb")] {
+        fs::write(library.path().join("shelf").join(name), [body.as_bytes(), b"\0"].concat()).unwrap();
+    }
+    let cycle = || {
+        let out = library
+            .cmd()
+            .args(["librarian", "--iterations", "1", "--interval", "1"])
+            .env("BENEDICT_READER", &reader)
+            .env("LIBRARY_SHELF_READ", "docx")
+            .output()
+            .unwrap();
+        let row: Value = serde_json::from_slice(out.stdout.split(|b| *b == b'\n').find(|l: &&[u8]| !l.is_empty()).expect("a cycle row")).unwrap();
+        row["steps"]["shelf_text"].clone()
+    };
+    let step = cycle();
+    assert_eq!((&step["originals"], &step["read"], &step["failed"]), (&json!(4), &json!(1), &json!(3)), "{step}");
+    assert_eq!(step["unread"], json!({"ZIP_BOMB": 2, "ENCRYPTED": 1}), "{step}");
+    // They are not tried again at once, and the next cycle still says so.
+    let step = cycle();
+    assert_eq!((&step["failed"], &step["unread"]), (&json!(0), &json!({"ZIP_BOMB": 2, "ENCRYPTED": 1})), "{step}");
+}
+
+/// The pattern of what is kept by name only is a setting: when it changes, the originals already taken follow it in the
+/// next cycle, although no file changed.
+#[test]
+fn originals_follow_the_private_pattern_when_it_changes() {
+    let library = Library::fixture();
+    let reader = library.path().join("reader.sh");
+    fs::write(&reader, "#!/bin/sh\nprintf 'the text of an original' > \"$3\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reader, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::create_dir_all(library.path().join("shelf/proofs")).unwrap();
+    for name in ["contract-a.pdf", "proofs/contract-b.pdf", "proofs/bankbook.pdf"] {
+        fs::write(library.path().join("shelf").join(name), b"%PDF-1.7\0binary").unwrap();
+    }
+    let cycle = |pattern: &str, except: &str| {
+        let out = library
+            .cmd()
+            .args(["librarian", "--iterations", "1", "--interval", "1"])
+            .env("BENEDICT_READER", &reader)
+            .env("LIBRARY_SHELF_READ", "pdf")
+            .env("LIBRARY_SHELF_PRIVATE", pattern)
+            .env("LIBRARY_SHELF_PRIVATE_EXCEPT", except)
+            .output()
+            .unwrap();
+        let row: Value = serde_json::from_slice(out.stdout.split(|b| *b == b'\n').find(|l: &&[u8]| !l.is_empty()).expect("a cycle row")).unwrap();
+        let step = &row["steps"]["shelf_text"];
+        (step["read"].as_u64().unwrap_or(99), step["private"].as_u64().unwrap_or(99))
+    };
+    assert_eq!(cycle("contract|proofs", ""), (0, 3));
+    assert_eq!(cycle("contract|proofs", ""), (0, 0), "nothing is taken again while the pattern stays");
+    assert_eq!(cycle("proofs", ""), (1, 0), "an original the pattern no longer covers is read");
+    // The exception is about the file's own name: a folder that is private keeps its other papers so.
+    assert_eq!(cycle("proofs", "contract"), (1, 0), "a named exception is read in a private folder");
+    assert_eq!(cycle("contract|proofs", ""), (0, 2), "an original the pattern covers again is kept by name only");
+    let db = rusqlite::Connection::open(library.path().join("library.sqlite3")).unwrap();
+    let left: i64 = db.query_row("SELECT count(*) FROM benedict_shelf_text WHERE text<>''", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0, "and its text is gone");
+}
+
+/// An original just written is found without a walk over the shelf, under the path the librarian's cycle gives it.
+#[test]
+fn one_original_is_indexed_alone_and_the_next_cycle_does_not_list_it_twice() {
+    let library = Library::fixture();
+    let reader = library.path().join("reader.sh");
+    fs::write(&reader, "#!/bin/sh\nprintf 'The harvest ledger, pages %s' \"$2\" > \"$3\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reader, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let settings = |command: &mut std::process::Command| {
+        command.env("BENEDICT_READER", &reader).env("LIBRARY_SHELF_READ", "pdf").env("LIBRARY_SHELF_PRIVATE", "private-");
+    };
+    let one = |path: &str| {
+        let mut command = library.cmd();
+        settings(&mut command);
+        command.args(["index", "--original", path]).output().unwrap()
+    };
+    library.ok(&["index"]);
+    let _room = library.room();
+    fs::write(library.path().join("shelf/other.pdf"), b"%PDF-1.7\0binary").unwrap();
+    fs::write(library.path().join("shelf/private-id.pdf"), b"%PDF-1.7\0binary").unwrap();
+    fs::write(library.path().join("shelf/report.pdf"), b"%PDF-1.7\0binary").unwrap();
+
+    let out = one("shelf:report.pdf");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(row["path"], "shelf:report.pdf", "{row}");
+    assert_eq!(row["changed"], true, "{row}");
+    let listed = |found: &Value, path: &str| found["hits"].as_array().unwrap().iter().filter(|h| h["path"] == path).count();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while listed(&library.ok(&["search", "harvest ledger"]), "shelf:report.pdf") == 0 {
+        assert!(Instant::now() < deadline, "the room does not find the original");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(listed(&library.ok(&["search", "harvest ledger"]), "shelf:other.pdf"), 0, "only the named original is read");
+
+    // The same original again changes nothing; a personal paper is kept by its name; what is not there is refused.
+    let row: Value = serde_json::from_slice(&one("report.pdf").stdout).unwrap();
+    assert_eq!(row["changed"], false, "{row}");
+    let row: Value = serde_json::from_slice(&one("shelf:private-id.pdf").stdout).unwrap();
+    assert_eq!(row["status"], "private", "{row}");
+    for wrong in ["shelf:gone.pdf", "shelf:../report.pdf", "shelf:note.exe"] {
+        assert!(!one(wrong).status.success(), "{wrong}");
+    }
+
+    // One taken off the shelf is taken out of the index at once; another whose shelf does not open stays.
+    fs::write(library.path().join("shelf/old.pdf"), b"%PDF-1.7\0binary").unwrap();
+    assert!(one("shelf:old.pdf").status.success());
+    assert_eq!(listed(&library.ok(&["search", "harvest ledger"]), "shelf:old.pdf"), 1);
+    fs::remove_file(library.path().join("shelf/old.pdf")).unwrap();
+    let row: Value = serde_json::from_slice(&one("shelf:old.pdf").stdout).unwrap();
+    assert_eq!((&row["status"], &row["changed"]), (&json!("gone"), &json!(true)), "{row}");
+    assert_eq!(listed(&library.ok(&["search", "harvest ledger"]), "shelf:old.pdf"), 0);
+    assert!(!one("shelf:old.pdf").status.success(), "it is not there any more");
+    fs::rename(library.path().join("shelf"), library.path().join("away")).unwrap();
+    assert!(!one("shelf:report.pdf").status.success());
+    fs::create_dir(library.path().join("shelf")).unwrap();
+    assert!(!one("shelf:report.pdf").status.success(), "an empty shelf is a disk that is not there");
+    fs::remove_dir(library.path().join("shelf")).unwrap();
+    fs::rename(library.path().join("away"), library.path().join("shelf")).unwrap();
+    assert_eq!(listed(&library.ok(&["search", "harvest ledger"]), "shelf:report.pdf"), 1);
+
+    // The cycle finds it read already and lists it once.
+    let mut command = library.cmd();
+    settings(&mut command);
+    let out = command.args(["librarian", "--iterations", "1", "--interval", "1"]).output().unwrap();
+    let row: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(row["steps"]["shelf_text"]["read"], 1, "only the other original is new: {row}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while listed(&library.ok(&["search", "harvest ledger"]), "shelf:other.pdf") == 0 {
+        assert!(Instant::now() < deadline, "the room does not find the other original");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(listed(&library.ok(&["search", "harvest ledger"]), "shelf:report.pdf"), 1);
 }
 
 /// A librarian that would otherwise wait ten minutes for its second cycle, stopped when the test ends.

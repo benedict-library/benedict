@@ -469,6 +469,41 @@ pub fn read(shelf: &Shelf, name: &str) -> Result<(String, String)> {
     }
 }
 
+/// Whether an original is no longer on the shelf: a folder on its way opens and does not list the next name. A shelf that
+/// cannot be opened, or is empty as a disk that is not mounted is, says nothing about its originals.
+pub fn gone(shelf: &Shelf, name: &str) -> bool {
+    let Ok((root, name)) = shelf.find(name) else { return false };
+    let Ok(mut dir) = directory(root) else { return false };
+    let parts: Vec<&str> = name.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        let Ok(listed) = entries(&dir) else { return false };
+        let wanted = compose_hangul(part);
+        let Some((stored, _)) = listed.iter().find(|(n, _)| compose_hangul(n) == wanted) else {
+            return i > 0 || listed.iter().any(|(n, _)| !n.starts_with('.'));
+        };
+        if i + 1 < parts.len() {
+            match subdir(&dir, stored.as_ref()) {
+                Ok(next) => dir = next,
+                Err(_) => return false,
+            }
+        }
+    }
+    false
+}
+
+/// The size in bytes and modified time in seconds of one original, as `each_file` gives them.
+pub fn size_and_time(shelf: &Shelf, name: &str) -> Result<(u64, i64)> {
+    let (root, name) = shelf.find(name)?;
+    let found = locate(root, name)?.metadata().map_err(|_| "shelf original unavailable")?;
+    let time = found.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    Ok((found.len(), time.map_or(0, |d| d.as_secs() as i64)))
+}
+
+/// A mail as it arrived. Its bytes are text, but the words of it are encoded, so the reader opens it.
+pub(crate) fn is_mail(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".eml")
+}
+
 pub fn open_original(shelf: &Shelf, name: &str) -> Result<Original> {
     let (root, name) = shelf.find(name)?;
     let mut bytes = Vec::new();
@@ -477,7 +512,7 @@ pub fn open_original(shelf: &Shelf, name: &str) -> Result<Original> {
         .map_err(|_| "shelf original unavailable")?;
     let hash = format!("{:x}", Sha256::digest(&bytes));
     match String::from_utf8(bytes) {
-        Ok(text) if !text.contains('\0') => Ok(Original::Text(text, hash)),
+        Ok(text) if !text.contains('\0') && !is_mail(name) => Ok(Original::Text(text, hash)),
         Ok(text) => Ok(Original::Binary(text.into_bytes(), hash)),
         Err(e) => Ok(Original::Binary(e.into_bytes(), hash)),
     }
@@ -493,6 +528,12 @@ pub fn each(shelf: &Shelf, visit: &mut dyn FnMut(String, String) -> Result<()>) 
     Ok(())
 }
 
+/// Names a walk leaves out: hidden ones, and the lock file an office program keeps beside a document someone has open
+/// (`~$name`), which holds that person's name and no text.
+fn passed_over(name: &str) -> bool {
+    name.starts_with('.') || name.starts_with("~$")
+}
+
 fn walk(
     dir: &sys::Handle,
     prefix: &str,
@@ -501,7 +542,7 @@ fn walk(
 ) -> Result<()> {
     for (name, known) in entries(dir)? {
         let name = name.as_str();
-        if name.starts_with('.') {
+        if passed_over(name) {
             continue;
         }
         let rel = format!("{prefix}{}", compose_hangul(name));
@@ -566,7 +607,7 @@ fn walk_files(
 ) -> Result<()> {
     for (name, _) in entries(dir)? {
         let name = name.as_str();
-        if name.starts_with('.') {
+        if passed_over(name) {
             continue;
         }
         let rel = format!("{prefix}{}", compose_hangul(name));
@@ -615,6 +656,17 @@ mod tests {
 
     fn folder(root: &Path) -> Shelf {
         Shelf::Folder(root.to_path_buf())
+    }
+
+    #[test]
+    fn a_mail_goes_to_the_reader_although_its_bytes_are_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["mail.eml", "MAIL.EML", "note.txt"] {
+            std::fs::write(tmp.path().join(name), "Subject: =?UTF-8?B?7ZWc6riA?=\n\nhello").unwrap();
+        }
+        let is_text = |name| matches!(open_original(&folder(tmp.path()), name).unwrap(), Original::Text(..));
+        assert!(!is_text("mail.eml") && !is_text("MAIL.EML"));
+        assert!(is_text("note.txt"));
     }
 
     #[test]

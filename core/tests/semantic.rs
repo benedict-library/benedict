@@ -199,6 +199,38 @@ fn a_room_on_ones_own_computer_embeds_the_passages_of_a_long_document_and_not_th
     assert!(!embedded.iter().any(|p| p == "shelf:log.md"), "its passages hold all of it: {embedded:?}");
 }
 
+/// The installers start a librarian beside the room, and both read the same settings.
+#[test]
+fn the_librarian_beside_a_room_keeps_the_same_vectors_as_the_room() {
+    let url = embedder();
+    let library = Library::new();
+    let shelf = library.path().join("project");
+    fs::create_dir_all(&shelf).unwrap();
+    let filler = (0..60).map(|i| format!("Parcel {i} leaves on time.\n")).collect::<String>();
+    fs::write(shelf.join("log.md"), format!("# Log\n{filler}\n## Field\n\nBlack and white stripes were seen.\n")).unwrap();
+    fs::write(
+        library.path().join("library.json"),
+        json!({"version":1,"libraries":{"main":{"wiki_root":"wiki","central":true,"shelf_root":"project","shelf_passages":true}}}).to_string(),
+    )
+    .unwrap();
+    let whole = |care: &str| {
+        let out = library
+            .cmd(Some(&url), "fake-1")
+            .args(["librarian", "--iterations", "1", "--interval", "1"])
+            .env("LIBRARY_CARE", care)
+            .output()
+            .unwrap();
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(row["steps"]["vectors"]["status"], "ok", "{row}");
+        let db = rusqlite::Connection::open(library.path().join("library.sqlite3")).unwrap();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(count("SELECT count(*) FROM benedict_vectors WHERE path LIKE 'shelf:log.md#L%'") > 0, "its passages have vectors");
+        count("SELECT count(*) FROM benedict_vectors WHERE path='shelf:log.md'") > 0
+    };
+    assert!(!whole("1"), "the room removes this vector, so the librarian does not make it again");
+    assert!(whole("0"), "a library that does not keep itself embeds the original as a whole too");
+}
+
 #[test]
 fn vectors_find_a_page_that_shares_no_word_with_the_question() {
     let url = embedder();
@@ -387,6 +419,41 @@ fn a_room_on_ones_own_computer_embeds_for_its_minute_and_leaves_the_rest_to_a_la
     }
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(embedded(&library), 1, "the other documents wait for the next cycle");
+}
+
+/// Whether a document has its vector.
+fn has_vector(library: &Library, path: &str) -> bool {
+    let db = rusqlite::Connection::open(library.path().join("library.sqlite3")).unwrap();
+    db.query_row("SELECT count(*) FROM benedict_vectors WHERE path=?1", [path], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+}
+
+#[test]
+fn what_was_written_last_is_embedded_first_and_a_long_page_of_the_same_day_after_the_short_ones() {
+    let url = embedder();
+    let library = Library::new();
+    let wiki = library.path().join("wiki");
+    // The three pages wait since last month; two are written today, and the long one would take a whole cycle.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+    for page in ["stripes.md", "refunds.md", "shipping.md"] {
+        fs::File::options().write(true).open(wiki.join(page)).unwrap().set_modified(old).unwrap();
+    }
+    fs::write(wiki.join("a-long-list.md"), format!("# List\n\n{}", "One more line of the list.\n".repeat(400))).unwrap();
+    fs::write(wiki.join("written-today.md"), "# Written today\n\nA short page.\n").unwrap();
+    // No time to embed: a cycle embeds one document, and the next comes after the rest.
+    let _room = caring_room(&library, &url, "0", "600");
+    let began = std::time::Instant::now();
+    while embedded(&library) == 0 {
+        assert!(began.elapsed().as_secs() < 20, "the first cycle embeds a document");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(has_vector(&library, "written-today.md"), "the page written today is found by meaning after one cycle");
+    drop(_room);
+    let _room = caring_room(&library, &url, "0", "600");
+    while embedded(&library) < 2 {
+        assert!(began.elapsed().as_secs() < 40, "the second cycle embeds a document");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(has_vector(&library, "a-long-list.md"), "then the long page of today, before the pages that wait since last month");
 }
 
 #[test]

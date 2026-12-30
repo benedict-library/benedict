@@ -32,7 +32,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -43,11 +43,12 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_REQUEST: u64 = 16 * 1024;
 const MAX_ARGS: usize = 8;
 const MAX_RUNNING: usize = 8;
+/// How many callers the gate holds at once, those that wait included.
+const MAX_OPEN: usize = 64;
 /// Set on every command the gate runs for a caller.
 pub(crate) const THROUGH_GATE: &str = "LIBRARY_THROUGH_GATE";
 /// Set beside it for a being the verifier proved: its search shows this library's hits and nothing else.
 pub(crate) const HITS_ONLY: &str = "LIBRARY_GATE_HITS_ONLY";
-const TIME_LIMIT: Duration = Duration::from_secs(120);
 /// The verifier's own commands at every gate; the operator names more (LIBRARY_GATE_VERIFY_COMMANDS).
 const VERIFIER_COMMANDS: [&str; 4] = ["challenge", "memory", "alarm", "who"];
 
@@ -694,14 +695,19 @@ pub(crate) fn own_key(name: &str) -> Result<Ed25519KeyPair> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
             let made = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map_err(|_| "cannot make a key")?;
-            crate::files::atomic(&path, made.as_ref(), true)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("cannot keep {} private: {e}", path.display()))?;
+            match crate::files::atomic(&path, made.as_ref(), true) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                            .map_err(|e| format!("cannot keep {} private: {e}", path.display()))?;
+                    }
+                    made.as_ref().to_vec()
+                }
+                // A first search asks several gates at once, and each makes the key: the one kept first is the agent's.
+                Err(e) => std::fs::read(&path).map_err(|_| e)?,
             }
-            made.as_ref().to_vec()
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
@@ -767,18 +773,10 @@ fn run_program(program: &std::path::Path, args: &[String], caller: &str, input: 
     }
     let reader = collect(child.stdout.take());
     let errors = collect(child.stderr.take());
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > TIME_LIMIT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return json!({"error": "the command took too long"});
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return json!({"error": "gate lost the command"}),
-        }
+    // A command is waited for until it ends. How long commands took before says nothing on a computer that is busy now:
+    // a limit made of it stopped the searches that came together, and their library was missing from the result.
+    if child.wait().is_err() {
+        return json!({"error": "gate lost the command"});
     }
     let text = reader.and_then(|r| r.join().ok()).unwrap_or_default();
     let errors = errors.and_then(|r| r.join().ok()).unwrap_or_default();
@@ -794,6 +792,32 @@ fn run_program(program: &std::path::Path, args: &[String], caller: &str, input: 
         .unwrap_or_else(|| json!({"error": "the command gave no result"}))
 }
 
+/// The places of the commands that may run at once. A caller that finds none free waits for one, as long as those before
+/// it take: refused at once, the ninth of the searches that came together left its library out of the result.
+struct Turns {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+static TURNS: Turns = Turns { free: Mutex::new(MAX_RUNNING), freed: Condvar::new() };
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn take(&self) -> Turn<'_> {
+        let free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut free = self.freed.wait_while(free, |free| *free == 0).unwrap_or_else(PoisonError::into_inner);
+        *free -= 1;
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 fn handle(mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut line = String::new();
@@ -805,6 +829,13 @@ fn handle(mut stream: TcpStream) {
         Ok(v) => v,
         Err(_) => return answer(&mut stream, &json!({"error": "send one JSON line"})),
     };
+    // A challenge for a caller that proves itself with its own key: good once, for a minute.
+    if request["cmd"] == "nonce" {
+        let reply = new_nonce().map_or_else(|e| json!({ "error": e }), |n| json!({ "nonce": n }));
+        return answer(&mut stream, &reply);
+    }
+    // What follows starts programs, so only a few go at a time.
+    let _turn = TURNS.take();
     // A being's own steps (a challenge, its memory head, an alarm, who signed a request) and the commands the operator
     // names are the verifier's to answer.
     if request["cmd"].as_str().is_some_and(for_verifier) {
@@ -812,11 +843,6 @@ fn handle(mut stream: TcpStream) {
             Ok(v) => v.get("reply").cloned().unwrap_or_else(|| json!({ "error": v["error"].as_str().unwrap_or("the verifier gave no reply") })),
             Err(e) => json!({ "error": e }),
         };
-        return answer(&mut stream, &reply);
-    }
-    // A challenge for a caller that proves itself with its own key: good once, for a minute.
-    if request["cmd"] == "nonce" {
-        let reply = new_nonce().map_or_else(|e| json!({ "error": e }), |n| json!({ "nonce": n }));
         return answer(&mut stream, &reply);
     }
     let near = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
@@ -899,10 +925,10 @@ fn listen(address: &str) -> Result<()> {
     // The address it holds: with port 0 the system picks a free one, and this line names it.
     let bound = listener.local_addr().map_or_else(|_| address.to_string(), |a| a.to_string());
     eprintln!("gate ready on {bound}: search, read and the commands a pass or a proven being is allowed");
-    let running = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
-        if running.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {
-            running.fetch_sub(1, Ordering::SeqCst);
+        if open.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
+            open.fetch_sub(1, Ordering::SeqCst);
             let mut stream = stream;
             answer(
                 &mut stream,
@@ -910,10 +936,10 @@ fn listen(address: &str) -> Result<()> {
             );
             continue;
         }
-        let running = Arc::clone(&running);
+        let open = Arc::clone(&open);
         std::thread::spawn(move || {
             handle(stream);
-            running.fetch_sub(1, Ordering::SeqCst);
+            open.fetch_sub(1, Ordering::SeqCst);
         });
     }
     Ok(())
@@ -922,6 +948,20 @@ fn listen(address: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caller_waits_until_a_place_is_free() {
+        let turns = Turns { free: Mutex::new(1), freed: Condvar::new() };
+        let first = turns.take();
+        std::thread::scope(|s| {
+            let second = s.spawn(|| drop(turns.take()));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!second.is_finished(), "the only place was taken");
+            drop(first);
+            second.join().unwrap();
+        });
+        assert_eq!(*turns.free.lock().unwrap(), 1);
+    }
 
     fn ok(v: Value) -> Vec<String> {
         allowed(&v).unwrap()

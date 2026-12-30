@@ -1,6 +1,6 @@
 //! courier — run one shell command for an agent, with a stated reason.
 //!
-//!   courier --why "<reason>" [--timeout <seconds>] -- '<shell command>'
+//!   courier --why "<reason>" -- '<shell command>'
 //!
 //! - The full output (stdout and stderr together) goes to a private file; the agent sees all of it when it is
 //!   short, otherwise the first and last lines and a note that names the file and the hidden line range.
@@ -27,9 +27,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const HEAD: usize = 20;
 const TAIL: usize = 40;
 const LINE_MAX: usize = 400;
-const DEFAULT_TIMEOUT: u64 = 300;
-/// No limit: a year, so the wait never ends first.
-const NO_LIMIT: u64 = 365 * 86_400;
 
 mod file;
 mod handoff;
@@ -40,7 +37,8 @@ mod secrets;
 #[derive(Debug, PartialEq, Default)]
 pub struct Args {
     pub why: String,
-    pub timeout: u64,
+    /// A `--timeout` was given. It limits nothing: the courier waits until the command ends.
+    pub timeout: bool,
     pub cmd: String,
     pub write: Option<String>,
     pub edit: Option<String>,
@@ -50,7 +48,7 @@ pub struct Args {
 }
 
 pub fn parse(args: &[String]) -> Args {
-    let (mut why, mut timeout, mut i) = (String::new(), None, 0);
+    let (mut why, mut timeout, mut i) = (String::new(), false, 0);
     let (mut write, mut edit, mut replace, mut show) = (None, None, false, None);
     while i < args.len() {
         match args[i].as_str() {
@@ -59,7 +57,7 @@ pub fn parse(args: &[String]) -> Args {
                 i += 2;
             }
             "--timeout" => {
-                timeout = args.get(i + 1).and_then(|s| s.parse().ok());
+                timeout = true;
                 i += 2;
             }
             "--write" => {
@@ -89,28 +87,7 @@ pub fn parse(args: &[String]) -> Args {
     // spaces or quotes reaches the program as it was given (joined bare, they were split again by the shell).
     let rest = &args[i.min(args.len())..];
     let cmd = if rest.len() > 1 { rest.iter().map(|w| sq(w)).collect::<Vec<_>>().join(" ") } else { rest.join(" ") };
-    let timeout = timeout.unwrap_or_else(|| if runs_capped(&cmd) { NO_LIMIT } else { default_timeout() });
     Args { why: why.trim().to_string(), timeout, cmd, write, edit, replace, show }
-}
-
-/// Whether the command is run by `capped`, a wrapper that sets a time limit of its own from an expected time: the
-/// courier then adds no fixed limit, which would stop long work before the wrapper does.
-fn runs_capped(cmd: &str) -> bool {
-    let first = cmd.trim_start().trim_start_matches('\'').split_whitespace().next().unwrap_or("");
-    let first = first.trim_end_matches('\'');
-    first == "capped" || first.ends_with("/capped")
-}
-
-/// The limit when `--timeout` is not given: the limit of the `capped` that runs courier (`CAPPED_LIMIT_SECONDS`,
-/// 0 for none), else `COURIER_TIMEOUT`, else 300 seconds. A courier under capped stopped long work at its own
-/// 300 seconds although capped expected more.
-fn default_timeout() -> u64 {
-    let env = |name: &str| std::env::var(name).ok().and_then(|s| s.trim().parse::<u64>().ok());
-    match env("CAPPED_LIMIT_SECONDS") {
-        Some(0) => NO_LIMIT,
-        Some(s) => s,
-        None => env("COURIER_TIMEOUT").unwrap_or(DEFAULT_TIMEOUT),
-    }
 }
 
 /// `--write` / `--edit`: content or blocks from stdin; one short line back.
@@ -192,7 +169,6 @@ fn hand_over(why: &str, cmd: &str, code: i32, file: &str, shown: &str) -> (Strin
         Ok(c) => c,
         Err(e) => return not_kept(&format!("{}: {e}", words[0])),
     };
-    let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
@@ -200,10 +176,8 @@ fn hand_over(why: &str, cmd: &str, code: i32, file: &str, shown: &str) -> (Strin
     let out = match rx.recv_timeout(Duration::from_secs(HAND_OVER_SECONDS)) {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return not_kept(&e.to_string()),
-        Err(_) => {
-            stop_tree(pid);
-            return not_kept(&format!("no answer in {HAND_OVER_SECONDS}s"));
-        }
+        // A library that is slow today still gets the work: the hand-over goes on by itself, the agent goes on too.
+        Err(_) => return (" · work handed over, no number yet".into(), serde_json::json!({ "handed_over": true })),
     };
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if !out.status.success() {
@@ -465,7 +439,7 @@ fn main() {
         }
     }
     if argv.is_empty() || matches!(argv.first().map(String::as_str), Some("-h" | "--help")) {
-        println!("courier --why \"<reason>\" [--timeout <seconds>] [--show <chars>|all] -- '<shell command>'\ncourier handoff ENTRY LIBRARY REQUEST_ID NEW_RECEIPT -- '<host command>'\ncourier deliver ENTRY RECEIPT");
+        println!("courier --why \"<reason>\" [--show <chars>|all] -- '<shell command>'\ncourier handoff ENTRY LIBRARY REQUEST_ID NEW_RECEIPT -- '<host command>'\ncourier deliver ENTRY RECEIPT");
         return;
     }
     let mut a = parse(&argv);
@@ -546,27 +520,9 @@ fn main() {
             let _ = read_tx.send(());
         });
     }
-    // wake as soon as the child ends; past the limit, kill the whole process group
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait().map(|st| st.code().unwrap_or(1)).unwrap_or(1));
-    });
-    // Only a stop at the limit is reported as one: a command that itself ends with 124 is not.
-    let (code, stopped) = match rx.recv_timeout(Duration::from_secs(a.timeout)) {
-        Ok(c) => (c, false),
-        Err(_) => {
-            stop_tree(pid);
-            (124, true)
-        }
-    };
-    // After a stop, a process that escaped the stop may still hold the output pipe: keep what came within a few
-    // seconds instead of waiting for it.
-    if stopped {
-        let _ = read_rx.recv_timeout(Duration::from_secs(5));
-    } else {
-        let _ = read_rx.recv();
-    }
+    // No limit here: how long a command may take is for the one who runs it to say.
+    let code = child.wait().map(|st| st.code().unwrap_or(1)).unwrap_or(1);
+    let _ = read_rx.recv();
     let out = String::from_utf8_lossy(&collected.lock().unwrap()).into_owned();
     let ms = t0.elapsed().as_millis() as u64;
     let kept = secrets::mask(&out);
@@ -586,12 +542,7 @@ fn main() {
     if !show.is_empty() && !show.ends_with('\n') {
         println!();
     }
-    let given = argv.iter().any(|v| v == "--timeout") || std::env::var_os("CAPPED_LIMIT_SECONDS").is_some();
-    let timeout_note = match (stopped, given) {
-        (true, false) => format!(" · stopped at {}s, no --timeout given (give --timeout SECONDS)", a.timeout),
-        (true, true) => format!(" · stopped at {}s limit", a.timeout),
-        _ => String::new(),
-    };
+    let timeout_note = if a.timeout { " · --timeout limits nothing any more" } else { "" };
     let sandbox_note = if sandbox.is_some() { "sandbox on" } else { "sandbox not set" };
     println!("[courier] exit {code} · {:.1}s · shown {n_show} of {n_out} chars · {sandbox_note}{timeout_note}{work_note}", ms as f64 / 1000.0);
     exit(code)
@@ -606,22 +557,9 @@ mod tests {
     }
 
     #[test]
-    fn under_capped_no_own_limit() {
-        // `capped` sets the limit, so a courier that runs it adds none of its own.
-        let a = parse(&v(&["--why", "w", "capped", "--expect", "420", "bash", "-c", "sleep 1"]));
-        assert_eq!(a.timeout, NO_LIMIT);
-        let b = parse(&v(&["--why", "w", "--", "capped --expect 60 ssh host true"]));
-        assert_eq!(b.timeout, NO_LIMIT);
-        let c = parse(&v(&["--why", "w", "/home/x/.local/bin/capped", "--expect", "5", "true"]));
-        assert_eq!(c.timeout, NO_LIMIT);
-        let d = parse(&v(&["--why", "w", "--timeout", "9", "capped", "--expect", "5", "true"]));
-        assert_eq!(d.timeout, 9);
-    }
-
-    #[test]
     fn parse_reason_timeout_command() {
         let a = parse(&v(&["--why", " build ", "--timeout", "9", "--", "cargo build"]));
-        assert_eq!(a, Args { why: "build".into(), timeout: 9, cmd: "cargo build".into(), ..Default::default() });
+        assert_eq!(a, Args { why: "build".into(), timeout: true, cmd: "cargo build".into(), ..Default::default() });
         // Several words after --: each is quoted, so a word with spaces stays one argument.
         let w = parse(&v(&["--why", "w", "--timeout", "9", "--", "echo", "a b", "it's"]));
         assert_eq!(w.cmd, "'echo' 'a b' 'it'\\''s'");

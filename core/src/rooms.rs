@@ -10,7 +10,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -25,7 +25,6 @@ const FALLBACK_BUDGET: usize = 256 * 1024 * 1024;
 const EXCERPT_BYTES: usize = 4096;
 const REQUEST_LIMIT: u64 = 32 * 1024 * 1024;
 pub(crate) const NOT_RUNNING: &str = "room service not running";
-const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn socket_path() -> Option<PathBuf> {
     env::var_os("LIBRARY_ROOM_SOCKET").map(PathBuf::from)
 }
@@ -123,7 +122,7 @@ mod ipc {
 /// folder's access list.
 #[cfg(windows)]
 mod ipc {
-    use super::{Result, TIMEOUT, err};
+    use super::{Result, err};
     use sha2::{Digest, Sha256};
     use std::{
         fs,
@@ -197,7 +196,7 @@ mod ipc {
     /// checks the client. The token itself never crosses the connection.
     pub fn connect(path: &Path) -> io::Result<Stream> {
         let (addr, token) = address(path)?;
-        let mut stream = Stream::connect_timeout(&addr, TIMEOUT)?;
+        let mut stream = Stream::connect(addr)?;
         stream.set_read_timeout(Some(HANDSHAKE))?;
         let mine = random();
         stream.write_all(format!("{mine}\n").as_bytes())?;
@@ -212,6 +211,7 @@ mod ipc {
             ));
         }
         stream.write_all(format!("{}\n", proof(&token, "client", theirs)).as_bytes())?;
+        stream.set_read_timeout(None)?;
         Ok(stream)
     }
 
@@ -241,11 +241,11 @@ mod ipc {
         if !same(&line(stream).map_err(err)?, &proof(token, "client", &mine)) {
             return Err("room token mismatch".into());
         }
-        stream.set_read_timeout(Some(TIMEOUT)).map_err(err)
+        stream.set_read_timeout(None).map_err(err)
     }
 }
 
-fn packet(stream: &ipc::Stream, limit: u64) -> Result<Value> {
+fn packet(stream: impl std::io::Read, limit: u64) -> Result<Value> {
     let mut data = Vec::new();
     BufReader::new(stream)
         .take(limit + 1)
@@ -265,13 +265,21 @@ fn write_packet(stream: &mut ipc::Stream, v: &Value) -> Result<()> {
     stream.write_all(b"\n").map_err(err)
 }
 
+/// One request to the room and its answer. What is to be kept (a record, a task, a variable) is waited for until the room
+/// answers or closes the connection. A search keeps nothing and can be asked again: it is waited for while the room
+/// answers a ping, so a room that hangs does not hold the caller for good.
 pub(crate) fn request(path: &Path, message: Value) -> Result<Value> {
     let mut stream = ipc::connect(path)
         .map_err(|e| format!("{NOT_RUNNING}: connect {}: {e}", path.display()))?;
-    stream.set_read_timeout(Some(TIMEOUT)).map_err(err)?;
-    stream.set_write_timeout(Some(TIMEOUT)).map_err(err)?;
     write_packet(&mut stream, &message)?;
-    let mut response = packet(&stream, REQUEST_LIMIT * 2)?;
+    let mut response = if matches!(message["op"].as_str(), Some("search" | "embed")) {
+        stream.set_read_timeout(Some(crate::alive::BEAT)).map_err(err)?;
+        let ping = json!({"op":"ping","project":message["project"]});
+        packet(crate::alive::Patient::new(&stream, || answers(path, &ping)), REQUEST_LIMIT * 2)
+            .map_err(|e| if e.contains(crate::alive::GONE) { format!("the room {e}") } else { e })?
+    } else {
+        packet(&stream, REQUEST_LIMIT * 2)?
+    };
     if let Some(reason) = response["error"].as_str() {
         return Err(reason.to_string());
     }
@@ -279,6 +287,17 @@ pub(crate) fn request(path: &Path, message: Value) -> Result<Value> {
         .get_mut("result")
         .map(Value::take)
         .ok_or_else(|| "invalid room response".into())
+}
+
+/// Whether the room answers a ping with anything: one that still loads an index is there too.
+fn answers(path: &Path, ping: &Value) -> bool {
+    let heard = || -> Result<Value> {
+        let mut stream = ipc::connect(path).map_err(err)?;
+        stream.set_read_timeout(Some(crate::alive::BEAT)).map_err(err)?;
+        write_packet(&mut stream, ping)?;
+        packet(&stream, REQUEST_LIMIT)
+    };
+    heard().is_ok()
 }
 
 /// The folder that holds library.json also holds the shelf transcripts and golden files.
@@ -343,7 +362,7 @@ struct LiveMemory {
     bytes: usize,
     budget: usize,
     files: HashMap<String, DayFile>,
-    search: crate::search_room::SearchRoom,
+    search: Arc<crate::search_room::SearchRoom>,
 }
 
 impl LiveMemory {
@@ -562,30 +581,6 @@ impl LiveMemory {
                 self.remember(library, room, &event)?;
                 Ok(saved)
             }
-            "search" => {
-                let top = msg["top"]
-                    .as_u64()
-                    .filter(|n| *n >= 1)
-                    .ok_or("top must be at least 1")?;
-                let given = msg["query_model"].as_str().zip(msg["query_vector"].as_array()).map(|(model, v)| {
-                    (model.to_owned(), v.iter().filter_map(Value::as_f64).map(|x| x as f32).collect::<Vec<f32>>())
-                });
-                self.search.search(
-                    Path::new(text("config")?),
-                    text("library")?,
-                    text("query")?,
-                    top as usize,
-                    msg["vector"].as_bool().unwrap_or(false),
-                    given.as_ref(),
-                )
-            }
-            // The question's vector alone, made once by a central search for every library it reads.
-            "embed" => {
-                let url = crate::embed::url().ok_or("search by meaning is not configured")?;
-                let query = crate::embed::query_text(text("query")?);
-                let mut vectors = crate::embed::embed(&url, &[query], crate::embed::QUERY_WAIT)?;
-                Ok(json!({"model": crate::embed::model(), "vector": vectors.remove(0)}))
-            }
             "memory" => Ok(
                 json!({"project":project,"library":text("library")?,"room":text("room")?,
                                 "records":self.list(text("library")?,text("room")?)?}),
@@ -595,7 +590,53 @@ impl LiveMemory {
     }
 }
 
+/// A search, or a question's vector: neither touches the rooms' windows, so any number of them run beside each other
+/// and beside the other requests. One at a time, eight searches that came together over 98,864 documents took 8.3 s,
+/// and one alone 1.4 s.
+fn look(search: &crate::search_room::SearchRoom, project: &str, msg: &Value) -> Result<Value> {
+    let text = |key: &str| msg[key].as_str().ok_or_else(|| format!("missing {key}"));
+    if text("project")? != project {
+        return Err("room belongs to another project".into());
+    }
+    // The question's vector alone, made once by a central search for every library it reads.
+    if text("op")? == "embed" {
+        let url = crate::embed::url().ok_or("search by meaning is not configured")?;
+        let query = crate::embed::query_text(text("query")?);
+        let mut vectors = crate::embed::question(&url, query)?;
+        return Ok(json!({"model": crate::embed::model(), "vector": vectors.remove(0)}));
+    }
+    let top = msg["top"]
+        .as_u64()
+        .filter(|n| *n >= 1)
+        .ok_or("top must be at least 1")?;
+    let given = msg["query_model"].as_str().zip(msg["query_vector"].as_array()).map(|(model, v)| {
+        (model.to_owned(), v.iter().filter_map(Value::as_f64).map(|x| x as f32).collect::<Vec<f32>>())
+    });
+    search.search(
+        Path::new(text("config")?),
+        text("library")?,
+        text("query")?,
+        top as usize,
+        msg["vector"].as_bool().unwrap_or(false),
+        given.as_ref(),
+    )
+}
+
+/// glibc gives threads heaps of their own and keeps what each let go. With a thread for each client the central room
+/// grew from 1 GB to its limit of 3 GB in twenty minutes; with one heap it stays at 1 GB and answers as fast.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn one_heap() {
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    // SAFETY: mallopt only sets a number inside the allocator, before the room starts its threads.
+    unsafe { mallopt(M_ARENA_MAX, 1) };
+}
+
 fn serve(path: &Path) -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    one_heap();
     let project = records::project()?;
     let parent = path
         .parent()
@@ -614,27 +655,35 @@ fn serve(path: &Path) -> Result<()> {
         .map_err(|_| "room service already running".to_string())?;
     let (listener, token) = ipc::bind(path)?;
     crate::gate::open_beside_room();
-    let mut memory = LiveMemory::new();
+    let memory = LiveMemory::new();
+    let search = Arc::clone(&memory.search);
     // The search room loads each library's index in the background as the service starts.
     if let Some(config) = env::var_os("LIBRARY_CONFIG") {
-        memory.search.preload(Path::new(&config));
+        search.preload(Path::new(&config));
         crate::care::start(Path::new(&config));
     }
+    let shared = Arc::new((Mutex::new(memory), search, project, token));
     for client in listener.incoming() {
         // A client that drops before it is accepted (WSAECONNRESET on Windows) must not stop the room.
         let Ok(mut stream) = client else { continue };
-        if stream.set_read_timeout(Some(TIMEOUT)).is_err() || stream.set_write_timeout(Some(TIMEOUT)).is_err() {
-            continue;
-        }
-        let res = match ipc::admit(&mut stream, &token)
-            .and_then(|_| packet(&stream, REQUEST_LIMIT))
-            .and_then(|message| memory.handle(&project, message))
-        {
-            Ok(value) => json!({"result":value}),
-            Err(error) => json!({"error":error}),
-        };
-        // A client disconnect after a committed write must not stop other rooms.
-        let _ = write_packet(&mut stream, &res);
+        let shared = Arc::clone(&shared);
+        // Each client has its own thread, so one that is slow holds no other.
+        std::thread::spawn(move || {
+            let (memory, search, project, token) = &*shared;
+            let res = match ipc::admit(&mut stream, token)
+                .and_then(|_| packet(&stream, REQUEST_LIMIT))
+                .and_then(|message| match message["op"].as_str() {
+                    Some("search" | "embed") => look(search, project, &message),
+                    // One at a time: the transcript line, the database row and the window keep one order.
+                    _ => memory.lock().unwrap_or_else(PoisonError::into_inner).handle(project, message),
+                })
+            {
+                Ok(value) => json!({"result":value}),
+                Err(error) => json!({"error":error}),
+            };
+            // A client disconnect after a committed write must not stop other rooms.
+            let _ = write_packet(&mut stream, &res);
+        });
     }
     Ok(())
 }

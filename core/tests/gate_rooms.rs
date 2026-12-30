@@ -213,3 +213,34 @@ fn the_gate_refuses_work_that_reaches_files_or_other_libraries() {
         assert!(reply["error"].is_string(), "{args}: {reply}");
     }
 }
+
+/// A relay in front of a library on another computer gives no challenge, so nothing it gets says who asks: the request
+/// names the agent, and the record there can name it.
+#[test]
+fn a_gate_without_a_challenge_is_told_who_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (told, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let reply = if request["cmd"] == "nonce" { json!({"error":"no such command"}) } else { json!({"recent_work":[]}) };
+            writeln!(&stream, "{reply}").unwrap();
+            told.send(request).unwrap();
+        }
+    });
+    let home = dir.path().join("home");
+    visitor(&home, &address, "none");
+    let path = home.join("library.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    reg["libraries"]["harbor"] = json!({"name":"Harbor library","gate":address});
+    fs::write(&path, reg.to_string()).unwrap();
+    let out = cmd(&home).env("LIBRARY_AGENT", "mate").args(["work", "list", "--library", "harbor"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let request = asked.iter().find(|r| r["cmd"] == "work").unwrap();
+    assert_eq!(request["agent"], "mate", "{request}");
+    assert!(request.get("signed").is_none(), "{request}");
+}

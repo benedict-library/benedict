@@ -9,7 +9,10 @@ use std::{
     net::TcpListener,
     path::Path,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 fn cmd(data: &Path) -> Command {
@@ -140,23 +143,45 @@ fn a_gate_row_is_refused_as_central_or_with_a_wiki_root() {
 fn libraries_behind_gates_are_asked_together() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path();
-    let delay = std::time::Duration::from_millis(1500);
-    let (first, _) = slow_gate(json!({"hits":[{"path":"entities/ferry.md"}]}), delay);
-    let (second, _) = slow_gate(json!({"hits":[{"path":"entities/tide.md"}]}), delay);
+    // Each stand-in answers once the other was asked as well. Asked one after the other, the first waits in vain. The
+    // time a search takes is not measured: it grows with whatever else the computer does.
+    let (asked, alone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let together = |reply: Value| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (asked, alone) = (Arc::clone(&asked), Arc::clone(&alone));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                BufReader::new(&stream).read_line(&mut String::new()).unwrap();
+                asked.fetch_add(1, SeqCst);
+                let since = std::time::Instant::now();
+                while asked.load(SeqCst) < 2 {
+                    // Before the searcher asks whether this gate is alive, which would count as a request.
+                    if since.elapsed() > std::time::Duration::from_secs(4) {
+                        alone.fetch_add(1, SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                writeln!(&stream, "{reply}").unwrap();
+            }
+        });
+        address
+    };
+    let first = together(json!({"hits":[{"path":"entities/ferry.md"}]}));
+    let second = together(json!({"hits":[{"path":"entities/tide.md"}]}));
     central(data, &first);
     let path = data.join("library.json");
     let mut reg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let key = reg["libraries"].as_object().unwrap().iter().find(|(_, r)| r["central"] == true).unwrap().0.clone();
-    // With passes each library is asked once, so the stand-ins' delay is counted once.
+    // With passes each library is asked once, so two requests are the two libraries.
     reg["libraries"]["harbor"]["token"] = json!("t");
     reg["libraries"]["bay"] = json!({"name":"Bay library","gate":second,"token":"t"});
     reg["libraries"][&key]["reads"] = json!(["harbor", "bay"]);
     fs::write(&path, reg.to_string()).unwrap();
     let _room = common::Room::start(|| cmd(data));
-    let started = std::time::Instant::now();
     let found = run(data, &["search", "refund"]);
-    // One after the other the two gates would take three seconds.
-    assert!(started.elapsed() < std::time::Duration::from_millis(2700), "{:?}", started.elapsed());
+    assert_eq!(alone.load(SeqCst), 0, "one library was asked after the other had answered");
     assert_eq!(found["near"][0]["hits"][0]["path"], "entities/ferry.md");
     assert_eq!(found["near"][1]["hits"][0]["path"], "entities/tide.md");
 }
@@ -279,6 +304,38 @@ fn a_gate_that_answers_too_late_says_how_long_it_was_waited_for() {
     let found: Value = serde_json::from_slice(&out.stdout).unwrap();
     let e = found["near"][0]["error"].as_str().unwrap();
     assert!(e.contains("1 s") && e.contains("LIBRARY_GATE_TIMEOUT"), "{e}");
+}
+
+/// A gate as they are: it answers a challenge at once, whatever else it does.
+#[test]
+fn a_gate_that_is_alive_is_waited_for_however_long_its_answer_takes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let asked = Arc::new(Mutex::new(0));
+    let beats = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let beats = Arc::clone(&beats);
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                if serde_json::from_str::<Value>(&line).unwrap()["cmd"] == "nonce" {
+                    *beats.lock().unwrap() += 1;
+                    return writeln!(&stream, "{}", json!({"nonce":"n"})).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(12));
+                writeln!(&stream, "{}", json!({"hits":[{"path":"entities/ferry.md","title":"Ferry"}]})).unwrap();
+            });
+        }
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    central(data, &address);
+    let _room = common::Room::start(|| cmd(data));
+    let out = cmd(data).args(["search", "refund"]).output().unwrap();
+    let found: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(found["near"][0]["hits"][0]["path"], "entities/ferry.md", "{}", found["near"]);
+    assert!(*asked.lock().unwrap() >= 2, "it was asked whether it is alive while its answer was awaited");
 }
 
 #[test]

@@ -4,8 +4,15 @@
 //! first and last groups (010-****-5678), sole-proprietor business numbers keep
 //! three leading and two trailing digits; card, account, passport and driver
 //! licence numbers and personal e-mail become labels; a person's name keeps the
-//! first and last syllable (홍*동). Public organisation data stays: corporate
-//! business numbers, landlines and role mailboxes such as info@.
+//! first and last syllable (홍*동). A birth date after its label, a home address
+//! and the unit of a building (106동 605호) become labels. Public organisation data
+//! stays: corporate business numbers, landlines, role mailboxes such as info@ and
+//! the street address of a company.
+
+use regex::Regex;
+use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::LazyLock;
 
 const ACCOUNT_WORDS: [&str; 5] = ["계좌", "은행", "입금", "예금", "통장"];
 const PASSPORT_WORDS: [&str; 1] = ["여권"];
@@ -74,6 +81,46 @@ const ORG_ENDS: [&str; 16] = [
     "랩",
     "재단",
 ];
+
+/// Common words that start with a surname syllable (정리, 구매, 이동). Before a title they are not names:
+/// 정리해 대표님, 구매는 대표님. A word that could also be a two-syllable name (이유, 하나) is left out.
+const WORDS: &str = "\
+    강의 강사 강점 강제 경계 경고 경로 경우 경험 고객 고객사 고유 고장 고정 고침 공개 공격 공고 공부 공식 \
+    공용 공유 공통 공간 과제 구간 구독 구매 구분 구성 구조 구축 구현 국가 국내 권고 권장 권한 규모 규칙 금액 \
+    금지 기간 기계 기관 기기 기능 기대 기록 기반 기본 기술 기업 기억 기존 기준 기획 길이 나머지 나중 내부 \
+    노트북 노출 도구 도달 도메인 도서관 도입 동작 마감 마을 마지막 마케팅 맥락 명단 명령 명세 모델 모니터 모든 \
+    모습 모음 목록 목적 목차 목표 문단 문서 문안 문의 문자 문장 문제 문항 문구 반대 반복 반영 반응 방문 방법 \
+    방식 방향 배분 배정 배치 배포 배경 변경 변화 변수 봉투 부분 부족 부탁 부하 분류 사본 사서 사업 \
+    사용 사이 사진 사항 사후 서가 서류 서류철 서명 서버 서비스 선택 선례 선행 설계 설계자 설명 설정 설치 성공 \
+    성과 성능 소개 소급 소재 손질 수정 승인 신규 신설 신청 신호 신호등 안건 안내 안전 양식 양쪽 어드민 어댑터 \
+    여부 여기 연결 연구 연락 예시 예산 예약 예외 예제 예측 오늘 오류 오전 오후 오판 오탐 요청 용도 용어 우리 \
+    우선 우선순위 운영 원문 원본 원인 원칙 위계 위반 위치 위키 위험 육성 은행 이관 이동 이름 이메일 이번 이슈 \
+    이전 이탈 이후 이력 인계 인사 인쇄 인용 인자 인증 인터뷰 인프라 인코딩 임계 임시 임직원 장면 장비 장부 \
+    장치 전달 전략 전부 전송 전용 전제 전체 전환 전화 정답 정답지 정리 정보 정본 정비 정책 정정 정족수 정의 \
+    정확성 제목 제안 제출 제품 제한 조건 조사 조직 조절 조정 조치 조합 조항 조회 주간 주민번호 주소 주장 주제 \
+    주체 지금 지난 지시 지시문 지식 지역 지우기 지원 지적 지점 지정 지침 지표 진단 진행 차례 차이 최근 최신 \
+    최종 추가 추정 추진 추천 추출 표본 표시 표준 표현 하위 한계 함께 함수 현장 현재 현황 화면 확인 회사 회의 \
+    회의록 회의실 회신 모두 하지만 고치기 고르기 이용률 선형회귀 사서실 손해배상 사용자 사용료 사용량 문제점 모양 \
+    사건 부재 모순 도달점 국세청 이용자 연속성 한국어 인간 사람 인원 인물 유료 공식몰 고침안 구체안 \
+    사업주 사업장 변리사 백엔드 한글 추적 하단 정돈 임베딩 이미지 이야기 편집기 편의 추세 표기 연동 우위 오퍼스 \
+    도량형 배지 방안 사고 사례 사유 심사 신청자 안전성 어휘 연락처 제거 제어 제외 지분 지연 진술 최고점 위상 \
+    위임 원글 원안 원천 이식 인구 정렬 조작 조립 주석 문턱 마찰 구상 기사 기한 기획자 기록자 노이즈 모듈 부담 \
+    부서 부품 소비자 소기업 오독 육성사업 전적 최대주주 최초 추후 현행 이틀 여러";
+/// The same, for words that are written only this way.
+const WHOLE: &str = "\
+    이제 어제 반드시 이번엔 이후엔 하고 하는 하면 하며 하려는 하려면 하려다 하기로 하거나 이고 이라 이라고 \
+    이라는 이라며 이며 이면 이므로 이나 이는 이를 이것은 이어서 이어지고 이어지는 이었고 이었으나 위해 위한 위에 \
+    위에서 전에 전에는 전엔 정말 정확히 정확한 정하고 정하거나 정했으며 정할까 남기고 남길지 남길지는 남겨 나서 \
+    나오면 나온다 나오므로 나왔으나 나가면 나가던 나가려면 나누고 안에서 안에 안을 안의 안이며 안이라 어려워 \
+    어렵다는 어디부터 어떠한 여쭈어 주어지자 주려면 지우고 지우려면 지울지 지키고 지키며 지켜 고치는 고치고 고칠지 \
+    고칠지는 고쳤다고 고쳤지만 고쳐 고르는 고르거나 모르는 모르면 모아서 부터 부터는 부르고 하나의 하나에 하나만 \
+    하나로 하루에만 한눈에 한다는 한쪽만 길이는 길은 길을 길면 기다려 기대는 기존부터 남았는지 오면 사라져 표에 \
+    표에서";
+/// Particles and endings that follow a word. The ones a given name can end in (은, 이, 라) are judged apart.
+const ENDINGS: &str = "\
+    는 를 을 에 의 와 과 로 가 으로 에서 에는 에도 에게 부터 까지 마다 처럼 보다 하고 하는 하면 하여 하며 \
+    하자 하다 해 해서 했 했고 되고 되는 되면 되어 되다 된 하거나 이라 이라서 이라고 이고 이면 이나 이며 \
+    이었고 들 들을 들은 들이 할지 엔";
 
 struct Hit {
     start: usize,
@@ -351,7 +398,11 @@ fn classify(plus: bool, lens: &[usize], d: &str, total: usize, ctx: &str) -> Opt
     }
     // After an account word an account number may be one run of digits or start with 0;
     // a business number (3-2-5) keeps its own rule below.
-    if lens != [3, 2, 5] && lens.len() <= 4 && (10..=15).contains(&total) && has_any(ctx, &ACCOUNT_WORDS) {
+    if lens != [3, 2, 5]
+        && lens.len() <= 4
+        && (10..=15).contains(&total)
+        && has_any(ctx, &ACCOUNT_WORDS)
+    {
         return Some("[계좌번호]");
     }
     if d.starts_with('0') && (9..=11).contains(&total) && lens.len() <= 3 {
@@ -426,6 +477,44 @@ fn looks_like_surname(tok: &str) -> bool {
         || tok.chars().next().is_some_and(|c| SURNAMES.contains(c))
 }
 
+/// An ordinary word, with or without what follows it. 은, 이 and 라 also end given names (반영은 may be 반 + 영은),
+/// so after a two-syllable word they count only behind a syllable that does not begin a given name (정답은, 장치라).
+fn ordinary(tok: &str) -> bool {
+    static KNOWN: LazyLock<(HashSet<&str>, HashSet<&str>, Vec<&str>)> = LazyLock::new(|| {
+        (
+            WORDS.split_whitespace().collect(),
+            WHOLE.split_whitespace().collect(),
+            ENDINGS.split_whitespace().collect(),
+        )
+    });
+    let (words, whole, endings) = &*KNOWN;
+    // 이사 with 님 is itself a title, however much it looks like a name.
+    if words.contains(tok) || whole.contains(tok) || tok.strip_suffix("님") == Some("이사") {
+        return true;
+    }
+    if endings
+        .iter()
+        .any(|e| tok.strip_suffix(e).is_some_and(|w| words.contains(w)))
+    {
+        return true;
+    }
+    [
+        (
+            '은',
+            "답본환식항택책출록법침름금늘번건점행업품급달역작합격델문권청턱",
+        ),
+        ('이', "답본환식항택책출록법침름늘번점행업품급역작격델"),
+        ('라', "치계스개"),
+    ]
+    .iter()
+    .any(|(end, safe)| {
+        tok.strip_suffix(*end).is_some_and(|w| {
+            words.contains(w)
+                && (w.chars().count() > 2 || w.chars().last().is_some_and(|c| safe.contains(c)))
+        })
+    })
+}
+
 fn names(chars: &[char], hits: &mut Vec<Hit>) {
     let n = chars.len();
     let mut i = 0;
@@ -459,7 +548,8 @@ fn names(chars: &[char], hits: &mut Vec<Hit>) {
             && looks_like_surname(&tok)
             && !org
             && !title
-            && (titled || label_before)
+            // 님 or 씨 on the word itself, or a label before it, says that it is a name.
+            && (attached || label_before || (titled && !ordinary(&tok)))
         {
             hits.push(Hit {
                 start: i,
@@ -469,6 +559,216 @@ fn names(chars: &[char], hits: &mut Vec<Hit>) {
             });
         }
         i = j;
+    }
+}
+
+/// Where the cells of a table sit: columns, then the bytes of what the cell holds.
+type Row = Vec<(Range<usize>, Range<usize>)>;
+
+/// The rows of every table in the text, both tags and lines with bars. A cell that spans
+/// columns or rows keeps the cells after it in their own column.
+fn tables(text: &str) -> Vec<Vec<Row>> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)<(/?)(table|tr|td|th)\b([^>\n]{0,200})>").expect("table tag pattern")
+    });
+    static SPAN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(col|row)span\s*=\s*["']?(\d{1,3})"#).expect("span pattern")
+    });
+    let mut all = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
+    // Rows that a cell from above still covers, by column.
+    let mut covered: Vec<usize> = Vec::new();
+    let mut col = 0;
+    let mut open: Option<(Range<usize>, usize)> = None;
+    for tag in TAG.captures_iter(text) {
+        let whole = tag.get(0).expect("tag");
+        let closing = !tag[1].is_empty();
+        match tag[2].to_ascii_lowercase().as_str() {
+            "table" => {
+                all.push(std::mem::take(&mut rows));
+                covered.clear();
+                open = None;
+            }
+            "tr" if !closing => {
+                rows.push(Row::new());
+                col = 0;
+            }
+            "tr" => {
+                for left in covered.iter_mut().skip(col) {
+                    *left = left.saturating_sub(1);
+                }
+            }
+            _ if closing => {
+                if let (Some((at, start)), Some(row)) = (open.take(), rows.last_mut()) {
+                    row.push((at, start..whole.start()));
+                }
+            }
+            _ => {
+                while covered.get(col).is_some_and(|&left| left > 0) {
+                    covered[col] -= 1;
+                    col += 1;
+                }
+                let (mut wide, mut tall) = (1, 1);
+                for span in SPAN.captures_iter(&tag[3]) {
+                    let n = span[2].parse::<usize>().unwrap_or(1).max(1);
+                    if span[1].eq_ignore_ascii_case("col") {
+                        wide = n;
+                    } else {
+                        tall = n;
+                    }
+                }
+                open = Some((col..col + wide, whole.end()));
+                if covered.len() < col + wide {
+                    covered.resize(col + wide, 0);
+                }
+                covered[col..col + wide].fill(tall - 1);
+                col += wide;
+            }
+        }
+    }
+    all.push(std::mem::take(&mut rows));
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        if line.matches('|').count() >= 2 {
+            let mut row = Row::new();
+            let mut at = start;
+            for (i, cell) in line.split('|').enumerate() {
+                row.push((i..i + 1, at..at + cell.len()));
+                at += cell.len() + 1;
+            }
+            rows.push(row);
+        } else if !rows.is_empty() {
+            all.push(std::mem::take(&mut rows));
+        }
+        start += line.len();
+    }
+    all.push(rows);
+    all
+}
+
+/// What may stand between a label and its value: spaces, marks, a short note in
+/// brackets and the tags of a table cell, but not the end of a row.
+const LABEL_GAP: &str = r"(?:[\s:：|*_•▪·'\x22=,\\]|\([^)\d\n]{0,12}\)|</?(?:t[dh]|br|p|b|u|em|div|span|strong)\b[^>\n]{0,80}>){0,40}";
+
+const DATE: &str =
+    r"(?:\d{4}|\d{2})\s*[.\-/년]\s*\d{1,2}\s*[.\-/월]\s*\d{1,2}(?:\s*일)?|\d{8}|\d{6}";
+
+/// A birth date after its label or under it in a table, the unit of a building, and the address of a person:
+/// one whose label says it is a home, or a plain 주소 within 80 letters of a birth date
+/// or a resident number. An address that names a company's seat stays.
+fn birth_and_address(text: &str, chars: &[char], hits: &mut Vec<Hit>) {
+    static BIRTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"생\s*년\s*월\s*일{LABEL_GAP}({DATE})")).expect("birth pattern")
+    });
+    static BIRTH_LABEL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"생\s*년\s*월\s*일").expect("birth label pattern"));
+    static ANY_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(DATE).expect("date pattern"));
+    static UNIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\d{1,4}\s*동\s*\d{1,4}\s*호").expect("unit pattern"));
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"((?:주거지|거주지|자택)(?:\s*주\s*소)?|주\s*소){LABEL_GAP}([^\n<|•]{{4,80}})"
+        ))
+        .expect("address pattern")
+    });
+    static NEXT_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"연락처|전화|휴대|핸드폰|이메일|E-?mail|성\s*명|생\s*년|주민|계좌")
+            .expect("item pattern")
+    });
+    const PLACE: [&str; 9] = ["시", "도", "구", "군", "읍", "면", "동", "로", "길"];
+    const SEAT: [&str; 7] = ["본점", "본사", "사업장", "회사", "법인", "사무소", "소재"];
+
+    // Byte offsets of the text to letter offsets.
+    let mut at = vec![0; text.len() + 1];
+    for (i, (b, c)) in text.char_indices().enumerate() {
+        at[b..b + c.len_utf8()].fill(i);
+    }
+    at[text.len()] = chars.len();
+    let is = |i: usize, f: fn(&char) -> bool| chars.get(i).is_some_and(f);
+
+    let mut people: Vec<usize> = hits
+        .iter()
+        .filter(|h| {
+            h.text.ends_with("******")
+                && h.text.chars().nth(6) == Some('-')
+                && !before(chars, h.start, 20).contains("법인")
+        })
+        .map(|h| h.start)
+        .collect();
+    let mut dates: Vec<_> = BIRTH
+        .captures_iter(text)
+        .map(|found| found.get(1).expect("birth group").range())
+        .collect();
+    if BIRTH_LABEL.is_match(text) {
+        for rows in tables(text) {
+            let mut birth: Vec<usize> = Vec::new();
+            for (cols, cell) in rows.iter().flatten() {
+                let held = &text[cell.clone()];
+                // A cell that is the label, or ends with it, heads the cells under it.
+                let heads = BIRTH_LABEL.find_iter(held).last().is_some_and(|label| {
+                    held[label.end()..].trim().is_empty()
+                        || held.chars().count() <= 30 && !held.chars().any(|c| c.is_ascii_digit())
+                });
+                if heads {
+                    birth.extend(cols.clone());
+                } else if birth.iter().any(|col| cols.contains(col))
+                    && let Some(date) = ANY_DATE.find(held)
+                {
+                    dates.push(cell.start + date.start()..cell.start + date.end());
+                }
+            }
+        }
+    }
+    for date in dates {
+        let (start, end) = (at[date.start], at[date.end]);
+        if is(end, char::is_ascii_digit) || (start > 0 && chars[start - 1].is_ascii_digit()) {
+            continue;
+        }
+        people.push(start);
+        hits.push(Hit {
+            start,
+            end,
+            text: "[생년월일]".into(),
+            kind: "birth",
+        });
+    }
+    for found in UNIT.find_iter(text) {
+        let (start, end) = (at[found.start()], at[found.end()]);
+        if (start > 0 && chars[start - 1].is_ascii_alphanumeric())
+            || is(end, |c| "기선차점".contains(*c))
+        {
+            continue;
+        }
+        hits.push(Hit {
+            start,
+            end,
+            text: "[상세주소]".into(),
+            kind: "address",
+        });
+    }
+    for found in ADDRESS.captures_iter(text) {
+        let label = found.get(1).expect("label group");
+        let value = found.get(2).expect("value group");
+        let label_at = at[label.start()];
+        let home = has_any(label.as_str(), &["주거지", "거주지", "자택"]);
+        let near = people.iter().any(|&p| p.abs_diff(label_at) <= 80);
+        let seat = has_any(&before(chars, label_at, 6), &SEAT)
+            || has_any(&text[label.end()..value.start()], &SEAT);
+        if !(home || near) || seat {
+            continue;
+        }
+        let whole = value.as_str();
+        let cut = NEXT_ITEM.find(whole).map_or(whole.len(), |m| m.start());
+        let address = whole[..cut].trim_end();
+        if !address.chars().any(|c| c.is_ascii_digit()) || !has_any(address, &PLACE) {
+            continue;
+        }
+        hits.push(Hit {
+            start: at[value.start()],
+            end: at[value.start() + address.len()],
+            text: "[주소]".into(),
+            kind: "address",
+        });
     }
 }
 
@@ -486,6 +786,7 @@ pub fn mask_counted(text: &str) -> (String, std::collections::BTreeMap<&'static 
     numbers(&chars, &mut hits);
     passports(&chars, &mut hits);
     names(&chars, &mut hits);
+    birth_and_address(text, &chars, &mut hits);
     hits.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
     let mut out = String::new();
     let mut pos = 0;
@@ -597,7 +898,10 @@ mod tests {
         ("계좌 110-123-456789 (신한)", "계좌 [계좌번호] (신한)"),
         ("국민은행 123456-01-234567", "국민은행 [계좌번호]"),
         ("입금 계좌 1002-123-456789", "입금 계좌 [계좌번호]"),
-        ("입금 계좌번호 | 12345678901234 |", "입금 계좌번호 | [계좌번호] |"),
+        (
+            "입금 계좌번호 | 12345678901234 |",
+            "입금 계좌번호 | [계좌번호] |",
+        ),
         ("계좌 01234567890 (기업)", "계좌 [계좌번호] (기업)"),
         ("은행 계좌 012-345-678901", "은행 계좌 [계좌번호]"),
         ("메일 hong.gildong@example.co.kr", "메일 [이메일]"),
@@ -620,9 +924,9 @@ mod tests {
         "차장님께 보고드립니다",
         "부장님 확인 부탁",
         "사장님 말씀 이사 선임",
-        "법인 사업자번호605-86-23194",
+        "법인 사업자번호123-86-45678",
         "총 2026년11월24일",
-        "법인 사업자번호 605-86-23194",
+        "법인 사업자번호 123-86-45678",
         "비영리 사업자 123-82-45678",
         "작성일 2026-11-24",
         "기간 240101-240131 동안",
@@ -680,6 +984,128 @@ mod tests {
             KEPT.len(),
             bad.join("\n")
         );
+    }
+
+    #[test]
+    fn a_birth_date_and_a_home_address_are_masked() {
+        let cases = [
+            ("생년월일: 1994년1월13일 이고", "생년월일: [생년월일] 이고"),
+            ("생년월일(사번) | 1988.02.03", "생년월일(사번) | [생년월일]"),
+            ("생 년 월 일 : 88. 2. 3.", "생 년 월 일 : [생년월일]."),
+            (
+                r#"<td>생년월일</td><td colspan="9">1988. 02. 03</td>"#,
+                r#"<td>생년월일</td><td colspan="9">[생년월일]</td>"#,
+            ),
+            ("생년월일 911202 입사", "생년월일 [생년월일] 입사"),
+            ("생년월일 911202-1234567", "생년월일 911202-1******"),
+            (
+                "서울시 가나구 다라로 47, 1405동 302호(중동)",
+                "서울시 가나구 다라로 47, [상세주소](중동)",
+            ),
+            (
+                "거주지: 서울시 가나구 다라로3길 4 연락처 010-1234-5678",
+                "거주지: [주소] 연락처 010-****-5678",
+            ),
+            (
+                "<td>거주지 주소</td><td>경기도 가나시 다라로22</td>",
+                "<td>거주지 주소</td><td>[주소]</td>",
+            ),
+            (
+                "성명: 홍길동\n생년월일: 1988.02.03\n주 소: 서울시 가나구 다라로 12\n",
+                "성명: 홍*동\n생년월일: [생년월일]\n주 소: [주소]\n",
+            ),
+            (
+                "주소: 경기도 가나시 다라동 12-3\n주민등록번호: 880203-1234567",
+                "주소: [주소]\n주민등록번호: 880203-1******",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(mask(input), want);
+        }
+        // A list of people: the label heads a column, and only that column is masked.
+        assert_eq!(
+            mask(concat!(
+                r#"<table><tr><th rowspan="2">성명</th><th colspan="2">기간</th><th>생년월일</th></tr>"#,
+                "<tr><td>2020.01.02</td><td>2021.01.02</td><td>1988.02.03</td></tr>",
+                "<tr><td>갑</td><td>2020.01.02</td><td>2021.01.02</td><td>880203</td></tr></table>",
+                "<table><tr><td>1</td><td>2</td><td>3</td><td>2024.05.06</td></tr></table>"
+            )),
+            concat!(
+                r#"<table><tr><th rowspan="2">성명</th><th colspan="2">기간</th><th>생년월일</th></tr>"#,
+                "<tr><td>2020.01.02</td><td>2021.01.02</td><td>[생년월일]</td></tr>",
+                "<tr><td>갑</td><td>2020.01.02</td><td>2021.01.02</td><td>[생년월일]</td></tr></table>",
+                "<table><tr><td>1</td><td>2</td><td>3</td><td>2024.05.06</td></tr></table>"
+            )
+        );
+        // A certificate: the label ends the cell above the date, or spans its column.
+        assert_eq!(
+            mask(
+                "<tr><td>금액</td><td>등록일 2023년 08월 02일 생년월일</td></tr>\n<tr><td>갑</td><td>1988년 02월03일</td></tr>"
+            ),
+            "<tr><td>금액</td><td>등록일 2023년 08월 02일 생년월일</td></tr>\n<tr><td>갑</td><td>[생년월일]</td></tr>"
+        );
+        assert_eq!(
+            mask(
+                r#"<tr><td colspan="2">생년월일</td></tr><tr><td>갑</td><td>1988년 02월03일</td></tr>"#
+            ),
+            r#"<tr><td colspan="2">생년월일</td></tr><tr><td>갑</td><td>[생년월일]</td></tr>"#
+        );
+        assert_eq!(
+            mask(
+                "| 이름 | 생년월일 | 입사일 |\n| --- | --- | --- |\n| 갑 | 1988-02-03 | 2020-01-02 |\n\n| 가 | 2024-01-02 |\n"
+            ),
+            "| 이름 | 생년월일 | 입사일 |\n| --- | --- | --- |\n| 갑 | [생년월일] | 2020-01-02 |\n\n| 가 | 2024-01-02 |\n"
+        );
+        for kept in [
+            "주소: 서울시 가나구 다라로 45, 3층\n대표이사: 홍길동",
+            "주소: 서울시 가나구 다라로 45\n법인등록번호: 110111-0******",
+            "본점 주소: 서울시 가나구 다라로 45\n생년월일: [생년월일]",
+            "계약일 2026.12.30",
+            "생년월일 또는 사업자번호: 123-86-45678",
+            "제1동 2호기 점검",
+            "이메일 주소: info@example.com",
+        ] {
+            assert_eq!(mask(kept), kept);
+        }
+        // A company's own address stays beside the birth date of its head.
+        assert_eq!(
+            mask("본사 주소: 서울시 가나구 다라로 45\n생년월일: 1988.02.03"),
+            "본사 주소: 서울시 가나구 다라로 45\n생년월일: [생년월일]"
+        );
+    }
+
+    /// The word before a title was starred (정*해 대표님, 구*는 대표님).
+    #[test]
+    fn ordinary_words_before_a_title_stay_and_names_there_do_not() {
+        for kept in [
+            "책상을 정리해 대표님 자리를 만든다",
+            "새 의자 구매는 대표님 몫이다",
+            "화단이 정리되어 대표님 사진을 찍었다",
+            "이 문서는 대표님이 읽는다",
+            "퀴즈 정답은 대표님이 맞혔다",
+            "우산은 반드시 대표님 차에 둔다",
+            "무거운 장치라 대표님이 든다",
+            "점심 선택은 대표님 차례",
+        ] {
+            assert_eq!(mask(kept), kept);
+        }
+        for (input, want) in [
+            (
+                "정리해 대표님과 홍길동 대표님",
+                "정리해 대표님과 홍*동 대표님",
+            ),
+            // These may be a surname and a given name, so they are masked as before.
+            ("반영은 대표", "반*은 대표"),
+            ("정보라 팀장", "정*라 팀장"),
+            ("고정은 이사", "고*은 이사"),
+            ("이유 대표", "이* 대표"),
+            // The word itself carries 님, or a label says that it is a name.
+            ("이동님", "이*님"),
+            ("성명: 정리", "성명: 정*"),
+            ("김철수의 대표", "김**의 대표"),
+        ] {
+            assert_eq!(mask(input), want);
+        }
     }
 
     #[test]

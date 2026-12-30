@@ -18,7 +18,9 @@ pub(crate) const AGENT: &str = "agent";
 const HOW: &str = "Say who settles this item. code: a rule settles it without judgement. judge: choosing among given \
 answers settles it. agent: someone has to read and write. Answer with one JSON line {\"hand\", \"why\"}. For a \
 broken_link that code or the judge settles add \"replace\": [{\"word\": a missing name, \"page\": the path of the page it \
-means, or null to keep the words without the brackets}]. A missing name you leave out goes to an agent.";
+means, or null to keep the words without the brackets}]. A missing name you leave out goes to an agent. A new_source is \
+settled by code or the judge when nothing in it has to be written, such as a copy of another original; one that belongs \
+in a page goes to an agent.";
 
 /// How many items are sorted in one cycle. Unset or 0: nothing is sorted and every item is handed out.
 pub(crate) fn limit() -> Result<usize> {
@@ -43,6 +45,11 @@ pub(crate) fn hands(key: &str) -> Result<BTreeMap<String, Value>> {
 /// only the names that were left for an agent.
 pub(crate) fn hand<'a>(kept: Option<&'a Value>, item: &Value) -> Option<&'a Value> {
     kept.filter(|k| k["item"] == item["id"] || (k["left"].is_array() && k["left"] == item["detail"]["missing"]))
+}
+
+/// Whether it was said of an original, as its text is now, that nothing has to be written.
+pub(crate) fn settled(kept: Option<&Value>, detail: &Value) -> bool {
+    kept.is_some_and(|k| k["settled"] == true && k["text"] == detail["text"])
 }
 
 /// One sorting without a look at the library.
@@ -116,6 +123,12 @@ pub(crate) fn answer(config: &Path, key: &str, given: &str) -> Result<Value> {
     for row in rows {
         let item = list["items"].as_array().into_iter().flatten().find(|item| item["id"] == row["id"]);
         let done = item.ok_or_else(|| "no open item has this id".to_owned()).and_then(|item| {
+            if item["kind"] == worklist::NEW_SOURCE {
+                if row["why"].as_str().is_none_or(|why| why.trim().is_empty()) {
+                    return Err("say why nothing in it has to be written; an original that belongs in a page closes when the page names it".into());
+                }
+                return keep(&wiki, key, item, json!({"hand": AGENT, "why": row["why"], "settled": true, "text": item["detail"]["text"]}), None);
+            }
             let missing: Vec<&str> = item["detail"]["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let given = json!({"hand": AGENT, "why": row["why"], "replace": row["replace"]});
             match read(&wiki, item, &missing, &given)? {
@@ -140,6 +153,9 @@ fn read(wiki: &Path, item: &Value, missing: &[&str], reply: &Value) -> Result<(V
         return Err(format!("the hand is code, judge or agent, not {hand:?}"));
     }
     let why = &reply["why"];
+    if item["kind"] == worklist::NEW_SOURCE {
+        return Ok((json!({"hand": hand, "why": why, "settled": hand != AGENT, "text": item["detail"]["text"]}), None));
+    }
     let mut picks = BTreeMap::new();
     for row in reply["replace"].as_array().into_iter().flatten() {
         let word = row["word"].as_str().filter(|w| missing.contains(w)).ok_or_else(|| format!("not a missing name: {}", row["word"]))?;
@@ -181,7 +197,7 @@ fn inside(wiki: &Path, page: &str) -> Result<PathBuf> {
 
 /// The text with each picked name pointed at its page, or kept as plain words, and the changed lines before and after.
 /// Code, fenced or in a span, stays as it is.
-fn relink(text: &str, picks: &BTreeMap<String, Option<String>>) -> (String, Vec<[String; 2]>) {
+pub(crate) fn relink(text: &str, picks: &BTreeMap<String, Option<String>>) -> (String, Vec<[String; 2]>) {
     let (mut out, mut lines, mut fenced) = (String::with_capacity(text.len()), Vec::new(), false);
     for line in text.split_inclusive('\n') {
         let fence = line.trim_start().starts_with("\u{60}\u{60}\u{60}");
@@ -208,18 +224,16 @@ fn relink_line(line: &str, picks: &BTreeMap<String, Option<String>>) -> String {
             continue;
         }
         let mut rest = piece;
-        while let Some(end) = rest.find("[[").and_then(|s| rest[s..].find("]]").map(|e| s + e)) {
-            let start = rest[..end].rfind("[[").unwrap_or(end);
-            let inner = &rest[start + 2..end];
+        while let Some((start, inner, after)) = worklist::next_link(rest) {
             let name = inner.split(['|', '#']).next().unwrap_or_default().trim().trim_end_matches('\\').trim_end();
             let shown = inner.split_once('|').map_or(name, |(_, label)| label.trim());
             out.push_str(&rest[..start]);
             match picks.get(name) {
                 Some(Some(page)) => out.push_str(&format!("[[{}{bar}{shown}]]", page.strip_suffix(".md").unwrap_or(page))),
                 Some(None) => out.push_str(shown),
-                None => out.push_str(&rest[start..end + 2]),
+                None => out.push_str(&rest[start..after]),
             }
-            rest = &rest[end + 2..];
+            rest = &rest[after..];
         }
         out.push_str(rest);
     }

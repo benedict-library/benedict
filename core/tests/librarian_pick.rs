@@ -106,6 +106,51 @@ fn a_quiet_workplace_goes_to_the_agent_once_for_each_stretch_of_notes() {
 }
 
 #[test]
+fn a_workplace_that_found_nothing_is_not_handed_over() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    assert!(benedict(base).args(["init", "--demo"]).output().unwrap().status.success());
+    let open = |question: &str| {
+        let out = benedict(base).args(["work", "open", question, "Looking."]).output().unwrap();
+        last_json(&out)["work_id"].to_string()
+    };
+    let (ran, found) = (open("Count the bins"), open("Why did the build fail?"));
+    assert!(benedict(base).args(["work", "ran", "--work", &ran, "count the bins", "ls bins", "0", "/runs/1.txt", "4 bins"]).output().unwrap().status.success());
+    assert!(benedict(base).args(["work", "note", &found, "The cache was stale."]).output().unwrap().status.success());
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let out = benedict(base)
+        .env("LIBRARY_AGENT_COMMAND", r#"cat >/dev/null; echo '{"agent":"tester"}'"#)
+        .env("LIBRARY_AGENT_LIMIT", "5")
+        .args(["librarian", "--iterations", "1", "--interval", "0.01"])
+        .output()
+        .unwrap();
+    let row = last_json(&out);
+    assert_eq!(row["steps"]["pick"]["agent"]["handed"].to_string(), format!("[{found}]"), "{row}");
+}
+
+#[test]
+fn a_pick_round_hands_over_without_the_rest_of_the_cycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    assert!(benedict(base).args(["init", "--demo"]).output().unwrap().status.success());
+    let work = last_json(&benedict(base).args(["work", "open", "Why did the build fail?", "Looking."]).output().unwrap())["work_id"].to_string();
+    assert!(benedict(base).args(["work", "note", &work, "The cache was stale."]).output().unwrap().status.success());
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let round = |args: &[&str]| {
+        benedict(base)
+            .env("LIBRARY_AGENT_COMMAND", r#"cat >/dev/null; echo '{"agent":"tester"}'"#)
+            .args(["librarian", "--pick-round"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let row = last_json(&round(&["--interval", "0.01"]));
+    assert_eq!(row["pick"]["agent"]["handed"].to_string(), format!("[{work}]"), "{row}");
+    assert!(row.get("steps").is_none(), "{row}");
+    assert!(!round(&["--iterations", "2"]).status.success());
+}
+
+#[test]
 fn through_the_courier_the_librarian_asks_once_and_files_on_the_answer() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();

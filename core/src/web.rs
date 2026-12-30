@@ -29,9 +29,6 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 const MAX_SOURCES: usize = 8;
-/// The means: a search agent reading several pages took up to about 5 minutes in 2026 deployments; the old
-/// reader used the same default. A deployment changes it with LIBRARY_WEB_SEARCH_TIMEOUT.
-const MEANS_WAIT: u64 = 360;
 
 /// One setting: the environment first, then the search settings file.
 fn setting(name: &str) -> Option<String> {
@@ -52,7 +49,7 @@ fn setting(name: &str) -> Option<String> {
 
 /// Run a deployment's command line (`crate::command_line`) with `args` appended. -> (exit code, stdout, stderr);
 /// 124 at the limit.
-fn run_cmd(cmd: &str, args: &[&str], wait: u64) -> Result<(i32, String, String)> {
+fn run_cmd(cmd: &str, args: &[&str], wait: Option<Duration>) -> Result<(i32, String, String)> {
     let (mut command, program) = crate::command_line(cmd)?;
     let mut child = command
         .args(args)
@@ -74,12 +71,12 @@ fn run_cmd(cmd: &str, args: &[&str], wait: u64) -> Result<(i32, String, String)>
         let _ = std::io::Read::read_to_string(&mut err, &mut s);
         let _ = err_tx.send(s);
     });
-    let deadline = Instant::now() + Duration::from_secs(wait);
+    let began = Instant::now();
     let code = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status.code().unwrap_or(1);
         }
-        if Instant::now() >= deadline {
+        if wait.is_some_and(|w| began.elapsed() >= w) {
             let _ = child.kill();
             let _ = child.wait();
             break 124;
@@ -90,8 +87,10 @@ fn run_cmd(cmd: &str, args: &[&str], wait: u64) -> Result<(i32, String, String)>
     let take = |rx: std::sync::mpsc::Receiver<String>| {
         if code == 124 { rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default() } else { rx.recv().unwrap_or_default() }
     };
+    let took = began.elapsed();
+    let stopped = wait.is_some_and(|w| code == 124 && took >= w);
     let (out, err) = (take(out_rx), take(err_rx));
-    let err = if code == 124 { format!("timeout {wait}s {err}") } else { err };
+    let err = if stopped { format!("timeout {}s {err}", took.as_secs()) } else { err };
     Ok((code, out, err))
 }
 
@@ -100,7 +99,7 @@ fn cut(s: &str) -> String {
 }
 
 /// -> Ok({"summary", "sources"}) or Err(why). Only the question goes to the means.
-fn ask_means(cmd: &str, wait: u64, question: &str) -> Result<Value> {
+fn ask_means(cmd: &str, wait: Option<Duration>, question: &str) -> Result<Value> {
     let (rc, out, err) = run_cmd(cmd, &[question], wait)?;
     if rc != 0 {
         return Err(format!("rc={rc} {}", cut(if err.trim().is_empty() { &out } else { &err })));
@@ -246,10 +245,9 @@ pub fn run(config: &Path, args: &[String]) -> Result<i32> {
         println!("웹 검색 안 함: 이 기기에 LIBRARY_WEB_SEARCH_CMD 설정이 없다");
         return Ok(2);
     };
-    let wait = match setting("LIBRARY_WEB_SEARCH_TIMEOUT") {
-        Some(s) => s.parse::<u64>().map_err(|_| "LIBRARY_WEB_SEARCH_TIMEOUT must be whole seconds".to_string())?,
-        None => MEANS_WAIT,
-    };
+    let wait = setting("LIBRARY_WEB_SEARCH_TIMEOUT")
+        .map(|s| s.parse().map(Duration::from_secs).map_err(|_| "LIBRARY_WEB_SEARCH_TIMEOUT must be whole seconds".to_string()))
+        .transpose()?;
     let start = now();
     let day = start.format("%y%m%d").to_string();
     let record_file = shelf.join(format!("{day}.jsonl"));

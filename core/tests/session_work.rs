@@ -302,6 +302,31 @@ fn a_search_finds_what_other_sessions_noted_on_their_work() {
     assert!(shown.contains("## Work notes not yet filed") && shown.contains("twice a month"), "{shown}");
 }
 
+/// What a session found stays findable until it is filed, however many notes came after it.
+#[cfg(unix)]
+#[test]
+fn a_search_finds_a_judgment_older_than_the_latest_notes() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path();
+    library(data);
+    let _room = common::Room::start(|| benedict(data, &[]));
+    let work = ok(data, &["work", "open", "--session", "s1", "Phone line", "start"])["work_id"].to_string();
+    ok(data, &["work", "note", &work, "The spare line answers with the violet key", "notes/line.md"]);
+    // 근거: the search used to look at the latest 3,000 notes only; one more than that hid every earlier note.
+    let db = rusqlite::Connection::open(data.join("records.sqlite")).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3001)
+        INSERT INTO benedict_room_records (project, library, room, question, query, answer, source, at, kind)
+        SELECT project, library, room, question, query, 'read entities/garden.md', 'entities/garden.md', at, kind
+        FROM benedict_room_records, n WHERE query='work/' || ?1 AND answer LIKE 'The spare line%'",
+        [&work],
+    )
+    .unwrap();
+    let found = ok(data, &["search", "--session", "s2", "violet key"]);
+    let rows = found["worked"].as_array().unwrap_or_else(|| panic!("{found}"));
+    assert!(rows.iter().any(|r| r["answer"].as_str().unwrap_or("").contains("violet key")), "{found}");
+}
+
 /// A session that opens another session's work to read it is kept: activity shows which session opened which work,
 /// and a note or a read on a named work keeps the session that wrote it, so the share of works a later session went on
 /// from is counted from the library's records alone.

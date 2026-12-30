@@ -11,6 +11,37 @@ fn crate_version(manifest: &Path) -> String {
     line.trim_start_matches("version = \"").trim_end_matches('"').to_string()
 }
 
+/// The changelog is published as it is written from 0.7.0 on: numbers of issues belong to the tracker of whoever fixed them.
+#[test]
+fn the_changelog_names_no_issue_number() {
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("CHANGELOG.md")).unwrap();
+    let number = regex::Regex::new(r"\(#\d+|[\s,]#\d+").unwrap();
+    let found: Vec<_> = text.lines().take_while(|l| !l.starts_with("## [0.6.0]")).filter(|l| number.is_match(l)).collect();
+    assert!(found.is_empty(), "say it in the commit and the pull request instead:\n{}", found.join("\n"));
+}
+
+/// The notes of a release are the sections since the last published version: 0.7.10 tells what 0.7.1 to 0.7.10 changed.
+#[cfg(unix)]
+#[test]
+fn release_notes_hold_every_section_since_the_last_published_version() {
+    use std::io::Write;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(".github/release-notes.sh");
+    let notes = |version: &str, last: &str| {
+        let mut child = Command::new("bash")
+            .args([script.to_str().unwrap(), version, last])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let text = "# Changelog\n\n## [Unreleased]\n\n## [0.7.10] - d\n\nten\n\n## [0.7.9] - d\n\nnine\n\n## [0.7.1] - d\n\none\n\n## [0.7.0] - d\n\nzero\n";
+        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(notes("0.7.10", "0.7.0"), "\nten\n\n## [0.7.9] - d\n\nnine\n\n## [0.7.1] - d\n\none\n\n");
+    assert_eq!(notes("0.7.0", "0.6.0"), "\nzero\n");
+    assert_eq!(notes("0.7.20", "0.7.10"), "", "a version without a section has no notes");
+}
+
 #[test]
 fn every_crate_the_changelog_and_the_cli_name_one_version() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

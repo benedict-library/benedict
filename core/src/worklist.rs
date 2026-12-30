@@ -2,7 +2,7 @@
 //! librarian room of the library it belongs to: a wiki link that names no document, several pages under one title,
 //! and whatever the operator's check command reports. An item is one record when it is found and one when it is no
 //! longer found, so the room holds the list as it is now and its history.
-use crate::{links, local, pick, records, shelf, sorting};
+use crate::{links, local, passage, pick, records, shelf, sorting};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,10 +30,16 @@ const RETRY_CYCLES: u32 = 3;
 const HOW_FIX: &str = "Change the pages of the wiki so the librarian no longer finds this item. broken_link: point each \
 missing [[link]] at the document it means (by its path, file name or title) or, when no document is meant, keep the \
 words without the brackets. same_title: keep one page under the title and give the others their own titles, or merge \
-them. Another kind: do what its detail asks. The next look of the librarian checks the change and closes the item.";
+them; a page's title is its first `# ` heading, and the title of its front matter only when it has none, so change both. \
+new_source: read the original and write what it says into the wiki. Look first for the page about the same thing and add to \
+it; write a page only when there is none. Write nothing the original does not say, and name the original in the page's `sources`. \
+When nothing in it is worth a page, settle it with `librarian --work-answer` and say why. \
+Another kind: do what its detail asks. The next look of the librarian checks the change and closes the item.";
 /// The kinds code finds. The check command reports the other kinds.
 const BROKEN_LINK: &str = "broken_link";
 const SAME_TITLE: &str = "same_title";
+/// An original on the shelf that no page of knowledge names as its source.
+pub(crate) const NEW_SOURCE: &str = "new_source";
 
 struct Item {
     kind: String,
@@ -54,7 +60,9 @@ impl Item {
 /// that answered, so a command that failed or is not set closes nothing.
 pub fn step(config: &Path, key: &str, interval: Duration) -> Result<Value> {
     let mut found = BTreeMap::new();
-    for item in by_code(config, key)? {
+    let limit = source_limit()?;
+    let (items, sources) = by_code(config, key, limit > 0)?;
+    for item in items {
         found.insert(item.title(), item);
     }
     let mut out = json!({});
@@ -75,6 +83,11 @@ pub fn step(config: &Path, key: &str, interval: Duration) -> Result<Value> {
     // open or change is read once more, so a link fixed during the look does not come back.
     let (_, wiki) = local::selection(config, Some(key))?;
     found.retain(|title, item| open.get(title).is_some_and(|was| was["detail"] == item.detail) || still(&wiki, item));
+    // What is open stays while no page names it; new ones fill the places left.
+    let hands = sorting::hands(key)?;
+    let mut sources: Vec<Item> = sources.into_iter().filter(|item| !sorting::settled(hands.get(&item.title()), &item.detail)).collect();
+    sources.sort_by_key(|item| !open.contains_key(&item.title()));
+    found.extend(sources.into_iter().take(limit).map(|item| (item.title(), item)));
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let (mut opened, mut updated, mut closed) = (0u64, 0u64, 0u64);
     for (title, item) in &found {
@@ -262,6 +275,26 @@ fn named(path: &str) -> Vec<String> {
     vec![fold(path), fold(&bare(path)), fold(file), fold(&bare(file))]
 }
 
+/// The next link of a line: where it starts, what stands between its brackets, and where the text after it starts. A
+/// name may hold brackets of its own, as [[[Notice] Plan]] or [[Patent[2020-1]]]; a bracket with no partner before the
+/// name belongs to the text around the link.
+pub(crate) fn next_link(text: &str) -> Option<(usize, &str, usize)> {
+    let open = |s: &str| s.matches('[').count() > s.matches(']').count();
+    let first = text.find("[[")? + 2;
+    let mut end = first + text[first..].find("]]")?;
+    let mut from = first + text[first..end].rfind("[[").map_or(0, |k| k + 2);
+    while text[from..end].starts_with('[') && open(&text[from..end]) {
+        if text[from + 1..end].contains('[') && text[end + 2..].starts_with(']') {
+            break;
+        }
+        from += 1;
+    }
+    if open(&text[from..end]) && text[end + 2..].starts_with(']') {
+        end += 1;
+    }
+    Some((from - 2, &text[from..end], end + 2))
+}
+
 /// The names a page links to with [[name]], [[name|label]] or [[name#heading]], in the order written. In a table the
 /// bar is written \|, so [[name\|label]] names name. Code, fenced or in a span, is not read: a shell test such as
 /// [[ -f file ]] is not a link.
@@ -279,11 +312,8 @@ fn linked(text: &str) -> Vec<String> {
         // Every second piece between backticks is a code span.
         for prose in line.split('\u{60}').step_by(2) {
             let mut rest = prose;
-            while let Some(start) = rest.find("[[") {
-                rest = &rest[start + 2..];
-                let Some(end) = rest.find("]]") else { break };
-                let inner = rest[..end].rsplit("[[").next().unwrap_or_default();
-                rest = &rest[end + 2..];
+            while let Some((_, inner, end)) = next_link(rest) {
+                rest = &rest[end..];
                 let name = inner.split(['|', '#']).next().unwrap_or_default().trim().trim_end_matches('\\').trim_end();
                 if !name.is_empty() && !names.iter().any(|n| n == name) {
                     names.push(name.to_owned());
@@ -292,6 +322,106 @@ fn linked(text: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// How many originals that no page names are open at once. Unset or 0: they are not looked for.
+fn source_limit() -> Result<usize> {
+    match pick::setting("LIBRARY_SOURCE_LIMIT")? {
+        Some(v) => v.trim().parse().map_err(|_| "LIBRARY_SOURCE_LIMIT must be a whole number".into()),
+        None => Ok(0),
+    }
+}
+
+/// What a page names as its sources: the `sources` of its front matter, its links of both forms and its code spans. A
+/// name may carry the lines it speaks of, as notes.txt:12 or notes.txt#L3-9.
+fn cited(text: &str) -> Vec<String> {
+    let mut names = linked(text);
+    if let Some(rest) = text.strip_prefix("---\n")
+        && let Some(end) = rest.find("\n---")
+    {
+        let mut inside = false;
+        for line in rest[..end].lines() {
+            let value = if let Some(value) = line.strip_prefix("sources:").or_else(|| line.strip_prefix("source:")) {
+                inside = true;
+                value.trim()
+            } else if let Some(value) = line.trim_start().strip_prefix("- ").filter(|_| inside) {
+                value.trim()
+            } else {
+                inside = false;
+                continue;
+            };
+            match serde_json::from_str::<Vec<String>>(value) {
+                Ok(list) => names.extend(list),
+                Err(_) if value.starts_with('[') => names.extend(value.trim_matches(['[', ']']).split(',').map(unquoted)),
+                Err(_) => names.push(unquoted(value)),
+            }
+        }
+    }
+    for line in text.lines() {
+        names.extend(line.split('\u{60}').skip(1).step_by(2).map(str::to_owned));
+        names.extend(line.split("](").skip(1).map(|rest| target(rest).to_owned()));
+    }
+    names.iter().map(|name| without_lines(name).to_owned()).collect()
+}
+
+/// Where a written link goes, from the text after its `](`: up to the bracket that closes it.
+fn target(rest: &str) -> &str {
+    if let Some(inner) = rest.strip_prefix('<') {
+        return inner.split('>').next().unwrap_or(inner);
+    }
+    let mut depth = 0;
+    let end = rest.find(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth < 0
+    });
+    rest[..end.unwrap_or(rest.len())].trim()
+}
+
+fn without_lines(name: &str) -> &str {
+    let lines = |tail: &str| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-');
+    match name.rsplit_once("#L").or_else(|| name.rsplit_once(':')) {
+        Some((path, tail)) if lines(tail) => path,
+        _ => name,
+    }
+}
+
+fn unquoted(value: &str) -> String {
+    value.trim().trim_matches(['"', '\'']).trim().to_owned()
+}
+
+/// A path and every shorter path it ends in, down to the file name.
+fn endings(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(path).chain(path.match_indices('/').map(|(at, _)| &path[at + 1..]))
+}
+
+/// How many of the paths have each ending.
+fn shared<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, usize> {
+    let mut count = BTreeMap::new();
+    for ending in paths.flat_map(endings) {
+        *count.entry(ending).or_default() += 1;
+    }
+    count
+}
+
+/// The originals no page names. A page names one by its shelf path or by an ending of it, down to the file name, that
+/// no other original has; it names a folder of originals the same way. `shelves` are the names of the shelves: a whole
+/// shelf is not a source.
+fn unnamed(originals: Vec<(String, String)>, named: &BTreeSet<String>, folders: &BTreeSet<String>, shelves: &[String]) -> Vec<Item> {
+    let paths: Vec<String> = originals.iter().map(|(path, _)| fold(path.strip_prefix("shelf:").unwrap_or(path))).collect();
+    let over = |path: &'_ str| -> Vec<String> {
+        path.match_indices('/').map(|(at, _)| path[..at].to_owned()).filter(|folder| !shelves.contains(folder)).collect()
+    };
+    let all: BTreeSet<String> = paths.iter().flat_map(|path| over(path)).collect();
+    let (files, dirs) = (shared(paths.iter().map(String::as_str)), shared(all.iter().map(String::as_str)));
+    let is_in = |path: &str, count: &BTreeMap<&str, usize>, names: &BTreeSet<String>| {
+        names.contains(path) || endings(path).any(|end| count[end] == 1 && names.contains(end))
+    };
+    originals
+        .iter()
+        .zip(&paths)
+        .filter(|(_, path)| !is_in(path, &files, named) && !over(path).iter().any(|folder| is_in(folder, &dirs, folders)))
+        .map(|((path, text), _)| Item { kind: NEW_SOURCE.into(), target: path.clone(), detail: json!({"text": text}), by: "code" })
+        .collect()
 }
 
 /// A link the list leaves alone: an address, or a file that is not a page. The index holds the text of shelf
@@ -305,22 +435,58 @@ fn outside(name: &str) -> bool {
 }
 
 /// What code finds in the pages of knowledge (not shelf originals, not filed answers): links that name no document
-/// by its path, file name or title, and titles more than one page has.
-fn by_code(config: &Path, key: &str) -> Result<Vec<Item>> {
+/// by its path, file name or title, and titles more than one page has. When `sources` are looked for, also the
+/// originals no page names, each with the hash of its text.
+fn by_code(config: &Path, key: &str, sources: bool) -> Result<(Vec<Item>, Vec<Item>)> {
+    let (mut originals, mut cites, mut folders) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     let mut names = BTreeSet::new();
     let mut titles = BTreeSet::new();
     let mut pages: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
-    local::each_page(config, key, &mut |path, text| {
+    let mut original = |path: String, hash: String| {
+        if sources && passage::parse(&path).is_none() {
+            originals.push((path, hash));
+        }
+    };
+    let mut page = |path: String, text: String| {
         names.extend(named(&path));
         if let Some(title) = local::title(&text) {
             titles.insert(same(title));
         }
         if links::page(&path) {
+            if sources {
+                for name in cited(&text) {
+                    let name = fold(name.strip_prefix("shelf:").unwrap_or(&name));
+                    cites.extend(endings(&name).map(str::to_owned));
+                    // A folder is written as a path; a plain word or a web address is not one.
+                    if name.contains('/') && !name.contains("://") {
+                        folders.extend(endings(name.trim_end_matches('/')).map(str::to_owned));
+                    }
+                }
+            }
             let title = local::title(&text).map(str::to_owned);
             pages.push((path, linked(&text), title));
         }
+    };
+    let shelf = local::each_page_beside_index(config, key, &mut |path, text| {
+        page(path, text);
         Ok(())
     })?;
+    match shelf {
+        Some(shelf) => {
+            for local::Original { path, title, hash } in shelf {
+                names.extend(named(&path));
+                titles.insert(same(&title));
+                original(path, hash);
+            }
+        }
+        None => local::each_page(config, key, &mut |path, text| {
+            if path.starts_with("shelf:") {
+                original(path.clone(), local::hash_of(&text));
+            }
+            page(path, text);
+            Ok(())
+        })?,
+    }
     let mut items = Vec::new();
     let mut titled: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
     for (path, links, title) in &pages {
@@ -343,7 +509,11 @@ fn by_code(config: &Path, key: &str) -> Result<Vec<Item>> {
         let paths: Vec<&str> = group.iter().map(|(path, _)| *path).collect();
         items.push(Item { kind: SAME_TITLE.into(), target: group[0].1.to_owned(), detail: json!({"pages": paths}), by: "code" });
     }
-    Ok(items)
+    let shelves = match local::Registry::open(config)?.shelf(key)? {
+        Some(shelf::Shelf::Named(list)) => list.iter().map(|(name, _)| fold(name)).collect(),
+        _ => Vec::new(),
+    };
+    Ok((items, unnamed(originals, &cites, &folders, &shelves)))
 }
 
 /// What the operator's command reports. It reads {"library", "wiki"} as JSON on standard input and prints as its last
@@ -361,7 +531,7 @@ fn by_command(command: &str, config: &Path, key: &str, cap: Duration) -> Result<
             if kind.contains(char::is_whitespace) {
                 return Err(format!("a check item's kind is one word: {kind:?}"));
             }
-            if [BROKEN_LINK, SAME_TITLE].contains(&kind) {
+            if [BROKEN_LINK, SAME_TITLE, NEW_SOURCE].contains(&kind) {
                 return Err(format!("the check command reported {kind}, a kind the librarian finds itself"));
             }
             Ok(Item { kind: kind.to_owned(), target: target.to_owned(), detail: row["detail"].clone(), by: "command" })
@@ -380,6 +550,24 @@ mod tests {
             "See [[a]], [[b|label]], [[c#part]] and [[a]].\n{fence}\n[[ -f x ]]\n{fence}\nA \u{60}[[span]]\u{60} and [[#here]].\n"
         );
         assert_eq!(linked(&text), ["a", "b", "c"]);
+    }
+
+    /// A document may be called "[Notice] Plan" or "Patent[2020-1]". The list and the repair must read the same name,
+    /// or the item stays open every night.
+    #[test]
+    fn names_that_hold_brackets_are_listed_and_repaired_alike() {
+        for (line, name, plain) in [
+            ("- [[[Notice] Plan 1]] x", "[Notice] Plan 1", "- [Notice] Plan 1 x"),
+            ("- [[Patent[2020-1]]] x", "Patent[2020-1]", "- Patent[2020-1] x"),
+            ("- [[[A] Patent[2020-1]]] x", "[A] Patent[2020-1]", "- [A] Patent[2020-1] x"),
+            ("1 [[[Common]] stock]", "Common", "1 [Common stock]"),
+            ("[[[[Deal]] paper]]", "Deal", "[[Deal paper]]"),
+            ("- [[a|[b] c]]", "a", "- [b] c"),
+        ] {
+            assert_eq!(linked(line), [name], "{line}");
+            let picks = BTreeMap::from([(name.to_owned(), None)]);
+            assert_eq!(sorting::relink(line, &picks).0, plain, "{line}");
+        }
     }
 
     #[test]

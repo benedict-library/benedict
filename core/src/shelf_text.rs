@@ -3,11 +3,12 @@
 //! keeps the text in the database. The index then holds each as a `shelf:<path>` document like a
 //! text original, and vectors are made from it, so a search finds what is inside these originals.
 //! `LIBRARY_SHELF_READ` names the extensions to read (none by default);
-//! `LIBRARY_SHELF_PRIVATE` is a pattern of paths kept by name only (personal papers).
+//! `LIBRARY_SHELF_PRIVATE` is a pattern of paths kept by name only (personal papers), and `LIBRARY_SHELF_PRIVATE_EXCEPT` one
+//! of file names that are read all the same.
 //! Originals without text to read are kept by their name, folders, size and time: `LIBRARY_SHELF_PICTURES` names the
 //! extensions of pictures, whose vector is also made from what they show (`vectors`), and `LIBRARY_SHELF_NAMES` those of
 //! other media (video, audio, mail, fonts, design files).
-use crate::index_store::{SCOPE, WRITE_WAIT, has_table, sql_error};
+use crate::index_store::{SCOPE, has_table, sql_error};
 use crate::records::{Database, backend, project, sqlite};
 use crate::vectors::{Place, Store};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -176,9 +177,11 @@ fn read_original(root: &crate::shelf::Shelf, name: &str, pages: usize, pace: &mu
         crate::shelf::Original::Text(text, _) => return Ok(text),
     };
     let archive = name.to_ascii_lowercase().ends_with(".zip");
+    // Each page of an archive, and of a mail after the first, is a whole file.
+    let holds_files = archive || crate::shelf::is_mail(name);
     let mut out = String::new();
     for (i, range) in groups(name, pages).iter().enumerate() {
-        let units = crate::shelf::page_count(range).unwrap_or(1) * if archive { ARCHIVE_FILE_PAGES } else { 1 };
+        let units = crate::shelf::page_count(range).unwrap_or(1) * if holds_files { ARCHIVE_FILE_PAGES } else { 1 };
         let part = match read_part(&bytes, name, range, units, pace)? {
             Ok(Some(part)) => part,
             Ok(None) => return Err("no reader: set BENEDICT_READER or BENEDICT_KORDOC".into()),
@@ -200,6 +203,160 @@ fn read_original(root: &crate::shelf::Shelf, name: &str, pages: usize, pace: &mu
     Ok(out.chars().take(MAX_CHARS).collect())
 }
 
+/// The extensions the operator named, each with how its originals are kept.
+fn ways() -> Vec<(String, Way)> {
+    [
+        ("LIBRARY_SHELF_READ", Way::Read),
+        ("LIBRARY_SHELF_PICTURES", Way::Picture),
+        ("LIBRARY_SHELF_NAMES", Way::Name),
+    ]
+    .into_iter()
+    .flat_map(|(setting, way)| extensions(setting).into_iter().map(move |e| (e, way)))
+    .collect()
+}
+
+/// How an original is kept; None when no setting names its extension.
+fn way_of(ways: &[(String, Way)], path: &str) -> Option<Way> {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    ways.iter().find(|(e, _)| *e == ext || e == "*").map(|(_, way)| *way)
+}
+
+/// The originals kept by name only: those whose path `LIBRARY_SHELF_PRIVATE` matches (personal papers), but for those
+/// whose own file name `LIBRARY_SHELF_PRIVATE_EXCEPT` matches (a contract filed among them).
+pub(crate) struct Private {
+    pattern: Regex,
+    except: Option<Regex>,
+}
+
+impl Private {
+    pub(crate) fn pattern(&self) -> &str {
+        self.pattern.as_str()
+    }
+
+    pub(crate) fn hides(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.pattern.is_match(path) && !self.except.as_ref().is_some_and(|e| e.is_match(name))
+    }
+}
+
+pub(crate) fn private() -> Result<Option<Private>> {
+    private_by(&|setting| Ok(std::env::var(setting).ok()))
+}
+
+/// The same before originals leave the library: a shell that did not read the library's settings file has no such
+/// variable, so the file is looked at too.
+pub(crate) fn private_of(config: &std::path::Path) -> Result<Option<Private>> {
+    let file = config.with_file_name("settings.env");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
+    private_by(&|setting| match std::env::var(setting) {
+        Ok(p) if !p.trim().is_empty() => Ok(Some(p)),
+        _ => in_settings(&text, setting).map_err(|e| format!("{}: {e}", file.display())),
+    })
+}
+
+/// The value a settings file gives a name, last line first. On Linux and macOS a shell reads that file, so a value the
+/// shell would change is refused, not guessed at; on Windows a line is a value as it stands.
+fn in_settings(text: &str, setting: &str) -> Result<Option<String>> {
+    let value = text.lines().rev().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("export ").unwrap_or(line).trim_start().strip_prefix(setting)?.strip_prefix('=')
+    });
+    let Some(value) = value else { return Ok(None) };
+    let inside = |quote: char| value.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)).filter(|v| !v.contains(quote));
+    if let Some(value) = inside('\'') {
+        return Ok(Some(value.to_owned()));
+    }
+    let (value, changed) = match inside('"') {
+        Some(value) => (value, value.contains(['\\', '$', '`'])),
+        None => (value, value.contains(|c: char| c.is_whitespace() || "\\$`'\"|&;()<>*?[#~".contains(c))),
+    };
+    if changed && !cfg!(windows) {
+        return Err(format!("write the value of {setting} in single quotes, so that it is known what stays"));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn private_by(setting: &dyn Fn(&str) -> Result<Option<String>>) -> Result<Option<Private>> {
+    let read = |name: &str| match setting(name)? {
+        Some(p) if !p.trim().is_empty() => Regex::new(&p).map(Some).map_err(|e| format!("{name}: {e}")),
+        _ => Ok(None),
+    };
+    let except = read("LIBRARY_SHELF_PRIVATE_EXCEPT")?;
+    Ok(read("LIBRARY_SHELF_PRIVATE")?.map(|pattern| Private { pattern, except }))
+}
+
+/// Read one original the way its extension says and keep what was read. Gives the status it is kept with.
+#[allow(clippy::too_many_arguments)]
+fn take(
+    pace: &mut Pace,
+    root: &crate::shelf::Shelf,
+    private: Option<&Private>,
+    way: Way,
+    pages: usize,
+    p: &str,
+    size: i64,
+    mtime: i64,
+) -> Result<String> {
+    let (status, text) = if private.is_some_and(|r| r.hides(p)) {
+        ("private".to_string(), String::new())
+    } else if way == Way::Picture {
+        ("picture".to_string(), known(p, Way::Picture, size, mtime))
+    } else if way == Way::Name {
+        ("name".to_string(), known(p, Way::Name, size, mtime))
+    } else {
+        match read_original(root, p, pages, pace) {
+            Ok(text) => ("read".to_string(), text),
+            Err(e) => (format!("failed: {}", e.chars().take(200).collect::<String>()), String::new()),
+        }
+    };
+    let (size, mtime, at) = (size.to_string(), mtime.to_string(), Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+    pace.store.change(
+        &["INSERT INTO benedict_shelf_text (project, library, path, size, mtime, status, text, read_at)
+          VALUES (:'project', :'library', :'path', CAST(:'size' AS BIGINT), CAST(:'mtime' AS BIGINT), :'status', :'body', :'at')
+          ON CONFLICT (project, library, path) DO UPDATE SET
+          size=excluded.size, mtime=excluded.mtime, status=excluded.status, text=excluded.text, read_at=excluded.read_at"],
+        &[("path", p), ("size", &size), ("mtime", &mtime), ("status", &status), ("body", &text), ("at", &at)],
+    )?;
+    Ok(status)
+}
+
+/// Read one original now, without a walk over the shelf: the one an agent just wrote. The row is the one the next cycle
+/// would keep, so that cycle finds it read. Gives the path in the library's spelling and the status.
+pub(crate) fn read_one(shelf: &crate::shelf::Shelf, key: &str, name: &str) -> Result<(String, String)> {
+    let name = crate::shelf::compose_hangul(name);
+    let way = way_of(&ways(), &name)
+        .ok_or("no setting names this extension: LIBRARY_SHELF_READ, LIBRARY_SHELF_PICTURES or LIBRARY_SHELF_NAMES")?;
+    let (size, mtime) = crate::shelf::size_and_time(shelf, &name)?;
+    let project = project()?;
+    let mut pace = Pace::load(open(&project, key, true)?.ok_or("the shelf text database cannot be opened")?)?;
+    let pages = number("LIBRARY_SHELF_READ_PAGES", 20).max(1) as usize;
+    let status = take(&mut pace, shelf, private()?.as_ref(), way, pages, &name, size as i64, mtime)?;
+    if status.starts_with("failed") { Err(status) } else { Ok((name, status)) }
+}
+
+/// Forget the text of one original that is no longer on the shelf.
+pub(crate) fn forget_one(key: &str, name: &str) -> Result<()> {
+    let project = project()?;
+    let mut store = open(&project, key, true)?.ok_or("the shelf text database cannot be opened")?;
+    store.change(&[&format!("DELETE FROM benedict_shelf_text WHERE {SCOPE} AND path=:'path'")], &[("path", name)]).map(|_| ())
+}
+
+/// How many originals have no text, by the reason the reader gave: its code (`ZIP_BOMB`, `ENCRYPTED`), or the first words.
+fn reasons<'a>(failures: impl Iterator<Item = &'a str>) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    for status in failures {
+        let why = status.trim_start_matches("failed: ");
+        let code = why.split_once("\"code\":\"").and_then(|(_, rest)| rest.split_once('"')).map(|(code, _)| code);
+        let why = code.unwrap_or_else(|| why.split(':').next().unwrap_or(why));
+        *out.entry(why.to_string()).or_insert(0) += 1;
+    }
+    out
+}
+
 /// The librarian step: read the originals that are new or changed since the last cycle.
 pub fn refresh(config: &Path, key: &str) -> Value {
     match run(config, key) {
@@ -209,19 +366,9 @@ pub fn refresh(config: &Path, key: &str) -> Value {
 }
 
 fn run(config: &Path, key: &str) -> Result<Value> {
-    let ways: Vec<(String, Way)> = [
-        ("LIBRARY_SHELF_READ", Way::Read),
-        ("LIBRARY_SHELF_PICTURES", Way::Picture),
-        ("LIBRARY_SHELF_NAMES", Way::Name),
-    ]
-    .into_iter()
-    .flat_map(|(setting, way)| extensions(setting).into_iter().map(move |e| (e, way)))
-    .collect();
+    let ways = ways();
     let exts: Vec<String> = ways.iter().map(|(e, _)| e.clone()).collect();
-    let way = |path: &str| {
-        let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        ways.iter().find(|(e, _)| *e == ext || e == "*").map_or(Way::Read, |(_, way)| *way)
-    };
+    let way = |path: &str| way_of(&ways, path).unwrap_or(Way::Read);
     if exts.is_empty() {
         return Ok(json!({"status":"not_configured"}));
     }
@@ -229,10 +376,7 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     let Some(root) = reg.shelf(key)? else {
         return Ok(json!({"status":"not_configured","reason":"the library has no shelf"}));
     };
-    let private = match std::env::var("LIBRARY_SHELF_PRIVATE") {
-        Ok(p) if !p.trim().is_empty() => Some(Regex::new(&p).map_err(|e| format!("LIBRARY_SHELF_PRIVATE: {e}"))?),
-        _ => None,
-    };
+    let private = private()?;
     let started = Instant::now();
     let budget = Duration::from_secs(number("LIBRARY_SHELF_READ_SECONDS", 900));
     let pages = number("LIBRARY_SHELF_READ_PAGES", 20).max(1) as usize;
@@ -264,10 +408,13 @@ fn run(config: &Path, key: &str) -> Result<Value> {
             && DateTime::parse_from_rfc3339(read_at)
                 .map_or(true, |t| now.signed_duration_since(t).to_std().unwrap_or_default() >= RETRY)
     };
+    // The pattern may have changed since an original was taken: one it no longer covers is read, and one it covers now
+    // is kept by name only.
+    let hidden = |p: &str| private.as_ref().is_some_and(|r| r.hides(p));
     let mut todo: Vec<&(String, i64, i64)> = files
         .iter()
         .filter(|(p, size, mtime)| match have.get(p) {
-            Some((s, m, status, read_at)) => (s, m) != (size, mtime) || due(status, read_at) || !way(p).kept(status),
+            Some((s, m, status, read_at)) => (s, m) != (size, mtime) || due(status, read_at) || !way(p).kept(status) || (status == "private") != hidden(p),
             None => true,
         })
         .collect();
@@ -278,40 +425,21 @@ fn run(config: &Path, key: &str) -> Result<Value> {
         if started.elapsed() >= budget {
             break;
         }
-        let (status, text) = if private.as_ref().is_some_and(|r| r.is_match(p)) {
-            kept_private += 1;
-            ("private".to_string(), String::new())
-        } else if way(p) == Way::Picture {
-            pictures += 1;
-            ("picture".to_string(), known(p, Way::Picture, *size, *mtime))
-        } else if way(p) == Way::Name {
-            names += 1;
-            ("name".to_string(), known(p, Way::Name, *size, *mtime))
-        } else {
-            match read_original(&root, p, pages, &mut pace) {
-                Ok(text) => {
-                    read += 1;
-                    ("read".to_string(), text)
-                }
-                Err(e) => {
-                    failed += 1;
-                    (format!("failed: {}", e.chars().take(200).collect::<String>()), String::new())
-                }
-            }
-        };
-        let (size, mtime, at) = (size.to_string(), mtime.to_string(), Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
-        pace.store.change(
-            &["INSERT INTO benedict_shelf_text (project, library, path, size, mtime, status, text, read_at)
-             VALUES (:'project', :'library', :'path', CAST(:'size' AS BIGINT), CAST(:'mtime' AS BIGINT), :'status', :'body', :'at')
-             ON CONFLICT (project, library, path) DO UPDATE SET
-             size=excluded.size, mtime=excluded.mtime, status=excluded.status, text=excluded.text, read_at=excluded.read_at"],
-            &[("path", p.as_str()), ("size", &size), ("mtime", &mtime), ("status", &status), ("body", &text), ("at", &at)],
-        )?;
+        let status = take(&mut pace, &root, private.as_ref(), way(p), pages, p, *size, *mtime)?;
+        match status.as_str() {
+            "private" => kept_private += 1,
+            "picture" => pictures += 1,
+            "name" => names += 1,
+            "read" => read += 1,
+            _ => failed += 1,
+        }
         done += 1;
     }
     let left = todo.len() - done;
+    let failures = pace.store.list_with(&["status"], "benedict_shelf_text", "AND status LIKE 'failed%'", &[])?;
+    let unread = reasons(failures.iter().filter_map(|row| row.first()).map(String::as_str));
     Ok(json!({"status": if left > 0 { "partial" } else { "ok" }, "originals": files.len(), "read": read,
-        "pictures": pictures, "names": names, "private": kept_private, "failed": failed, "left": left, "removed": gone.len(),
+        "pictures": pictures, "names": names, "private": kept_private, "failed": failed, "unread": unread, "left": left, "removed": gone.len(),
         "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0}))
 }
 
@@ -321,7 +449,6 @@ fn open<'a>(project: &'a str, key: &'a str, write: bool) -> Result<Option<Store<
     let database = match backend()? {
         Database::Sqlite(path) => {
             let db = sqlite(&path, write)?;
-            db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
             if write {
                 db.execute_batch(SCHEMA).map_err(sql_error)?;
             } else if !has_table(&db, "benedict_shelf_text")? {
@@ -355,6 +482,19 @@ pub(crate) fn pictures(key: &str) -> Result<HashSet<String>> {
     Ok(rows.into_iter().filter_map(|mut row| row.pop()).collect())
 }
 
+/// When each original that is not text was read, and its modified time in seconds. A file copied to the shelf keeps the
+/// time it was made: of 87 originals one day brought, 33 were older than a week. The day it was read is the day it came.
+pub(crate) fn times(key: &str) -> Result<HashMap<String, (String, i64)>> {
+    let project = project()?;
+    let Some(store) = open(&project, key, false)? else { return Ok(HashMap::new()) };
+    let rows = store.list_with(&["path", "read_at", "mtime"], "benedict_shelf_text", "", &[])?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| <[String; 3]>::try_from(row).ok())
+        .filter_map(|[path, read_at, mtime]| Some((path, (read_at, mtime.parse().ok()?))))
+        .collect())
+}
+
 /// The indexed text of a shelf original: a text original as it is, another as the librarian read it.
 pub(crate) fn text(root: &crate::shelf::Shelf, key: &str, name: &str) -> Result<String> {
     // A passage is those lines of its original.
@@ -374,6 +514,28 @@ fn stored(key: &str, name: &str) -> Option<String> {
         .list_with(&["text"], "benedict_shelf_text", &format!("AND path=:'path' AND {INDEXED}"), &[("path", name)])
         .ok()?;
     rows.into_iter().next()?.into_iter().next().map(|t| document(name, &t))
+}
+
+/// The kept texts of several originals in one query, by path. Asked one by one, each took a database client of its own
+/// (70 ms on PostgreSQL), and a search whose hits were all shelf originals spent over a second on them.
+pub(crate) fn stored_many(key: &str, names: &[String]) -> HashMap<String, String> {
+    let read = || -> Result<Vec<Vec<String>>> {
+        let project = project()?;
+        let Some(store) = open(&project, key, false)? else { return Ok(Vec::new()) };
+        let ids: Vec<String> = (0..names.len()).map(|i| format!("path{i}")).collect();
+        let values: Vec<(&str, &str)> = ids.iter().map(String::as_str).zip(names.iter().map(String::as_str)).collect();
+        let list = ids.iter().map(|id| format!(":'{id}'")).collect::<Vec<_>>().join(",");
+        store.list_with(&["path", "text"], "benedict_shelf_text", &format!("AND path IN ({list}) AND {INDEXED}"), &values)
+    };
+    if names.is_empty() {
+        return HashMap::new();
+    }
+    read()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| <[String; 2]>::try_from(row).ok())
+        .map(|[path, text]| { let text = document(&path, &text); (path, text) })
+        .collect()
 }
 
 fn text_with(root: &crate::shelf::Shelf, name: &str, stored: impl FnOnce() -> Option<String>) -> Result<String> {
