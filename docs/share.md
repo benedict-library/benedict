@@ -3,30 +3,38 @@
 `benedict share` puts a library's documents in a private git repository, for someone else's library to read. It needs git
 and a repository of its own that is empty and private, on GitHub or another git server.
 
-## What is shared
-
-Choose it the first time. It is remembered for that repository, and nothing is sent before it is chosen.
-
-| `--scope` | What goes |
-|---|---|
-| `wiki` | the pages the library made (`wiki/`): articles, saved answers, skills. They may quote the originals. |
-| `wiki+shelf` | those and the text originals of the shelf (`shelf/`, md and txt) |
-
-Other originals such as PDF files stay, and so do those `LIBRARY_SHELF_PRIVATE` keeps by name only; the answer counts them
-as `originals_left` (not for a shelf that is a git project). The pattern is read from the shell or the library's
-`settings.env`, and `kept_by_name` in the answer shows it: `null` means that no original is kept by name. A library this one
-follows is not shared again. Records of the reading and meeting rooms are never shared.
-
 ## Share
 
 ```bash
-benedict share --check --scope wiki https://github.com/OWNER/NAME.git   # what would go and what would stay; sends nothing
-benedict share --scope wiki https://github.com/OWNER/NAME.git           # share
-benedict share https://github.com/OWNER/NAME.git                        # share again after the library changed
+gh repo create NAME --private                                      # an empty private repository, made any way you like
+benedict share https://github.com/OWNER/NAME.git                   # the first time: shows what would go, sends nothing
+benedict share --yes https://github.com/OWNER/NAME.git             # send it as shown
+benedict share https://github.com/OWNER/NAME.git                   # from then on: share again after the library changed
 ```
 
-Give `--library KEY` for a library other than the central one. The exit code is 0 when everything went, 1 when some
-documents were held and the rest went, and 2 when nothing was sent.
+The first answer has everything one question needs: `scope` (what goes), `shared` (how many documents), `held` (which stay
+and why) and `next`. An agent shows these to the library's owner, asks once whether to share it like this, and gives the same
+command with `--yes`. What is held stays out by itself, so it needs no question of its own. A repository that would be
+refused is refused before the question.
+
+Give `--library KEY` for a library other than the central one. `--check` looks without the network and sends nothing, also
+later on. `sent` in the answer says whether anything went. The exit code is 0 when no document was held, 1 when some were
+and 2 when the sharing was refused.
+
+## What is shared
+
+A library with a shelf shares its pages and its text originals, one without a shelf its pages. `--scope` says it otherwise,
+and is a yes by itself. The scope is remembered for that repository, so a shelf added later does not widen it.
+
+| `--scope` | What goes |
+|---|---|
+| `wiki` | the pages the library made (`wiki/`, md and txt): articles, saved answers, skills. They may quote the originals. |
+| `wiki+shelf` | those and the text originals of the shelf (`shelf/`, md and txt). Without a shelf the pages go alone, and the answer has `"shelf": "none"`. |
+
+Other files in the wiki, such as pictures and data files, stay; `files_left` counts them. Other originals such as PDF files
+stay, and so do those `LIBRARY_SHELF_PRIVATE` keeps by name only; the answer counts them as `originals_left` (not for a shelf
+that is a git project). The pattern is read from the shell or the library's `settings.env`, and `kept_by_name` in the answer
+shows it: `null` means that no original is kept by name. A library this one follows is not shared again. Records of the reading and meeting rooms are never shared.
 
 ## What stays
 
