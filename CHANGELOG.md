@@ -56,6 +56,7 @@ A library can be shared through a private git repository, many can search at onc
 - A record written while another process writes the SQLite database waits until it is free; it gave up after 10 seconds.
 - The room's memory no longer grows with the clients it serves on Linux.
 - What an agent saves, or keeps in a reading room or a meeting room, through a gate that gives no challenge (a relay in front of a library on another computer) goes with the agent's name (`"agent"`), so the record there can say who kept it.
+- Removing Benedict on Windows leaves the user's `Path` as it was before, with the `;` it may end in.
 - On Windows the room reads the library's `settings.env`, as it does on Linux and macOS. Each line is taken as a value and never run. A library installed with `-Shared` reads them from `NAME.settings.env` beside its settings script.
 
 ## [0.6.0] - 2026-12-25

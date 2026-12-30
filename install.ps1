@@ -143,9 +143,9 @@ function Set-UserPath([bool]$add) {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
     try {
         $raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        $parts = @(($raw -split ';') | Where-Object { $_ -and $_ -ne $Bin })
-        if ($add) { $parts += $Bin }
-        $value = $parts -join ';'
+        # The rest stays to the letter: a Path often ends in ';', and removing gives back what was there before.
+        $value = @(($raw -split ';') | Where-Object { $_ -ne $Bin }) -join ';'
+        if ($add) { $value = if (-not $value) { $Bin } elseif ($value.EndsWith(';')) { "$value$Bin;" } else { "$value;$Bin" } }
         if ($value -ne $raw) { $key.SetValue('Path', $value, [Microsoft.Win32.RegistryValueKind]::ExpandString) }
     } finally {
         $key.Close()
