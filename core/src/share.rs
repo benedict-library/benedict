@@ -1,7 +1,8 @@
 //! `benedict share`: put a library's documents in a private git repository for someone else to read (docs/share.md).
-//! What is shared is chosen the first time, with `--scope`: the pages the library made, or those and the text originals
-//! of its shelf. Every document is read once, checked and only then handed to git, so one that holds a secret value or
-//! personal data never enters the repository or its history. A repository anyone can read is refused each time.
+//! The first time it makes everything ready, shows it and waits for one yes (`--yes`): the pages the library made and,
+//! when it has a shelf, its text originals. `--scope` chooses otherwise. Every document is read once, checked and only
+//! then handed to git, so one that holds a secret value or personal data never enters the repository or its history. A
+//! repository anyone can read is refused each time.
 use crate::{files, local::Registry, redact, secrets, shelf::Shelf, shelf_git};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -19,8 +20,10 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 const BRANCH: &str = "refs/heads/main";
-const NO_SCOPE: &str = "say what to share: --scope wiki (the pages the library made; they may quote its originals) or \
-                        --scope wiki+shelf (those and the text originals of the shelf)";
+const SCOPES: &str = "what to share is --scope wiki (the pages the library made; they may quote its originals) or \
+                      --scope wiki+shelf (those and the text originals of the shelf)";
+const NEXT: &str = "nothing is sent yet: show the library's owner scope, shared and held in one question, and after a yes give \
+                    the same command with --yes; held documents and files_left stay either way, so they need no question of their own";
 
 /// One document as it was read: where it goes in the repository, and why it may not go.
 struct Document {
@@ -30,13 +33,22 @@ struct Document {
     lines: Vec<usize>,
 }
 
-fn options(args: &[String]) -> Result<(Option<String>, Vec<String>, bool, String)> {
-    let (mut scope, mut allow, mut check, mut repository) = (None, Vec::new(), false, None);
+struct Asked {
+    scope: Option<String>,
+    allow: Vec<String>,
+    check: bool,
+    yes: bool,
+    repository: String,
+}
+
+fn options(args: &[String]) -> Result<Asked> {
+    let (mut scope, mut allow, mut check, mut yes, mut repository) = (None, Vec::new(), false, false, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().cloned().ok_or(format!("missing value for {name}"));
         match arg.as_str() {
             "--check" => check = true,
+            "--yes" => yes = true,
             "--scope" => scope = Some(value("--scope")?),
             "--allow" => allow.push(value("--allow")?),
             other if other.starts_with('-') => return Err(format!("unknown option for share: {other}")),
@@ -47,9 +59,10 @@ fn options(args: &[String]) -> Result<(Option<String>, Vec<String>, bool, String
     if let Some(scope) = &scope
         && !["wiki", "wiki+shelf"].contains(&scope.as_str())
     {
-        return Err(NO_SCOPE.into());
+        return Err(SCOPES.into());
     }
-    Ok((scope, allow, check, repository.ok_or("share needs the REPOSITORY's address")?))
+    let repository = repository.ok_or("share needs the REPOSITORY's address")?;
+    Ok(Asked { scope, allow, check, yes, repository })
 }
 
 /// The page that shows whether anyone may read the repository; none for a folder on this computer.
@@ -151,8 +164,9 @@ fn look(name: &str, bytes: &[u8]) -> (Vec<&'static str>, Vec<usize>) {
     (why, lines)
 }
 
-/// Every file of the wiki but hidden ones, by its path in the wiki. A link is not followed: it may lead out of the library.
-fn wiki(root: &Path, inside: &str, found: &mut BTreeMap<String, Document>) -> Result<()> {
+/// The documents of the wiki (md and txt, as on a shelf), by their path in it, and in `left` how many other files stay.
+/// Hidden ones are not looked at. A link is not followed: it may lead out of the library.
+fn wiki(root: &Path, inside: &str, found: &mut BTreeMap<String, Document>, left: &mut usize) -> Result<()> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     let folder = root.join(inside);
     for entry in fs::read_dir(&folder).map_err(|e| failed(&folder, e))? {
@@ -165,7 +179,11 @@ fn wiki(root: &Path, inside: &str, found: &mut BTreeMap<String, Document>) -> Re
         let name = if inside.is_empty() { name } else { format!("{inside}/{name}") };
         let kind = entry.file_type().map_err(|e| failed(&path, e))?;
         if kind.is_dir() {
-            wiki(root, &name, found)?;
+            wiki(root, &name, found, left)?;
+            continue;
+        }
+        if !path.extension().is_some_and(|e| e == "md" || e == "txt") {
+            *left += 1;
             continue;
         }
         let (bytes, why, lines) = if kind.is_file() {
@@ -188,7 +206,7 @@ fn shelf(
     private: Option<&crate::shelf_text::Private>,
     found: &mut BTreeMap<String, Document>,
 ) -> Result<Option<usize>> {
-    let Some(shelf) = registry.shelf(key)? else { return Err("this library has no shelf; share it with --scope wiki".into()) };
+    let Some(shelf) = registry.shelf(key)? else { return Ok(Some(0)) };
     let row = &registry.rows[key];
     let followed: Vec<String> = match &shelf {
         Shelf::Named(shelves) => shelves
@@ -293,7 +311,7 @@ impl Store {
 }
 
 pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<(Value, i32)> {
-    let (scope, allow, check, repository) = options(args)?;
+    let Asked { scope, allow, check, yes, repository } = options(args)?;
     let registry = Registry::open(config)?;
     registry.simple()?;
     let key = registry.key(key)?;
@@ -315,11 +333,16 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<(Value, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(format!("{}: {e}", chosen.display())),
     };
-    let scope = scope.or_else(|| before["scope"].as_str().map(str::to_owned)).ok_or(NO_SCOPE)?;
+    let said = scope.or_else(|| before["scope"].as_str().map(str::to_owned));
+    let has_shelf = registry.shelf(key)?.is_some();
+    // Nobody has said yet what goes to this repository: it is all the library has, and it waits for a yes.
+    let ask = said.is_none() && !yes;
+    let scope = said.unwrap_or_else(|| if has_shelf { "wiki+shelf" } else { "wiki" }.to_owned());
     let mut allowed: Map<String, Value> = before["allowed"].as_object().cloned().unwrap_or_default();
 
     let mut documents = BTreeMap::new();
-    wiki(&root, "", &mut documents)?;
+    let mut left = 0;
+    wiki(&root, "", &mut documents, &mut left)?;
     let mut others = None;
     let mut kept_by_name = None;
     if scope == "wiki+shelf" {
@@ -340,6 +363,7 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<(Value, 
         "scope": scope,
         "shared": go.len(),
         "sent": false,
+        "files_left": left,
         "held": held.iter().map(|(name, d)| json!({
             "path": redact::mask_counted(&secrets::mask(name)).0, "why": d.why, "lines": d.lines,
         })).collect::<Vec<_>>(),
@@ -347,11 +371,17 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<(Value, 
     if let Some(others) = others {
         answer["originals_left"] = others.into();
     }
+    if scope == "wiki+shelf" {
+        answer["originals"] = go.iter().filter(|(_, d)| d.place.starts_with("shelf/")).count().into();
+        if !has_shelf {
+            answer["shelf"] = "none".into();
+        }
+    }
     if let Some(pattern) = kept_by_name {
         answer["kept_by_name"] = pattern.into();
     }
     if !held.is_empty() {
-        answer["hint"] = "a held document was not sent; take the value out, or ask the library's owner and share it as it is now with --allow PATH".into();
+        answer["hint"] = "a held document stays and the others go; to share it too, take the value out, or give --allow PATH when the library's owner wants it as it is now".into();
     }
     let code = i32::from(!held.is_empty());
     if check {
@@ -366,6 +396,10 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<(Value, 
         store.run(None, b"", &["init", "-q", "--bare"])?;
     }
     let tip = store.tip(&repository)?;
+    if ask {
+        answer["next"] = NEXT.into();
+        return Ok((answer, code));
+    }
     let choice = json!({"repository": repository, "scope": scope, "allowed": allowed});
     files::atomic(&chosen, format!("{choice:#}\n").as_bytes(), false)?;
 

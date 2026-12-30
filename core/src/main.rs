@@ -78,8 +78,9 @@ const HELP: &str = "Benedict — a library for agents and personas
   evaluate     check search results against known sources
   backup       snapshot or restore the wiki
   mask         mask personal data in a text or JSON Lines file (or standard input)
-  share        put the library's pages in a private git repository for someone else to read (--scope wiki, or
-               wiki+shelf with the originals); a document with a secret or personal data stays (docs/share.md)
+  share        put the library's pages, and the text originals of its shelf, in a private git repository for someone else
+               to read: the first time it shows them and waits for --yes; a document with a secret or personal data
+               stays (docs/share.md)
   room         share tasks, replies and live room observations
   task         put material into a named meeting-room task once and take it out by task and key
   mail         keep replies under a topic in the meeting room and read them back
@@ -105,7 +106,7 @@ fn usage(cmd: &str) -> Option<&'static str> {
         "shelf" => "shelf [--config PATH] [--library KEY] (add NAME DIR | follow NAME REPOSITORY | remove NAME|unnamed | list)",
         "index" => "index [--library KEY] [--config PATH] [--original shelf:RELATIVE_PATH]",
         "method" => "method [--lang en|ko]",
-        "share" => "share [--config PATH] [--library KEY] --scope wiki|wiki+shelf [--allow PATH ...] [--check] REPOSITORY  (the scope is remembered; exit 0 all shared, 1 some documents held, 2 nothing sent)",
+        "share" => "share [--config PATH] [--library KEY] [--scope wiki|wiki+shelf] [--yes] [--allow PATH ...] [--check] REPOSITORY  (the first time it shows what would go, and --yes sends it; the scope is remembered; exit 0 none held, 1 some documents held, 2 refused)",
         "mask" => "mask [--jsonl] [FILE]  (masked text on stdout, counts on stderr)",
         "search" => {
             "search [--config PATH] [--library KEY] [--top N] [--near N] [--question ORIGINAL] [--vector MODEL:HEX] [--web] [--session ID] [--all] [--text | --json] QUERY"

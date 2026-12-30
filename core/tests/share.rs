@@ -128,7 +128,7 @@ fn personal_data_and_files_that_cannot_be_read_as_text_stay() {
     let s = Shared::new();
     s.page("entities/guest.md", "# Guest\n휴대폰 010-1234-5678\n");
     s.page("entities/010-1234-5678.md", "# Guest book\n");
-    fs::write(s.home().join("wiki/entities/scan.pdf"), [0x25, 0x50, 0xff, 0xfe, 0x00]).unwrap();
+    fs::write(s.home().join("wiki/entities/scan.md"), [0x25, 0x50, 0xff, 0xfe, 0x00]).unwrap();
     let (code, answer, text) = s.share(&[]);
     assert_eq!(code, Some(1), "{answer}");
     let held: Vec<_> = answer["held"].as_array().unwrap().iter().map(|h| h["why"][0].as_str().unwrap()).collect();
@@ -187,7 +187,64 @@ fn a_deleted_page_leaves_and_someone_elses_commit_is_not_overwritten() {
     assert!(s.git(Path::new(&s.remote()), &["show", "main:wiki/entities/ferry.md"]).contains("colleague"));
 }
 
-/// The first time says what goes: the library's pages, or those and the originals. Nothing is sent until it is said.
+/// Whoever shares is asked once: the first time everything is made ready and shown, and `--yes` sends it.
+#[test]
+fn the_first_share_is_shown_whole_and_sent_with_one_yes() {
+    let s = Shared::new();
+    s.page("entities/kiosk.md", &format!("password={SECRET}\n"));
+    s.page("entities/cards.json", "{\"phone\": \"010-1234-5678\"}\n");
+    fs::write(s.home().join("wiki/entities/map.png"), [0x89, 0x50, 0xff, 0x00]).unwrap();
+    let (code, answer, _) = s.share_as(&[], &[]);
+    assert_eq!((code, &answer["sent"], &answer["scope"]), (Some(1), &Value::from(false), &Value::from("wiki")), "{answer}");
+    assert_eq!((answer["shared"].as_u64(), answer["held"].as_array().unwrap().len()), (Some(1), 1), "{answer}");
+    assert_eq!(answer["files_left"], 2, "what is no document is not asked about: {answer}");
+    assert!(answer["next"].as_str().unwrap().contains("--yes"), "{answer}");
+    assert_eq!(s.git(Path::new(&s.remote()), &["for-each-ref"]), "");
+    // Asked again it is still shown only: a look is no answer.
+    assert_eq!(s.share_as(&[], &[]).1["sent"], false);
+
+    let (code, answer, _) = s.share_as(&[], &["--yes"]);
+    assert_eq!((code, &answer["sent"]), (Some(1), &Value::from(true)), "{answer}");
+    assert!(answer["next"].is_null(), "{answer}");
+    assert_eq!(s.pages(), ["wiki/entities/ferry.md"]);
+    // From then on it goes without a word.
+    s.page("entities/orchard.md", "# Orchard\nPear trees.\n");
+    assert_eq!(s.share_as(&[], &[]).1["sent"], true);
+    // A shelf added later does not widen what was agreed to.
+    let shelf = s.dir.path().join("originals");
+    fs::create_dir_all(&shelf).unwrap();
+    fs::write(shelf.join("survey.md"), "# Survey\nTwelve riders asked for tea.\n").unwrap();
+    assert!(s.benedict(&["shelf", "add", "notes", shelf.to_str().unwrap()]).status.success());
+    assert_eq!(s.share_as(&[], &[]).1["scope"], "wiki");
+    assert!(!s.history().contains("Twelve riders"));
+}
+
+/// Nobody is asked for a yes to what would be refused after it.
+#[test]
+fn a_repository_that_would_be_refused_is_refused_before_the_question() {
+    let s = Shared::new();
+    let out = s.benedict(&["share", &server("200 OK")]);
+    assert!(out.status.code() == Some(2) && String::from_utf8_lossy(&out.stderr).contains("public"));
+    let other = s.dir.path().join("other");
+    s.git(s.dir.path(), &["clone", "-q", &s.remote(), other.to_str().unwrap()]);
+    fs::write(other.join("README.md"), "# Hello\n").unwrap();
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-qm", "start"]);
+    s.git(&other, &["push", "-q", "origin", "HEAD:main"]);
+    let (code, answer, _) = s.share_as(&[], &[]);
+    assert!(code == Some(2) && answer["error"].as_str().unwrap().contains("did not make"), "{answer}");
+}
+
+/// The shelf may come later: a library without one shares its pages and says so.
+#[test]
+fn originals_asked_for_without_a_shelf_do_not_stop_the_pages() {
+    let s = Shared::new();
+    let (code, answer, _) = s.share_as(&["--scope", "wiki+shelf"], &[]);
+    assert_eq!((code, &answer["shelf"], &answer["sent"]), (Some(0), &Value::from("none"), &Value::from(true)), "{answer}");
+    assert_eq!(s.pages(), ["wiki/entities/ferry.md"]);
+}
+
+/// What goes is the library's pages, or those and the originals. It is remembered for the repository.
 #[test]
 fn what_is_shared_is_chosen_first_and_remembered() {
     let s = Shared::new();
@@ -200,9 +257,10 @@ fn what_is_shared_is_chosen_first_and_remembered() {
     let out = s.benedict(&["shelf", "add", "notes", shelf.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
+    // Not said, it is all a library with a shelf has, and it waits for a yes.
     let (code, answer, _) = s.share_as(&[], &[]);
-    assert_eq!(code, Some(2), "{answer}");
-    assert!(answer["error"].as_str().unwrap().contains("--scope"), "{answer}");
+    assert_eq!((code, &answer["scope"], &answer["sent"]), (Some(1), &Value::from("wiki+shelf"), &Value::from(false)), "{answer}");
+    assert_eq!((&answer["shared"], &answer["originals"]), (&Value::from(2), &Value::from(1)), "{answer}");
     assert_eq!(s.git(Path::new(&s.remote()), &["for-each-ref"]), "");
     assert_eq!(s.share_as(&["--scope", "everything"], &[]).0, Some(2));
 

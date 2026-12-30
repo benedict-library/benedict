@@ -11,7 +11,7 @@ A library can be shared through a private git repository, many can search at onc
 
 ### Added
 
-- `benedict share` puts a library's pages in a private git repository for another library to read. `--scope` says the first time what goes: the pages the library made, or those and the text originals of the shelf. A document with a secret value or personal data is held before git sees it, and a repository anyone can read is refused ([docs/share.md](docs/share.md)).
+- `benedict share` puts a library's pages in a private git repository for another library to read. The first time it shows what would go and sends it after one `--yes`: the pages the library made and, when it has a shelf, its text originals (`--scope` chooses otherwise). A document with a secret value or personal data is held before git sees it, and a repository anyone can read is refused ([docs/share.md](docs/share.md)).
 - `benedict shelf follow NAME REPOSITORY` reads a library someone shares as a shelf of this one. It is found at once, and the librarian brings it up to date in each scheduled cycle; `shelf remove NAME` stops it and deletes the copy.
 - A mail kept as it arrived (`.eml`) is read like an archive: page 1 is its headers, its body and the list of its files, and the next pages are the files it carries. With `eml` in `LIBRARY_SHELF_READ` a mail is found by what it says and by what is in its attachments.
 - `benedict index --original shelf:PATH` reads and indexes one shelf original that was just written, without a walk over the wiki and the shelf. Its vector is made by a later cycle; until then its name and words find it. For an original that is no longer on the shelf it takes it out of the index. A shelf that does not open, or is empty, removes nothing.
