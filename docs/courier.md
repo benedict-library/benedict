@@ -45,7 +45,7 @@ If the command finished but the library was unavailable during delivery, run `co
 - **Standard input passes through.** What is piped to the courier reaches the command, as it would without the
   courier (`courier --why … -- 'ssh host "cat > f"' < local`).
 - **Same exit code.** The command's exit code is the courier's. The courier sets no time limit: a command runs to
-  its end, and a wrapper that measures how long commands take may limit it (`courier --why … -- 'capped …'`). `--timeout`
+  its end, and a wrapper such as `timeout` may limit it (`courier --why … -- 'timeout 600 …'`). `--timeout`
   of earlier versions is accepted and limits nothing.
 - **Ledger.** `ledger.jsonl` in the state folder: time, reason, command (first 300 characters), exit code, time,
   output and shown sizes, the full-output file, and whether the deny list and sandbox were set. Refusals are there too.

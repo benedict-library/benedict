@@ -520,7 +520,7 @@ fn main() {
             let _ = read_tx.send(());
         });
     }
-    // No limit here: how long a command may take is for the one who runs it to say (`capped` measures it).
+    // No limit here: how long a command may take is for the one who runs it to say.
     let code = child.wait().map(|st| st.code().unwrap_or(1)).unwrap_or(1);
     let _ = read_rx.recv();
     let out = String::from_utf8_lossy(&collected.lock().unwrap()).into_owned();
