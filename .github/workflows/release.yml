@@ -55,14 +55,14 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-15
+          # Built on an Intel Mac too: GitHub has few Apple silicon runners, and a release waited for one in vain.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
           # Windows programs are cross-built with MinGW: no WSL or Docker on the user's PC.
           - os: ubuntu-latest
             target: x86_64-pc-windows-gnu
-            cross: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     permissions:
@@ -73,27 +73,25 @@ jobs:
           persist-credentials: false
       - name: Build benedict and courier
         run: |
-          rustup toolchain install 1.93.1 --profile minimal
-          target=()
-          if [ "${{ matrix.cross }}" = true ]; then
-            sudo apt-get install -y gcc-mingw-w64-x86-64
-            rustup target add --toolchain 1.93.1 "${{ matrix.target }}"
-            target=(--target "${{ matrix.target }}")
-          fi
-          for crate in core courier; do cargo +1.93.1 build --locked --release "${target[@]}" --manifest-path "$crate/Cargo.toml"; done
+          target=${{ matrix.target }}
+          rustup toolchain install 1.93.1 --profile minimal --target "$target"
+          case $target in *-windows-*) sudo apt-get install -y gcc-mingw-w64-x86-64;; esac
+          for crate in core courier; do cargo +1.93.1 build --locked --release --target "$target" --manifest-path "$crate/Cargo.toml"; done
+          # Apple silicon runs signed programs only; the linker signs them.
+          case $target in aarch64-apple-*) codesign --verify --strict core/target/$target/release/benedict courier/target/$target/release/courier;; esac
       - name: Package and attach
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           name=benedict-${GITHUB_REF_NAME#v}-${{ matrix.target }}
+          out=target/${{ matrix.target }}/release
           mkdir "$name"
-          if [ "${{ matrix.cross }}" = true ]; then
-            out=target/${{ matrix.target }}/release
+          if [[ $name == *-windows-* ]]; then
             cp "core/$out/benedict.exe" "courier/$out/courier.exe" LICENSE README.md THIRD_PARTY.md "$name/"
             zip -qr "$name.zip" "$name"
             asset=$name.zip
           else
-            cp core/target/release/benedict courier/target/release/courier LICENSE README.md THIRD_PARTY.md "$name/"
+            cp "core/$out/benedict" "courier/$out/courier" LICENSE README.md THIRD_PARTY.md "$name/"
             tar -czf "$name.tar.gz" "$name"
             asset=$name.tar.gz
           fi
