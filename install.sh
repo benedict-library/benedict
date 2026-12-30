@@ -51,7 +51,7 @@ set -eu
 
 repo=benedict-library/benedict
 # The release whose options this installer uses; it moves with the programs' version (core/tests/version.rs checks).
-release=0.6.0
+release=0.7.0
 version=${BENEDICT_VERSION:-}
 prefix=${BENEDICT_PREFIX:-$HOME/.local}
 name=${BENEDICT_NAME:-}

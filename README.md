@@ -67,6 +67,11 @@ benedict read PATH         # read the original the search names
 - **Split cases:** in 35 cases only one side was right, and 34 of them were the library side (two-sided sign test, p ≈ 2×10⁻⁹).
 - **Check:** 62 of 62 when the decision was handed over.
 
+**Checking who chose an existing approach.** While preparing version 0.7.0, an agent modified a feature and assumed that the team lead had set the existing implementation as a rule. When the team lead asked who had chosen that approach, the agent found the decision record in the library. An agent who had worked on the feature earlier chose that approach. The team lead had set a separate policy.
+
+- **Code and library:** You can read the code to see how a feature works. If the library's decision record names who chose the approach and explains why, you can check those details there. The next agent can use the record to decide which changes to check with the team lead.
+- **Limit:** This example describes one incident from real work. It provides no comparison of scores or response times.
+
 ## Library structure
 
 A library has a shelf of originals and four rooms. Agents find earlier work in the search room, read and judge in the reading room, and work together in the meeting room, while the librarian keeps the collection in order. The records they leave let work continue when the session or the model changes.
@@ -89,4 +94,4 @@ A library has a shelf of originals and four rooms. Agents find earlier work in t
 
 - **Start central, then split:** one central library of your own, separate libraries per project or subject, and a rule for which may read which. [Library method](docs/method.md) · [Security](SECURITY.md)
 
-[Runtime and storage](docs/portability.md) · [Room commands](docs/agent-usage.md) · [Verification](docs/verification.md) · [Docker, as an option](docs/docker-setup.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Runtime and storage](docs/portability.md) · [Room commands](docs/agent-usage.md) · [Move to another computer](docs/move.md) · [Share a library](docs/share.md) · [Verification](docs/verification.md) · [Docker, as an option](docs/docker-setup.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

@@ -82,6 +82,21 @@ jobs:
           } finally {
             Stop-Process -Id $room.Id -Force
           }
+      - name: Sharing a library (macOS and Windows)
+        if: runner.os != 'Linux'
+        run: cargo test --locked --manifest-path core/Cargo.toml --test share
+      - name: One-line installer round trip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'release'; $n = 'benedict-test'
+          New-Item -ItemType Directory -Force -Path (Join-Path $d $n) | Out-Null
+          Copy-Item core\target\debug\benedict.exe, courier\target\debug\courier.exe (Join-Path $d $n)
+          $zip = Join-Path $d "$n.zip"
+          Compress-Archive -Path (Join-Path $d $n) -DestinationPath $zip
+          "$((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower())  $n.zip" | Set-Content (Join-Path $d 'SHA256SUMS')
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\install-ps1.ps1 -Archive $zip
+          if ($LASTEXITCODE -ne 0) { throw 'the installer round trip failed' }
       - name: Verify bundled Rust components
         if: runner.os == 'Linux'
         run: |

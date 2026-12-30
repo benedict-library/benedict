@@ -49,18 +49,32 @@ fn json_line(line: &str, counts: &mut Counts) -> String {
     out
 }
 
-/// Mask `input` into `out` line by line and return the line count and what was masked.
+/// Mask `input` into `out` and return the line count and what was masked. JSON Lines go
+/// line by line; a text is masked whole, since a table heads its columns in another line.
 pub fn stream(
-    input: impl BufRead,
+    mut input: impl BufRead,
     out: &mut impl Write,
     jsonl: bool,
 ) -> io::Result<(usize, Counts)> {
     let mut counts = Counts::new();
     let mut lines = 0;
+    if !jsonl {
+        let mut raw = Vec::new();
+        input.read_to_end(&mut raw)?;
+        let (masked, counts) = redact::mask_counted(&String::from_utf8_lossy(&raw));
+        for line in masked.strip_suffix('\n').unwrap_or(&masked).split('\n') {
+            if raw.is_empty() {
+                break;
+            }
+            writeln!(out, "{line}")?;
+            lines += 1;
+        }
+        return Ok((lines, counts));
+    }
     for raw in input.split(b'\n') {
         let raw = raw?;
         let line = String::from_utf8_lossy(&raw);
-        let masked = if jsonl && serde_json::from_str::<serde_json::Value>(&line).is_ok() {
+        let masked = if serde_json::from_str::<serde_json::Value>(&line).is_ok() {
             json_line(&line, &mut counts)
         } else {
             let (masked, found) = redact::mask_counted(&line);
@@ -118,6 +132,19 @@ mod tests {
         assert_eq!(out, "휴대폰 010-****-5678\n메일 [이메일]\n");
         assert_eq!(counts.get("phone"), Some(&1));
         assert_eq!(counts.get("email"), Some(&1));
+    }
+
+    #[test]
+    fn a_text_is_masked_whole_so_a_table_keeps_its_heads() {
+        let (out, _) = masked(
+            "| 이름 | 생년월일 |\n| --- | --- |\n| 갑 | 88.02.03 |\n\n끝",
+            false,
+        );
+        assert_eq!(
+            out,
+            "| 이름 | 생년월일 |\n| --- | --- |\n| 갑 | [생년월일] |\n\n끝\n"
+        );
+        assert_eq!(masked("", false).0, "");
     }
 
     #[test]

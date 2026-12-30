@@ -77,7 +77,10 @@ pub(crate) fn vector_schema(sqlite: bool) -> String {
     )
 }
 
-/// Index writers wait this long for the room's reads to finish.
+/// How long a PostgreSQL session waits for a lock. Waiting without end is no choice here: a session of this process may
+/// hold the lock another session of it waits for, which PostgreSQL does not see as a deadlock (the search room once
+/// stopped for good that way). What failed is done again at the next cycle. SQLite waits until the database is free
+/// (`records::UNTIL_FREE`).
 pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(120);
 const TABLES: [&str; 3] = ["benedict_terms", "benedict_lengths", "benedict_catalog"];
 /// The same tables in PostgreSQL: one row of words for each document (see schema).
@@ -476,7 +479,6 @@ pub(crate) fn write(
     match backend()? {
         Database::Sqlite(path) => {
             let mut db = sqlite(&path, true)?;
-            db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
@@ -647,6 +649,93 @@ pub(crate) fn write(
             sent
         }
     }
+}
+
+/// What a loaded index needs to become the current one: the documents written since, and those that are gone.
+pub(crate) struct Changes {
+    pub state: IndexState,
+    pub rows: Vec<IndexRow>,
+    pub gone: Vec<String>,
+}
+
+/// The changes since an index whose documents had the hashes `had`, all from one version. None when there are more than
+/// `most`, or when the database is not SQLite: then the index is loaded whole.
+pub(crate) fn changes(library: &str, had: &HashMap<&str, &str>, most: usize) -> Result<Option<Changes>> {
+    let project = project()?;
+    let Database::Sqlite(path) = backend()? else { return Ok(None) };
+    let Some(mut db) = sqlite_index(&path)? else { return Ok(None) };
+    let tx = db.transaction().map_err(sql_error)?;
+    let Some(state) = sqlite_state(&tx, &project, library)? else { return Ok(None) };
+    let (mut changed, mut kept) = (Vec::new(), 0usize);
+    {
+        let mut stmt = tx
+            .prepare("SELECT path, hash FROM benedict_catalog WHERE project=?1 AND library=?2")
+            .map_err(sql_error)?;
+        let mut found = stmt.query(params![project, library]).map_err(sql_error)?;
+        while let Some(r) = found.next().map_err(sql_error)? {
+            let path = r.get_ref(0).and_then(|v| Ok(v.as_str()?)).map_err(sql_error)?;
+            let before = had.get(path);
+            kept += usize::from(before.is_some());
+            if before.copied() != Some(r.get_ref(1).and_then(|v| Ok(v.as_str()?)).map_err(sql_error)?) {
+                changed.push(path.to_owned());
+                if changed.len() > most {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let mut gone = Vec::new();
+    if kept < had.len() {
+        let mut here = tx
+            .prepare("SELECT 1 FROM benedict_catalog WHERE project=?1 AND library=?2 AND path=?3")
+            .map_err(sql_error)?;
+        for path in had.keys() {
+            if !here.exists(params![project, library, path]).map_err(sql_error)? {
+                gone.push((*path).to_owned());
+            }
+        }
+        if gone.len() > most {
+            return Ok(None);
+        }
+    }
+    let vectors = has_table(&tx, "benedict_vectors")?;
+    let mut rows = Vec::new();
+    for path in changed {
+        let at = params![project, library, path];
+        rows.push(
+            tx.query_row(
+                "SELECT title, summary, hash FROM benedict_catalog WHERE project=?1 AND library=?2 AND path=?3",
+                at,
+                |r| Ok(IndexRow::Catalog { path: path.clone(), title: r.get(0)?, summary: r.get(1)?, hash: r.get(2)? }),
+            )
+            .map_err(sql_error)?,
+        );
+        rows.push(
+            tx.query_row(
+                "SELECT length FROM benedict_lengths WHERE project=?1 AND library=?2 AND path=?3",
+                at,
+                |r| Ok(IndexRow::Length { path: path.clone(), length: r.get::<_, i64>(0)? as u64 }),
+            )
+            .map_err(sql_error)?,
+        );
+        let mut each = |sql: &str, make: &dyn Fn(&rusqlite::Row<'_>) -> rusqlite::Result<IndexRow>| -> Result<()> {
+            let mut stmt = tx.prepare_cached(sql).map_err(sql_error)?;
+            let mut found = stmt.query(at).map_err(sql_error)?;
+            while let Some(r) = found.next().map_err(sql_error)? {
+                rows.push(make(r).map_err(sql_error)?);
+            }
+            Ok(())
+        };
+        each("SELECT word, freq FROM benedict_terms WHERE project=?1 AND library=?2 AND path=?3", &|r| {
+            Ok(IndexRow::Term { path: path.clone(), word: r.get(0)?, freq: r.get::<_, i64>(1)? as u64 })
+        })?;
+        if vectors {
+            each("SELECT vec FROM benedict_vectors WHERE project=?1 AND library=?2 AND path=?3 ORDER BY part", &|r| {
+                Ok(IndexRow::Vector { path: path.clone(), vec: crate::embed::from_bytes(&r.get::<_, Vec<u8>>(0)?) })
+            })?;
+        }
+    }
+    Ok(Some(Changes { state, rows, gone }))
 }
 
 /// Hand every row of the library's current index to `row`: catalog rows first, then lengths,

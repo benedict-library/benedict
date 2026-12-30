@@ -484,10 +484,19 @@ pub fn run(cmd: &str, config: &Path, key: Option<&str>, args: &[String]) -> Resu
     change_registry(cmd, config, &mut args).map(Some)
 }
 
-/// `shelf add NAME DIR` / `shelf remove NAME|unnamed` / `shelf list`: a library installed without Docker names its
+/// `shelf add NAME DIR` / `shelf follow NAME REPOSITORY` / `shelf remove NAME|unnamed` / `shelf list`: a library installed without Docker names its
 /// shelves in its registry row, as `install-project --shelf-add` names the mounts of a Docker installation.
 fn shelf(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value> {
     let key = local::selection(config, key)?.0;
+    // The copy is made before the registry is held, and goes again when the registry does not take it.
+    if let [follow, name, repository] = args
+        && follow == "follow"
+    {
+        let folder = crate::follow::start(config, &key, name, repository)?;
+        let dir = folder.to_str().ok_or("the folder's path is not UTF-8")?.to_owned();
+        return shelf(config, Some(&key), &["add".into(), name.clone(), dir]).inspect_err(|_| drop(crate::follow::stop(&folder)));
+    }
+    let mut copy = None;
     let config = std::path::absolute(config).map_err(io)?;
     let state = config.parent().ok_or("config needs a directory")?.join(".library-state");
     no_link(&state)?;
@@ -519,14 +528,15 @@ fn shelf(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value> {
         }
         ["remove", name] => {
             let named = row.get_mut("shelves").and_then(Value::as_object_mut);
-            if named.and_then(|n| n.remove(*name)).is_none() {
+            let Some(folder) = named.and_then(|n| n.remove(*name)) else {
                 return Err(format!("no shelf named {name}"));
-            }
+            };
+            copy = folder.as_str().map(std::path::PathBuf::from).filter(|f| crate::follow::followed(&config, &key, f));
             if row["shelves"].as_object().is_some_and(|n| n.is_empty()) {
                 row.remove("shelves");
             }
         }
-        _ => return Err("shelf add NAME DIR | shelf remove NAME|unnamed | shelf list".into()),
+        _ => return Err("shelf add NAME DIR | shelf follow NAME REPOSITORY | shelf remove NAME|unnamed | shelf list".into()),
     }
     let shown = json!({"library": key, "shelf_root": row.get("shelf_root"), "shelves": row.get("shelves")});
     if args.first().is_some_and(|a| a != "list") {
@@ -535,6 +545,9 @@ fn shelf(config: &Path, key: Option<&str>, args: &[String]) -> Result<Value> {
         local::Registry { path: config.clone(), rows }.shelf(&key)?;
         atomic(&config, &serde_json::to_vec_pretty(&reg).map_err(io)?, false)?;
         local::index(&config, &key)?;
+    }
+    if let Some(copy) = copy {
+        crate::follow::stop(&copy)?;
     }
     Ok(shown)
 }

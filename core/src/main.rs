@@ -6,6 +6,7 @@ mod embed;
 mod evaluation;
 mod files;
 mod find;
+mod follow;
 mod gate;
 mod hook;
 mod import;
@@ -30,6 +31,7 @@ mod setup;
 mod transfer;
 mod search_room;
 mod sections;
+mod share;
 mod shelf;
 mod shelf_git;
 mod shelf_family;
@@ -40,6 +42,8 @@ mod view;
 mod web;
 mod web_fetch;
 mod web_source;
+mod alive;
+mod waits;
 mod wizard;
 mod worklist;
 mod vars;
@@ -56,7 +60,8 @@ const HELP: &str = "Benedict — a library for agents and personas
 
   setup        configure Docker storage, database and memory limits
   init | add   create a central or project library
-  shelf        name the shelves a library reads without Docker: shelf add NAME DIR, shelf remove NAME, shelf list
+  shelf        name the shelves a library reads without Docker: shelf add NAME DIR, shelf remove NAME, shelf list;
+               shelf follow NAME REPOSITORY reads a library someone shares and keeps it up to date
   index        rebuild the wiki search index
   search       search a library and the libraries it may read; --question TEXT preserves the user's
                exact words, --web adds the configured web step
@@ -73,6 +78,8 @@ const HELP: &str = "Benedict — a library for agents and personas
   evaluate     check search results against known sources
   backup       snapshot or restore the wiki
   mask         mask personal data in a text or JSON Lines file (or standard input)
+  share        put the library's pages in a private git repository for someone else to read (--scope wiki, or
+               wiki+shelf with the originals); a document with a secret or personal data stays (docs/share.md)
   room         share tasks, replies and live room observations
   task         put material into a named meeting-room task once and take it out by task and key
   mail         keep replies under a topic in the meeting room and read them back
@@ -95,9 +102,10 @@ fn usage(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "init" => "init [--config PATH] [--key KEY] [--name NAME] [--folder PROJECT | --demo]",
         "add" => "add [--config PATH] --key KEY [--name NAME]",
-        "shelf" => "shelf [--config PATH] [--library KEY] (add NAME DIR | remove NAME|unnamed | list)",
-        "index" => "index [--library KEY] [--config PATH]",
+        "shelf" => "shelf [--config PATH] [--library KEY] (add NAME DIR | follow NAME REPOSITORY | remove NAME|unnamed | list)",
+        "index" => "index [--library KEY] [--config PATH] [--original shelf:RELATIVE_PATH]",
         "method" => "method [--lang en|ko]",
+        "share" => "share [--config PATH] [--library KEY] --scope wiki|wiki+shelf [--allow PATH ...] [--check] REPOSITORY  (the scope is remembered; exit 0 all shared, 1 some documents held, 2 nothing sent)",
         "mask" => "mask [--jsonl] [FILE]  (masked text on stdout, counts on stderr)",
         "search" => {
             "search [--config PATH] [--library KEY] [--top N] [--near N] [--question ORIGINAL] [--vector MODEL:HEX] [--web] [--session ID] [--all] [--text | --json] QUERY"
@@ -130,7 +138,7 @@ fn usage(cmd: &str) -> Option<&'static str> {
             "backup snapshot --out ARCHIVE [--config PATH] [--library KEY] | backup restore --archive ARCHIVE --target NEW_DIRECTORY"
         }
         "librarian" => {
-            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR] | librarian --request | librarian --work-list | librarian --work-value | librarian --work-answer | librarian --work-sort | librarian --work-round [--interval SECONDS]"
+            "librarian [--config PATH] [--library KEY] [--golden FILE] [--iterations N] [--interval SECONDS] [--backup-dir DIR] | librarian --request | librarian --work-list | librarian --work-value | librarian --work-answer | librarian --work-sort | librarian --work-round [--interval SECONDS] | librarian --pick-round [--interval SECONDS]"
         }
         "evaluate" => {
             "evaluate --golden FILE [--config PATH] [--library KEY] [--k N] [--answers FILE] [--out FILE]"
@@ -411,7 +419,7 @@ fn run() -> Result<i32, String> {
     }
     if matches!(
         cmd.as_str(),
-        "file" | "save" | "add" | "init" | "shelf" | "import" | "evaluate" | "web-source" | "web" | "librarian" | "families"
+        "file" | "save" | "add" | "init" | "shelf" | "import" | "evaluate" | "web-source" | "web" | "librarian" | "families" | "share"
     ) {
         let mut positional = args.clone();
         let config = option(&mut positional, "--config")?.unwrap_or(default_config);
@@ -435,6 +443,7 @@ fn run() -> Result<i32, String> {
             }
             "evaluate" => evaluation::run(config, key, &positional)?,
             "families" => Some((shelf_family::run(config, key)?, 0)),
+            "share" => Some(share::run(config, key, &positional)?),
             "file" => Some((promote::run(config, key, &positional)?, 0)),
             "import" if positional.first().is_some_and(|kind| kind == "vectors") => {
                 Some((vectors::import(config, key, &positional[1..])?, 0))

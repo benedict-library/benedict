@@ -10,7 +10,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 # DOCX, XLSX and images to Markdown and reads pages without a text layer with OCR.
 FROM node:24.22.2-trixie-slim@sha256:0820eaa85e07d0490446dd01d14707e17e6108a36988cf374899cd057eb3812d AS readers
 WORKDIR /opt/readers
-COPY readers/package.json readers/package-lock.json readers/read.mjs readers/fetch-models.mjs ./
+COPY readers/package.json readers/package-lock.json readers/read.mjs readers/mail.mjs readers/fetch-models.mjs ./
 # sharp (pictures for OCR) ships its native parts as optional packages: install only this machine's pair,
 # at the versions sharp 0.35.6 names. The OCR models are fetched here and checked against their SHA-256.
 RUN npm ci --omit=optional --ignore-scripts --no-audit --no-fund \

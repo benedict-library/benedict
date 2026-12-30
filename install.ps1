@@ -49,7 +49,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Repo = 'benedict-library/benedict'
 # The release whose options this installer uses; it moves with the programs' version (core/tests/version.rs checks).
-$Release = '0.6.0'
+$Release = '0.7.0'
 $Target = 'x86_64-pc-windows-gnu'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if (-not $Prefix) { $Prefix = Join-Path $env:LOCALAPPDATA 'benedict' }
@@ -67,6 +67,10 @@ if ($env:BENEDICT_SHARED -eq '1') { $Shared = $true }
 $Default = $Name -eq 'library'
 $RunName = if ($Default) { 'BenedictRoom' } else { "BenedictRoom-$Name" }
 $EnvScript = Join-Path $Prefix "$Name.env.ps1"
+# Settings of your own (another embedding server, a judge, gate commands) go in the library's settings.env, one NAME=VALUE
+# a line, read after the installer's and never written by it. The programs inside a shared library's sandbox may write the
+# library's folder, so a shared library's settings sit beside the settings script instead.
+$OwnSettings = if ($Shared) { Join-Path $Prefix "$Name.settings.env" } else { Join-Path $Library 'settings.env' }
 $ListDir = Join-Path $env:LOCALAPPDATA 'benedict'
 $List = Join-Path $ListDir 'libraries'
 $Embedder = Join-Path $ListDir 'embedder'
@@ -297,6 +301,12 @@ try {
     }
     $lines = @($settings | ForEach-Object { '$env:' + $_[0] + " = '" + ($_[1] -replace "'", "''") + "'" })
     $lines += @($unset | ForEach-Object { "Remove-Item Env:$_ -ErrorAction SilentlyContinue" })
+    # Each line of settings.env is a value and is never run; double or single quotes around a value are taken off.
+    $lines += '& { $own = ''' + ($OwnSettings -replace "'", "''") + ''''
+    $lines += 'if (Test-Path -LiteralPath $own) { foreach ($line in [IO.File]::ReadAllLines($own)) {'
+    $lines += 'if ($line -match ''^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*?)\s*$'') { $name = $Matches[1]; $value = $Matches[2]'
+    $lines += 'if ($value -match ''^"(.*)"$'' -or $value -match "^''(.*)''$") { $value = $Matches[1] }'
+    $lines += '[Environment]::SetEnvironmentVariable($name, $value, ''Process'') } } } }'
     # With a byte order mark Windows PowerShell and PowerShell 7 read a path in any language the same.
     [IO.File]::WriteAllLines($EnvScript, [string[]]$lines, (New-Object Text.UTF8Encoding $true))
 
@@ -326,7 +336,7 @@ try {
     }
     Say "Benedict $installed is ready in $Bin"
     if (-not $Default) { Say "use this library in a PowerShell window with:  . '$EnvScript'" }
-    if ($Shared) { Say 'a shared library: its room runs in the sandbox; give each caller a pass with: benedict gate pass add NAME' }
+    if ($Shared) { Say 'a shared library: its room runs in the sandbox; give each caller a pass with: benedict gate pass add NAME'; Say "settings of your own go in $OwnSettings, which the programs inside the sandbox cannot write" }
     if (-not $Autostart) { Say 'start the room in another window:  benedict room serve' }
     Say 'then search and read:              benedict search WORDS  /  benedict read PAGE.md'
 } finally {

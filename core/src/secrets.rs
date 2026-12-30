@@ -31,7 +31,7 @@ fn rules() -> &'static [Rule] {
         let rule = |pattern: String, mixed: bool| Rule { find: Regex::new(&pattern).expect("a fixed pattern"), mixed };
         vec![
             rule(
-                r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?P<v>(?:\\n|\s)+[A-Za-z0-9+/=]{40,}[A-Za-z0-9+/=\s\\]*)".into(),
+                r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?P<v>(?:\\n|\s)+[A-Za-z0-9+/=]{40,}[A-Za-z0-9+/=\s\\]*)".into(),
                 false,
             ),
             rule(r#"://[^/\s:@"']*:(?P<v>[^/\s@"'$<>{}()\[\]*]{3,})@"#.into(), false),
@@ -56,6 +56,10 @@ fn rules() -> &'static [Rule] {
                 r"(?:^|\\[ntr]|[^A-Za-z0-9_/-])(?P<v>(?:csk-|sk-|sk_live_|sk_test_|rk_live_|xapp-|pk-lf-|gh[opsu]_|github_pat_|glpat-|xox[abeprs]-|AKIA|AIza|hf_|lsv2_)[A-Za-z0-9_-]{16,})".into(),
                 true,
             ),
+            rule(r"\b(?P<v>npm_[A-Za-z0-9]{36})\b".into(), true),
+            rule(r"hooks\.slack\.com/services/(?P<v>[A-Za-z0-9/_-]{20,})".into(), true),
+            // A bot's token: its number, a colon and 35 characters.
+            rule(r"\b(?:bot)?(?P<v>[0-9]{8,10}:[A-Za-z0-9_-]{35})(?:[^A-Za-z0-9_-]|$)".into(), true),
         ]
     })
 }

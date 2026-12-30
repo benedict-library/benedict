@@ -463,27 +463,13 @@ fn each_document(
     unreadable: &mut Vec<String>,
     visit: &mut Visit<'_>,
 ) -> Result<()> {
-    let mut seen = HashSet::new();
     // A shelf original with the same text as a wiki page (a wiki folder also named as a shelf) is one
     // document: the wiki page stands for it, so it is not listed twice.
     let mut pages = HashSet::new();
-    let mut wiki = |path: String, text: String| {
+    each_wiki_page(reg, key, root, unreadable, &mut |path, text| {
         pages.insert(Sha256::digest(text.as_bytes()));
         visit(path, text)
-    };
-    if let Some(dirs) = reg.rows[key]["dirs"].as_array().filter(|l| !l.is_empty()) {
-        for dir in dirs.iter().filter_map(Value::as_str) {
-            let dir = Path::new(dir);
-            if !dir
-                .components()
-                .any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().starts_with('.')))
-            {
-                discover(root, &root.join(dir), &mut seen, unreadable, &mut wiki)?;
-            }
-        }
-    } else {
-        discover(root, root, &mut seen, unreadable, &mut wiki)?;
-    }
+    })?;
     if let Some(shelf) = reg.shelf(key)? {
         let passages = crate::passage::pattern(&reg.rows[key])?;
         let mut original = |path: String, text: String| {
@@ -502,6 +488,27 @@ fn each_document(
         };
         crate::shelf_git::documents(&reg.rows[key], &shelf, &mut original)?;
         crate::shelf_text::each(key, &mut original)?;
+    }
+    Ok(())
+}
+
+/// Each wiki page of the library, as `each_document` reads them, without the shelf.
+fn each_wiki_page(
+    reg: &Registry,
+    key: &str,
+    root: &Path,
+    unreadable: &mut Vec<String>,
+    visit: &mut Visit<'_>,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    let Some(dirs) = reg.rows[key]["dirs"].as_array().filter(|l| !l.is_empty()) else {
+        return discover(root, root, &mut seen, unreadable, visit);
+    };
+    for dir in dirs.iter().filter_map(Value::as_str) {
+        let dir = Path::new(dir);
+        if !dir.components().any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().starts_with('.'))) {
+            discover(root, &root.join(dir), &mut seen, unreadable, visit)?;
+        }
     }
     Ok(())
 }
@@ -554,6 +561,35 @@ impl EvaluationCorpus {
     pub fn read(&self, path: &str) -> Result<Value> {
         read(&self.registry, &self.key, path, None)
     }
+}
+
+/// A shelf original as the index holds it.
+pub(crate) struct Original {
+    pub path: String,
+    pub title: String,
+    pub hash: String,
+}
+
+/// Every wiki page with its text, and the shelf originals as the last index saw them. The shelf itself is not read: on a
+/// network disk that took minutes for names the index already has. None when the library has no index yet.
+pub(crate) fn each_page_beside_index(
+    config: &Path,
+    key: &str,
+    visit: &mut dyn FnMut(String, String) -> Result<()>,
+) -> Result<Option<Vec<Original>>> {
+    let registry = Registry::open(config)?;
+    let key = registry.key(Some(key))?.to_owned();
+    if index_store::state(&key)?.is_none() {
+        return Ok(None);
+    }
+    let mut titles = index_store::titles(&key)?;
+    let originals = index_store::hashes(&key)?
+        .into_iter()
+        .filter(|(path, _)| path.starts_with("shelf:"))
+        .map(|(path, hash)| Original { title: titles.remove(&path).unwrap_or_default(), path, hash })
+        .collect();
+    each_wiki_page(&registry, &key, &registry.root(&key)?, &mut Vec::new(), visit)?;
+    Ok(Some(originals))
 }
 
 /// Every document of a library with its text: wiki pages by their path, shelf originals as `shelf:` paths.
@@ -643,14 +679,15 @@ fn summary(text: &str) -> String {
     }
 }
 
-/// Changed documents kept in memory while the library is read. Beyond this many (a large change),
-/// documents are written while they are read, as on a first index.
-const HELD: usize = 2_000;
-const MANY: &str = "more changed documents than are held";
+/// How many documents the first part of a large change writes, and how many are held at most. A search leaves a record,
+/// so it waits while the index is written: 32 pages written to an index of 90,420 documents took 0.2 to 1.8 seconds,
+/// and searches went on between such parts. The next part is twice as large when this one took less than half of
+/// `PART_TIME`, half as large when it took longer than all of it, and never smaller than the first: in a large index
+/// most of the time of a small part is the reading of what the index has.
+const PART: usize = 32;
+const PART_MOST: usize = 2_000;
+const PART_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Index the library into the database. Only documents whose text changed are written again,
-/// documents that are gone are removed, and the new version is set in the same transaction.
-/// The documents are read before the transaction starts, so the room can record searches meanwhile.
 /// Locks of a library's index. "lock" is held for a whole full index, so two do not read at once; "write.lock" while
 /// the index is written, so a save waits for a write and not for the reading before it.
 fn index_lock(reg: &Registry, key: &str, extension: &str) -> Result<fs::File> {
@@ -676,7 +713,7 @@ fn is_page(relative: &Path, dirs: Option<&[PathBuf]>) -> bool {
         && dirs.is_none_or(|dirs| dirs.iter().any(|dir| relative.starts_with(dir)))
 }
 
-fn hash_of(text: &str) -> String {
+pub(crate) fn hash_of(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
@@ -728,6 +765,40 @@ fn settle(
     Ok(())
 }
 
+/// Write changed documents and drop those that are gone in one transaction, with the state `version` gives for the
+/// number of documents there are then and whether any of them changed. Without a state nothing is written. The caller
+/// holds "write.lock".
+fn write_part(
+    root: &Path,
+    dirs: Option<&[PathBuf]>,
+    key: &str,
+    held: &mut Vec<IndexedDoc>,
+    gone: &mut HashMap<String, String>,
+    version: impl FnOnce(u64, bool) -> Option<IndexState>,
+) -> Result<(Option<IndexState>, u64, u64)> {
+    settle(root, dirs, held, gone)?;
+    let mut paths: HashSet<String> = index_store::hashes(key)?.into_keys().collect();
+    gone.retain(|path, _| paths.remove(path));
+    paths.extend(held.iter().map(|doc| doc.path.clone()));
+    let (wrote, dropped) = (held.len() as u64, gone.len() as u64);
+    let Some(state) = version(paths.len() as u64, wrote + dropped > 0) else {
+        return Ok((None, 0, 0));
+    };
+    let state = index_store::write(key, false, &mut |sink| {
+        for doc in held.drain(..) {
+            sink(IndexEntry::Document(doc))?;
+        }
+        for (path, _) in gone.drain() {
+            sink(IndexEntry::Removed(path))?;
+        }
+        Ok(Some(state.clone()))
+    })?;
+    Ok((state, wrote, dropped))
+}
+
+/// Index the library into the database. Only documents whose text changed are written again and documents that are gone
+/// are removed, a large change in parts; the new version is set with the last part. No transaction is open while
+/// documents are read, except for a first index, so the room can record searches meanwhile.
 fn build_index(reg: &Registry, key: &str) -> Result<Value> {
     let started = Instant::now();
     let _lock = index_lock(reg, key, "lock")?;
@@ -739,7 +810,7 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
     // writes again only the documents whose text changed; the new paths are set with the new version.
     let reset = previous.is_none();
     let moved = previous.as_ref().is_some_and(|s| s.root != root_text || s.shelf_root != shelf_text);
-    let mut known = if reset {
+    let known = if reset {
         HashMap::new()
     } else {
         index_store::hashes(key)?
@@ -750,69 +821,78 @@ fn build_index(reg: &Registry, key: &str) -> Result<Value> {
     let stale = |path: &str, text: &str| {
         titles.get(path).is_some_and(|t| *t != title(text).unwrap_or(path).replace('\0', ""))
     };
+    let dirs = row_dirs(reg, key);
     let (mut changed, mut removed) = (0u64, 0u64);
-    // Read every document first and keep only the changed ones.
-    let mut held = Vec::new();
-    let mut left = known.clone();
     let mut unreadable = Vec::new();
-    let read_first = !reset
-        && match each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
+    // Parts are no version of their own: the last one is. While this file is there, some were written and the version
+    // was not, so the next index is a new version also when it finds nothing more to write.
+    let parts = reg.index_path(key).with_extension("parts");
+    crate::files::no_link(&parts)?;
+    let unfinished = parts.exists();
+    let written = if reset {
+        let _write = index_lock(reg, key, "write.lock")?;
+        index_store::write(key, reset, &mut |sink| {
+            unreadable.clear();
+            changed = 0;
+            each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
+                changed += 1;
+                let hash = hash_of(&text);
+                sink(IndexEntry::Document(indexed(path, &text, hash)))
+            })?;
+            Ok(Some(new_state(&root_text, &shelf_text, changed)))
+        })?
+    } else {
+        // Nothing is held for others while documents are read, since the shelf can be on a slow disk. What changed is
+        // written a part at a time as it is found; what is gone is known when everything is read.
+        let (mut held, mut left) = (Vec::new(), known);
+        let size = std::cell::Cell::new(PART);
+        let mut part = |held: &mut Vec<IndexedDoc>, gone: &mut HashMap<String, String>| -> Result<()> {
+            let took = {
+                let _write = index_lock(reg, key, "write.lock")?;
+                let started = Instant::now();
+                fs::write(&parts, "").map_err(|e| format!("{}: {e}", parts.display()))?;
+                let now = index_store::state(key)?.ok_or("index state missing; rebuild index")?;
+                let (_, wrote, dropped) =
+                    write_part(&root, dirs.as_deref(), key, held, gone, |documents, _| Some(IndexState { documents, ..now }))?;
+                (changed, removed) = (changed + wrote, removed + dropped);
+                started.elapsed()
+            };
+            if took < PART_TIME / 2 {
+                size.set((size.get() * 2).min(PART_MOST));
+            } else if took > PART_TIME {
+                size.set((size.get() / 2).max(PART));
+            }
+            // Those who waited have as long as the part took.
+            std::thread::sleep(took);
+            Ok(())
+        };
+        each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
             let hash = hash_of(&text);
             if left.remove(&path).as_deref() != Some(hash.as_str()) || stale(&path, &text) {
-                if held.len() == HELD {
-                    return Err(MANY.into());
+                if held.len() >= size.get() {
+                    part(&mut held, &mut HashMap::new())?;
                 }
                 held.push(indexed(path, &text, hash));
             }
             Ok(())
-        }) {
-            Ok(()) => true,
-            Err(e) if e == MANY => false,
-            Err(e) => return Err(e),
-        };
-    let _write = index_lock(reg, key, "write.lock")?;
-    let written = if read_first {
-        settle(&root, row_dirs(reg, key).as_deref(), &mut held, &mut left)?;
-        let mut paths: HashSet<String> = index_store::hashes(key)?.into_keys().collect();
-        paths.retain(|path| !left.contains_key(path));
-        paths.extend(held.iter().map(|doc| doc.path.clone()));
-        let documents = paths.len() as u64;
-        changed = held.len() as u64;
-        removed = left.len() as u64;
-        if changed + removed == 0 && !moved {
-            None
-        } else {
-            index_store::write(key, false, &mut |sink| {
-                for doc in held.drain(..) {
-                    sink(IndexEntry::Document(doc))?;
-                }
-                for (path, _) in left.drain() {
-                    sink(IndexEntry::Removed(path))?;
-                }
-                Ok(Some(new_state(&root_text, &shelf_text, documents)))
-            })?
+        })?;
+        while left.len() > size.get() {
+            let some: Vec<String> = left.keys().take(size.get()).cloned().collect();
+            let mut gone = some.into_iter().filter_map(|path| left.remove_entry(&path)).collect();
+            part(&mut Vec::new(), &mut gone)?;
         }
-    } else {
-        drop((held, left));
-        let mut documents = 0;
-        index_store::write(key, reset, &mut |sink| {
-            unreadable.clear();
-            each_document(reg, key, &root, &mut unreadable, &mut |path, text| {
-                documents += 1;
-                let hash = hash_of(&text);
-                if known.remove(&path).as_deref() != Some(hash.as_str()) || stale(&path, &text) {
-                    changed += 1;
-                    sink(IndexEntry::Document(indexed(path, &text, hash)))?;
-                }
-                Ok(())
-            })?;
-            for (path, _) in known.drain() {
-                removed += 1;
-                sink(IndexEntry::Removed(path))?;
-            }
-            Ok((reset || moved || changed > 0 || removed > 0).then(|| new_state(&root_text, &shelf_text, documents)))
-        })?
+        let new = moved || unfinished || changed + removed > 0;
+        let _write = index_lock(reg, key, "write.lock")?;
+        let (state, wrote, dropped) = write_part(&root, dirs.as_deref(), key, &mut held, &mut left, |documents, any| {
+            (new || any).then(|| new_state(&root_text, &shelf_text, documents))
+        })?;
+        (changed, removed) = (changed + wrote, removed + dropped);
+        state
     };
+    match fs::remove_file(&parts) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", parts.display())),
+        _ => {}
+    }
     let state = match written {
         Some(state) => state,
         None => index_store::state(key)?.ok_or("index state missing; rebuild index")?,
@@ -888,6 +968,38 @@ pub fn refresh(config: &Path, key: &str, pages: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// Index the wiki pages that changed, without reading the shelf: a page written in the wiki says nothing about the
+/// shelf, and a shelf on a network disk took most of an hour to read for a few pages. None when the library needs a
+/// whole index: it has none yet, its folders moved, or a change may be in the shelf it is watched with.
+pub(crate) fn index_wiki(config: &Path, key: &str) -> Result<Option<Value>> {
+    let started = Instant::now();
+    let reg = Registry::open(config)?;
+    if !reg.simple()? || reg.rows[key]["shelf_passages"] == true || index_store::state(key)?.is_none() {
+        return Ok(None);
+    }
+    let root = reg.root(key)?;
+    let mut gone = index_store::hashes(key)?;
+    gone.retain(|path, _| !path.starts_with("shelf:"));
+    let (mut changed, mut unreadable, mut pages) = (Vec::new(), Vec::new(), 0u64);
+    each_wiki_page(&reg, key, &root, &mut unreadable, &mut |path, text| {
+        pages += 1;
+        if gone.remove(&path).as_deref() != Some(hash_of(&text).as_str()) {
+            changed.push(root.join(&path));
+        }
+        Ok(())
+    })?;
+    // A page that cannot be opened now is not gone.
+    unreadable.iter().for_each(|path| drop(gone.remove(path)));
+    let removed = gone.len();
+    let wrote = changed.len();
+    changed.extend(gone.into_keys().map(|path| root.join(path)));
+    if !changed.is_empty() && !index_pages(&reg, key, &changed)? {
+        return Ok(None);
+    }
+    Ok(Some(json!({"library":key,"scope":"wiki","pages":pages,"changed":wrote,"removed":removed,
+        "seconds":(started.elapsed().as_secs_f64()*1000.0).round()/1000.0})))
+}
+
 /// Whether the index could take the pages alone.
 fn index_pages(reg: &Registry, key: &str, pages: &[PathBuf]) -> Result<bool> {
     let root = reg.root(key)?;
@@ -948,6 +1060,96 @@ fn index_pages(reg: &Registry, key: &str, pages: &[PathBuf]) -> Result<bool> {
     Ok(true)
 }
 
+/// Take an original that is no longer on the shelf out of the index, so a search does not show a file that cannot be
+/// opened. One the index never held is an error: `why` says what the reading met.
+fn drop_original(reg: &Registry, key: &str, name: &str, started: Instant, why: String) -> Result<Value> {
+    let name = crate::shelf::compose_hangul(name);
+    let path = format!("shelf:{name}");
+    let passages = format!("{path}#L");
+    let _write = index_lock(reg, key, "write.lock")?;
+    let state = index_store::state(key)?.ok_or("index the library first: benedict index")?;
+    let mut known = index_store::hashes(key)?;
+    let before = known.len();
+    let mut removed: Vec<String> = known.keys().filter(|p| **p == path || p.starts_with(&passages)).cloned().collect();
+    if removed.is_empty() {
+        return Err(why);
+    }
+    known.retain(|p, _| *p != path && !p.starts_with(&passages));
+    crate::shelf_text::forget_one(key, &name)?;
+    index_store::write(key, false, &mut |sink| {
+        for path in removed.drain(..) {
+            sink(IndexEntry::Removed(path))?;
+        }
+        Ok(Some(new_state(&state.root, &state.shelf_root, known.len() as u64)))
+    })?;
+    Ok(json!({"library":key,"scope":"original","path":path,"status":"gone","changed":before != known.len(),
+        "seconds":(started.elapsed().as_secs_f64()*1000.0).round()/1000.0}))
+}
+
+/// Index one shelf original that was just written, without a walk over the wiki and the shelf: on a network disk that
+/// walk took minutes, and an original waited up to a day for it. It is listed under the same path a full index gives it,
+/// so it is never there twice.
+fn index_original(reg: &Registry, key: &str, name: &str) -> Result<Value> {
+    let started = Instant::now();
+    let shelf = reg.shelf(key)?.ok_or("the library has no shelf")?;
+    let name = name.strip_prefix("shelf:").unwrap_or(name);
+    let (name, status) = match crate::shelf_text::read_one(&shelf, key, name) {
+        Ok(read) => read,
+        Err(e) => return if crate::shelf::gone(&shelf, name) { drop_original(reg, key, name, started, e) } else { Err(e) },
+    };
+    let path = format!("shelf:{name}");
+    let text = crate::shelf_text::text(&shelf, key, &name)?;
+    let mut documents = Vec::new();
+    if let Some(pattern) = crate::passage::pattern(&reg.rows[key])?
+        && pattern.is_match(&name)
+    {
+        for (first, last) in crate::passage::split(&text) {
+            documents.push((crate::passage::key(&path, first, last), crate::passage::text(&path, &text, first, last)));
+        }
+    }
+    documents.push((path.clone(), text));
+    let (root_text, shelf_text) = reg.roots(key)?;
+    let _write = index_lock(reg, key, "write.lock")?;
+    if index_store::state(key)?.is_none_or(|s| s.root != root_text || s.shelf_root != shelf_text) {
+        return Err("index the library first: benedict index".into());
+    }
+    let mut known = index_store::hashes(key)?;
+    let whole = hash_of(&documents[documents.len() - 1].1);
+    // A wiki page with the same text stands for the original.
+    let stands = known.iter().any(|(p, h)| !p.starts_with("shelf:") && *h == whole);
+    let (passages, mut removed) = (format!("{path}#L"), Vec::new());
+    known.retain(|p, _| {
+        let old = (*p == path || p.starts_with(&passages)) && (stands || !documents.iter().any(|(d, _)| d == p));
+        if old {
+            removed.push(p.clone());
+        }
+        !old
+    });
+    let mut wrote = Vec::new();
+    if !stands {
+        for (path, text) in documents {
+            let hash = hash_of(&text);
+            if known.insert(path.clone(), hash.clone()).as_deref() != Some(hash.as_str()) {
+                wrote.push(indexed(path, &text, hash));
+            }
+        }
+    }
+    let changed = !(wrote.is_empty() && removed.is_empty());
+    if changed {
+        index_store::write(key, false, &mut |sink| {
+            for path in removed.drain(..) {
+                sink(IndexEntry::Removed(path))?;
+            }
+            for doc in wrote.drain(..) {
+                sink(IndexEntry::Document(doc))?;
+            }
+            Ok(Some(new_state(&root_text, &shelf_text, known.len() as u64)))
+        })?;
+    }
+    Ok(json!({"library":key,"scope":"original","path":path,"status":status,"changed":changed,
+        "seconds":(started.elapsed().as_secs_f64()*1000.0).round()/1000.0}))
+}
+
 /// One library's hits, from the search room that holds its index in memory. Without the room
 /// nothing is searched: reading the files here instead would hide that the room is not running.
 /// The gate of a library that runs in another container, from its registry row: its address and the pass to show.
@@ -963,15 +1165,13 @@ struct Gate<'a> {
     token: Option<&'a str>,
 }
 
-/// How long a search or read sent with --library waits for a gate: the gate itself stops a command after
-/// 120 seconds, and its client waits ten more.
-const GATE_DIRECT: std::time::Duration = std::time::Duration::from_secs(130);
-
-/// How long a central search waits for each library it reads through a gate. A library's search answered in
-/// about two seconds when measured, so ten leaves room without holding the central hits long;
-/// LIBRARY_GATE_TIMEOUT (whole seconds) changes it.
-pub(crate) fn near_wait() -> Result<std::time::Duration> {
-    Ok(std::time::Duration::from_secs(seconds("LIBRARY_GATE_TIMEOUT", 10)?))
+/// Who waits for a gate's answer: a caller that asked that library, as long as the gate works on it (the gate itself
+/// stops a command that takes too long); or a search that reads the library beside its own, no longer than that library
+/// took before (`waits`; LIBRARY_GATE_TIMEOUT, whole seconds, sets it), so one that hangs does not hold the hits.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Wait {
+    Asked,
+    Beside,
 }
 
 /// The shelf families of a library that runs in another container, asked through its gate; None for a library here.
@@ -979,7 +1179,7 @@ pub(crate) fn families_at_gate(config: &Path, key: Option<&str>) -> Result<Optio
     let reg = Registry::open(config)?;
     let name = reg.key(key)?;
     match gate(&reg, name) {
-        Some(g) => through_gate(g, "families", Vec::new(), GATE_DIRECT).map(Some),
+        Some(g) => through_gate(g, "families", Vec::new(), Wait::Asked).map(Some),
         None => Ok(None),
     }
 }
@@ -989,7 +1189,7 @@ pub(crate) fn families_at_gate(config: &Path, key: Option<&str>) -> Result<Optio
 pub(crate) fn send_at_gate(config: &Path, key: &str, cmd: &str, args: Vec<String>) -> Result<Option<Value>> {
     let reg = Registry::open(config)?;
     match gate(&reg, key) {
-        Some(g) => through_gate(g, cmd, args, GATE_DIRECT).map(Some),
+        Some(g) => through_gate(g, cmd, args, Wait::Asked).map(Some),
         None => Ok(None),
     }
 }
@@ -1012,7 +1212,7 @@ pub(crate) fn search_in(
     key: &str,
     query: &str,
     top: usize,
-    wait: std::time::Duration,
+    wait: Wait,
     vector: bool,
     given: Option<&crate::embed::Given>,
 ) -> Result<Value> {
@@ -1055,7 +1255,13 @@ fn question_vector(query: &str) -> Option<crate::embed::Given> {
 }
 
 /// One request to a library's gate (docs/gate.md): one JSON line out, one JSON line back.
-fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Duration) -> Result<Value> {
+fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: Wait) -> Result<Value> {
+    // A search beside other libraries is given up when its gate is gone (`alive`); what was asked of that library itself
+    // is waited for until the gate answers or closes the connection. The operator's setting puts a time in its place.
+    let wait = match wait {
+        Wait::Asked => Until::Closed,
+        Wait::Beside => crate::waits::set("LIBRARY_GATE_TIMEOUT")?.map_or(Until::Gone, Until::Passed),
+    };
     let mut request = json!({"cmd":cmd,"args":args});
     // A signer the operator names (LIBRARY_GATE_SIGN_CMD) may prove a being for this request instead of the pass:
     // what it answers goes beside the request; with no signer, or no answer from it, the pass is shown. Without a
@@ -1070,13 +1276,14 @@ fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Durat
             Some(token) => request["token"] = json!(token),
             // A gate that gives no challenge takes passes only, and its own answer says so.
             None => {
-                if let Some(nonce) = exchange(gate.address, &json!({"cmd":"nonce"}), wait)
-                    .ok()
-                    .and_then(|v| v["nonce"].as_str().map(str::to_owned))
-                {
-                    let name = crate::gate::agent_name();
+                // What the agent keeps through such a gate goes with its name alone, so the record there says who kept it.
+                let nonce = exchange(gate.address, &json!({"cmd":"nonce"}), wait).ok();
+                let name = crate::gate::agent_name();
+                if let Some(nonce) = nonce.and_then(|v| v["nonce"].as_str().map(str::to_owned)) {
                     let key = crate::gate::own_key(&name)?;
                     request["signed"] = crate::gate::sign(&name, &key, &nonce, cmd, &request["args"]);
+                } else if matches!(cmd, "save" | "work" | "task") {
+                    request["agent"] = json!(name);
                 }
             }
         },
@@ -1084,8 +1291,22 @@ fn through_gate(gate: Gate, cmd: &str, args: Vec<String>, wait: std::time::Durat
     exchange(gate.address, &request, wait)
 }
 
+/// How long a gate's answer is waited for.
+#[derive(Clone, Copy)]
+enum Until {
+    /// Until the gate answers or closes the connection.
+    Closed,
+    /// While the gate is alive.
+    Gone,
+    /// The time the operator set.
+    Passed(std::time::Duration),
+}
+
+/// Opening a connection to a host that is there takes milliseconds; one that is off would hold the caller for minutes.
+const CONNECT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// One JSON line to a gate and its one JSON line back; an answer that is an error comes back as one.
-fn exchange(address: &str, request: &Value, wait: std::time::Duration) -> Result<Value> {
+fn exchange(address: &str, request: &Value, wait: Until) -> Result<Value> {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     let fail = |e: &dyn std::fmt::Display| format!("gate {address}: {e}");
@@ -1094,16 +1315,27 @@ fn exchange(address: &str, request: &Value, wait: std::time::Duration) -> Result
         .map_err(|e| fail(&e))?
         .next()
         .ok_or_else(|| fail(&"no address"))?;
-    let stream = TcpStream::connect_timeout(&target, wait.min(std::time::Duration::from_secs(3)))
-        .map_err(|e| fail(&e))?;
-    stream.set_read_timeout(Some(wait)).map_err(|e| fail(&e))?;
+    let (open, silence) = match wait {
+        Until::Closed => (CONNECT, None),
+        Until::Gone => (CONNECT, Some(crate::alive::BEAT)),
+        Until::Passed(w) => (w.min(CONNECT), Some(w)),
+    };
+    let stream = TcpStream::connect_timeout(&target, open).map_err(|e| fail(&e))?;
+    stream.set_read_timeout(silence).map_err(|e| fail(&e))?;
     writeln!(&stream, "{request}").map_err(|e| fail(&e))?;
     let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).map_err(|e| match e.kind() {
+    let read = if let Until::Gone = wait {
+        // A gate answers a challenge at once, whatever else it does and in every version.
+        let alive = || crate::alive::answers(&target, "{\"cmd\":\"nonce\"}\n");
+        BufReader::new(crate::alive::Patient::new(&stream, alive)).read_line(&mut line)
+    } else {
+        BufReader::new(&stream).read_line(&mut line)
+    };
+    read.map_err(|e| match (e.kind(), wait) {
         // A read timeout shows as WouldBlock on Unix and TimedOut on Windows: say how long it was waited for.
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => fail(&format!(
+        (std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut, Until::Passed(w)) => fail(&format!(
             "did not answer within {} s (LIBRARY_GATE_TIMEOUT sets how long a central search waits)",
-            wait.as_secs()
+            w.as_secs_f64().ceil()
         )),
         _ => fail(&e),
     })?;
@@ -1282,7 +1514,7 @@ pub fn verify_references(config: &Path, key: &str, references: &str) -> Result<(
                     return Err(format!("invalid evidence: {key} does not read {other}; add {other} to {key}'s reads to cite it"));
                 }
                 match gate(&reg, other) {
-                    Some(g) => through_gate(g, "read", read_args(path, None), GATE_DIRECT).map(|_| ()),
+                    Some(g) => through_gate(g, "read", read_args(path, None), Wait::Asked).map(|_| ()),
                     None => read(&reg, other, path, None).map(|_| ()),
                 }
                 .map_err(|e| format!("invalid evidence in {other}: {e}"))?;
@@ -1306,6 +1538,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     }
     let mut config = "library.json";
     let mut key = None;
+    let mut one = None;
     let mut top = 5;
     let mut each = None;
     let mut lang = "en";
@@ -1361,6 +1594,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
             ("method", "--lang") => lang = value()?,
             ("index" | "search" | "read", "--config") => config = value()?,
             ("index" | "search" | "read", "--library") => key = Some(value()?),
+            ("index", "--original") => one = Some(value()?),
             ("search" | "read", "--question") => question = value()?,
             ("read", "--pages") => pages = Some(value()?),
             ("search", "--top") => {
@@ -1416,12 +1650,16 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     } else {
         Vec::new()
     };
-    let wait = if reads.is_empty() { GATE_DIRECT } else { near_wait()? };
+    let wait = if reads.is_empty() { Wait::Asked } else { Wait::Beside };
     let (query, reg) = (pos.first().copied().unwrap_or(""), &reg);
     // The libraries it reads share the question: its vector is made once and handed to each.
     let shared = carried.or_else(|| (!reads.is_empty() && gate(reg, name).is_none()).then(|| question_vector(query)).flatten());
     let shared = shared.as_ref();
-    let (mut output, near) = std::thread::scope(|s| -> Result<(Value, Vec<Value>)> {
+    // Earlier saved answers and other sessions' notes do not depend on the hits, so they are looked up beside the search.
+    let beside = cmd == "search" && !hits_only && crate::records::enabled();
+    let (mut output, near, notes) = std::thread::scope(|s| -> Result<(Value, Vec<Value>, _)> {
+        let saved = beside.then(|| s.spawn(|| crate::records::asked(name, question, query, 3)));
+        let worked = beside.then(|| s.spawn(|| crate::records::worked(name, question, query, session.as_deref(), 5)));
         let asked: Vec<_> = reads
             .iter()
             .map(|&other| (other, s.spawn(move || search_in(reg, other, query, each.unwrap_or(3), wait, false, shared))))
@@ -1429,14 +1667,17 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
         let output = match cmd {
             "read" if given => outside(name, query)?,
             "read" => match gate(reg, name) {
-                Some(g) => through_gate(g, "read", read_args(query, pages), GATE_DIRECT)?,
+                Some(g) => through_gate(g, "read", read_args(query, pages), Wait::Asked)?,
                 None => read(reg, name, query, pages)?,
             },
             "index" if gate(reg, name).is_some() => {
                 return Err(format!("{name} is indexed in its own container, behind its gate"));
             }
-            "index" => build_index(reg, name)?,
-            _ => search_in(reg, name, query, top, GATE_DIRECT, side.is_some(), shared)?,
+            "index" => match one {
+                Some(original) => index_original(reg, name, original)?,
+                None => build_index(reg, name)?,
+            },
+            _ => search_in(reg, name, query, top, Wait::Asked, side.is_some(), shared)?,
         };
         // The central row's `maxd` keeps only the hits of a read library within that vector distance of the
         // question; a hit whose library measured no distance cannot be judged and stays. A caller that says how many
@@ -1460,7 +1701,9 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
                 row
             })
             .collect();
-        Ok((output, near))
+        let lost = || Err("the lookup beside the search failed".to_string());
+        let notes = saved.zip(worked).map(|(a, w)| (a.join().unwrap_or_else(|_| lost()), w.join().unwrap_or_else(|_| lost())));
+        Ok((output, near, notes))
     })?;
     if !reads.is_empty() {
         output["near"] = Value::Array(near);
@@ -1476,14 +1719,14 @@ pub fn run(cmd: &str, args: &[String]) -> Result<Option<i32>> {
     if cmd == "search" && !hits_only {
         sections(reg, name, question, pos[0], session.as_deref(), all, &mut output);
     }
-    if cmd == "search" && !hits_only && crate::records::enabled() {
+    if let Some((saved, worked)) = notes {
         // Earlier saved answers sit beside the ranked hits and never take a place from them.
-        match crate::records::asked(name, question, pos[0], 3) {
+        match saved {
             Ok(rows) => output["asked"] = Value::Array(rows),
             Err(e) => output["asked_error"] = json!(e),
         }
         // What other sessions noted on their work, before the librarian files it.
-        match crate::records::worked(name, question, pos[0], session.as_deref(), 5) {
+        match worked {
             Ok(rows) => output["worked"] = Value::Array(rows),
             Err(e) => output["worked_error"] = json!(e),
         }
@@ -1888,7 +2131,7 @@ fn web_step(key: &str, query: &str) -> Result<(Value, i32)> {
         );
         return Ok((json!({"library":key,"configured":false,"next":next}), 1));
     };
-    let mut step = Step::start("web", &cmd, key, query, seconds("LIBRARY_WEB_TIMEOUT", 540)?, false)?.finish(None)?;
+    let mut step = Step::start("web", &cmd, key, query, crate::waits::set("LIBRARY_WEB_TIMEOUT")?, false)?.finish(None)?;
     let code = step["exit_code"].as_i64().unwrap_or(1) as i32;
     step["library"] = json!(key);
     step["configured"] = json!(true);
@@ -1898,10 +2141,9 @@ fn web_step(key: &str, query: &str) -> Result<(Value, i32)> {
 /// The side step of a search: what a deployment shows beside the hits, such as today's pages or its decision
 /// records. LIBRARY_SIDE_CMD is a command line that receives the library key and the search terms like the web
 /// step. It starts before the search and is collected after it, so it adds no time unless it is the slower of the two.
-/// It is optional like the query embedding, so by default it may hold the hits no longer than that does;
-/// LIBRARY_SIDE_TIMEOUT (whole seconds) changes the limit. Its standard input brings the question's vector, one JSON
-/// array on one line, once the search made it, so it need not embed the question again; it closes empty when the search
-/// made none (no embedding server, or a library without vectors).
+/// It is stopped long past what it took before (`waits`); LIBRARY_SIDE_TIMEOUT (whole seconds) sets the limit. Its
+/// standard input brings the question's vector, one JSON array on one line, once the search made it, so it need not embed
+/// the question again; it closes empty when the search made none (no embedding server, or a library without vectors).
 fn side_step(key: &str, query: &str) -> Result<Option<Step>> {
     let Some(cmd) = std::env::var("LIBRARY_SIDE_CMD")
         .ok()
@@ -1909,19 +2151,12 @@ fn side_step(key: &str, query: &str) -> Result<Option<Step>> {
     else {
         return Ok(None);
     };
-    let limit = seconds("LIBRARY_SIDE_TIMEOUT", crate::embed::QUERY_WAIT.as_secs())?;
+    let limit = crate::waits::set("LIBRARY_SIDE_TIMEOUT")?.or_else(|| crate::waits::plan(SIDE));
     Step::start("side", &cmd, key, query, limit, true).map(Some)
 }
 
-pub(crate) fn seconds(name: &str, default: u64) -> Result<u64> {
-    match std::env::var(name) {
-        Ok(s) => s
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| format!("{name} must be whole seconds")),
-        Err(_) => Ok(default),
-    }
-}
+/// The name the side step's times are kept under.
+const SIDE: &str = "side step";
 
 /// A deployment's command line (`crate::command_line`: `sh` on Unix, the program itself on Windows) with the library
 /// key and the search terms (the intake folder, for the librarian's intake) as its last two arguments
@@ -1932,12 +2167,12 @@ pub(crate) struct Step {
     input: Option<std::process::ChildStdin>,
     out: fs::File,
     err: fs::File,
-    limit: u64,
-    deadline: Instant,
+    limit: Option<std::time::Duration>,
+    began: Instant,
 }
 
 impl Step {
-    pub(crate) fn start(what: &'static str, cmd: &str, key: &str, query: &str, limit: u64, piped: bool) -> Result<Step> {
+    pub(crate) fn start(what: &'static str, cmd: &str, key: &str, query: &str, limit: Option<std::time::Duration>, piped: bool) -> Result<Step> {
         use std::process::Stdio;
         let io = |e: std::io::Error| format!("{what} step: {e}");
         let out = tempfile::tempfile().map_err(io)?;
@@ -1951,9 +2186,8 @@ impl Step {
             .stderr(err.try_clone().map_err(io)?)
             .spawn()
             .map_err(|e| crate::start_error(&program, &format!("{what} step"), e))?;
-        let deadline = Instant::now() + std::time::Duration::from_secs(limit);
         let input = child.stdin.take();
-        Ok(Step { what, child, input, out, err, limit, deadline })
+        Ok(Step { what, child, input, out, err, limit, began: Instant::now() })
     }
 
     /// Its exit code (124 when it was stopped at the limit), what it printed, and why it failed. `input` is written
@@ -1972,7 +2206,7 @@ impl Step {
             if let Some(status) = self.child.try_wait().map_err(io)? {
                 break Some(status);
             }
-            if Instant::now() >= self.deadline {
+            if self.limit.is_some_and(|l| self.began.elapsed() >= l) {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
                 break None;
@@ -1988,10 +2222,14 @@ impl Step {
         let (stdout, stderr) = (text(&mut self.out)?, text(&mut self.err)?);
         let code = status.map_or(124, |s| s.code().unwrap_or(1));
         // How long the step took, to a tenth of a second.
-        let took = self.limit as f64 - self.deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+        let took = self.began.elapsed();
+        if what == "side" {
+            crate::waits::keep(SIDE, took, status.is_none());
+        }
+        let took = took.as_secs_f64();
         let mut step = json!({"exit_code":code,"output":stdout,"seconds":(took * 10.0).round() / 10.0});
         if status.is_none() {
-            step["error"] = json!(format!("{what} step stopped after {} seconds", self.limit));
+            step["error"] = json!(format!("{what} step stopped after {} seconds", self.limit.unwrap_or_default().as_secs_f64().ceil()));
         } else if !stderr.trim().is_empty() {
             step["error"] = json!(stderr.trim());
         }

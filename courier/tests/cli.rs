@@ -139,14 +139,13 @@ fn deny_list_covers_file_paths() {
     assert!(err.contains("secrets (deny list)") && !target.exists());
 }
 
+/// The courier stops nothing: the command runs to its end, and an older call's --timeout says it limits nothing.
 #[test]
-fn timeout_kills_the_group() {
-    let st = fresh("timeout");
-    let t = std::time::Instant::now();
-    let (code, out, _) = run(&st, &[], &["--why", "x", "--timeout", "1", "--", "sleep 30 & sleep 30"]);
-    assert_eq!(code, 124);
-    assert!(out.contains("stopped at 1s limit"));
-    assert!(t.elapsed().as_secs() < 5);
+fn a_command_runs_to_its_end() {
+    let st = fresh("no-limit");
+    let (code, out, _) = run(&st, &[("COURIER_TIMEOUT", "1")], &["--why", "x", "--timeout", "1", "--", "sleep 2; echo ended"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.starts_with("ended\n") && out.contains("--timeout limits nothing any more"), "{out}");
 }
 
 #[test]
@@ -277,7 +276,7 @@ fn standard_input_reaches_the_command() {
 fn help_names_every_option() {
     let st = fresh("help");
     let (_, help, _) = run(&st, &[], &["--help"]);
-    for option in ["--why", "--timeout", "--show"] {
+    for option in ["--why", "--show"] {
         assert!(help.contains(option), "{help}");
     }
 }

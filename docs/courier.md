@@ -6,7 +6,7 @@ the courier runs it, keeps the whole output in a file, shows the agent only what
 
 ```bash
 cargo build --locked --release --manifest-path courier/Cargo.toml
-courier/target/release/courier --why "run the tests before the merge" --timeout 600 -- 'cargo test --locked'
+courier/target/release/courier --why "run the tests before the merge" -- 'cargo test --locked'
 ```
 
 ## Return a result to the requesting room
@@ -44,8 +44,9 @@ If the command finished but the library was unavailable during delivery, run `co
   again with `--show N` (characters) or `--show all` when the whole output is what the work needs.
 - **Standard input passes through.** What is piped to the courier reaches the command, as it would without the
   courier (`courier --why … -- 'ssh host "cat > f"' < local`).
-- **Same exit code.** The command's exit code is the courier's. A time limit (`--timeout`, default 300 s) stops the
-  whole process group and exits 124.
+- **Same exit code.** The command's exit code is the courier's. The courier sets no time limit: a command runs to
+  its end, and a wrapper that measures how long commands take may limit it (`courier --why … -- 'capped …'`). `--timeout`
+  of earlier versions is accepted and limits nothing.
 - **Ledger.** `ledger.jsonl` in the state folder: time, reason, command (first 300 characters), exit code, time,
   output and shown sizes, the full-output file, and whether the deny list and sandbox were set. Refusals are there too.
 - **Secret values are not kept.** A value named by a header (`Authorization: token …`), a name (`API_KEY=…`), a flag

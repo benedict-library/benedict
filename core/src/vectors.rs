@@ -2,7 +2,7 @@
 //! catalog hash changed, part by part, and keeps the vectors in the database next to the index.
 //! The search room loads them with the index. Without `LIBRARY_EMBED_URL` nothing happens.
 use crate::embed;
-use crate::index_store::{self, SCOPE, WRITE_WAIT, copy_line, has_table, postgres_rows, postgres_schema, psql_errors, sql_error, vector_schema};
+use crate::index_store::{self, SCOPE, copy_line, has_table, postgres_rows, postgres_schema, psql_errors, sql_error, vector_schema};
 use crate::local::{Registry, read};
 use crate::records::{Database, backend, pg_variables, project, psql, scope, sqlite};
 use chrono::{SecondsFormat, Utc};
@@ -89,7 +89,6 @@ impl<'a> Store<'a> {
         let database = match backend()? {
             Database::Sqlite(path) => {
                 let db = sqlite(&path, true)?;
-                db.busy_timeout(WRITE_WAIT).map_err(sql_error)?;
                 if !has_table(&db, "benedict_catalog")? {
                     return Ok(None);
                 }
@@ -364,6 +363,31 @@ fn parts(text: &str) -> Vec<String> {
     chars.chunks(PART).map(|c| c.iter().collect()).collect()
 }
 
+/// The place of a document among those that wait: the latest day first; within a day the shorter pages first, so one long
+/// list does not take a whole cycle from the others that came with it; then the latest time.
+type Came = (std::cmp::Reverse<i64>, u64, std::cmp::Reverse<i64>);
+
+fn came(path: &str, wiki: Option<&Path>, shelf: Option<&crate::shelf::Shelf>, read: &HashMap<String, (String, i64)>) -> Came {
+    let (seconds, parts, time) = match path.strip_prefix("shelf:") {
+        Some(name) => {
+            let name = crate::passage::parse(name).map_or(name, |(original, ..)| original);
+            match read.get(name) {
+                Some((at, mtime)) => (chrono::DateTime::parse_from_rfc3339(at).map_or(*mtime, |t| t.timestamp()), 0, *mtime),
+                None => {
+                    let time = shelf.and_then(|s| crate::shelf::size_and_time(s, name).ok()).map_or(0, |(_, t)| t);
+                    (time, 0, time)
+                }
+            }
+        }
+        None => {
+            let found = wiki.and_then(|root| root.join(path).metadata().ok());
+            let time = found.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+            (time, found.map_or(0, |m| m.len() / PART as u64), time)
+        }
+    };
+    (std::cmp::Reverse(seconds.div_euclid(86_400)), parts, std::cmp::Reverse(time))
+}
+
 fn run(config: &Path, key: &str) -> Result<Value> {
     let Some(url) = embed::url() else {
         return Ok(json!({"status":"not_configured"}));
@@ -390,13 +414,22 @@ fn run(config: &Path, key: &str) -> Result<Value> {
     // On one's own computer, without a GPU, an original whose passages are indexed is not embedded again as a whole: its
     // text is in them. On 40 questions to two projects the answer's sentence was shown for 24 with the passages alone and
     // 25 with both, and the text is embedded once instead of twice.
-    let whole = if crate::care::inside() { crate::passage::originals(catalog.iter().map(|(p, ..)| p.as_str())) } else { HashSet::new() };
+    let whole = if crate::care::own() { crate::passage::originals(catalog.iter().map(|(p, ..)| p.as_str())) } else { HashSet::new() };
     let wanted: Vec<&(String, String, String)> = catalog.iter().filter(|(p, ..)| !whole.contains(p.as_str())).collect();
     let indexed: HashSet<&str> = wanted.iter().map(|(p, _, _)| p.as_str()).collect();
     let removed: Vec<&String> = have.keys().filter(|p| !indexed.contains(p.as_str())).collect();
     let mut todo: Vec<&(String, String, String)> = wanted.into_iter().filter(|(p, _, h)| have.get(p) != Some(h)).collect();
     // Whole documents and the beginnings of long ones first: each is then found by meaning before its other passages.
-    todo.sort_by_key(|(path, ..)| crate::passage::parse(path).is_some_and(|(_, first, _)| first > 1));
+    // Among them what came last first: it is what people ask about, and by path alone it waited behind every document left
+    // from earlier cycles.
+    if !todo.is_empty() {
+        let root = reg.root(key).ok();
+        let read = crate::shelf_text::times(key)?;
+        todo.sort_by_cached_key(|(path, ..)| {
+            let later = crate::passage::parse(path).is_some_and(|(_, first, _)| first > 1);
+            (later, came(path, root.as_deref(), shelf.as_ref(), &read))
+        });
+    }
     // Inside a room on one's own computer a cycle embeds for its minute (care::embed_for) and leaves the rest to the next.
     let budget = crate::care::inside().then(crate::care::embed_for);
     let pictures = crate::shelf_text::pictures(key)?;

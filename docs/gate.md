@@ -80,6 +80,9 @@ To keep a known resident on another computer without opening new names, run `ben
 its `LIBRARY_AGENT`), which prints `{"name","public"}`, and keep that key at the gate:
 `benedict gate keys add NAME PUBLIC`.
 
+A relay you write in front of a library on another computer may give no challenge. The request then carries the caller's
+name alone (`"agent"`), which the relay may pass on as `LIBRARY_AGENT`. It is a name, not a proof.
+
 Calls from the gate's own computer are told by their address, so behind a reverse proxy or an SSH tunnel every call looks
 local. There, and wherever other people's programs run on that computer, set `LIBRARY_GATE_KEYS=kept` in the library's
 settings: only names already kept come in, and the owner adds each one. `LIBRARY_GATE_KEYS=off` takes no agent's own key.
@@ -154,8 +157,9 @@ registry row that names its gate and has no `wiki_root`, and list it in the cent
 
 A search of the central library then adds that library's top three hits under `near`, and `search --library harbor`
 and `read --library harbor PATH` go to its gate. The library behind the gate keeps its pages, index and records in its
-own container and does not read the central library. When a gate does not answer within ten seconds
-(`LIBRARY_GATE_TIMEOUT`, whole seconds), `near` says so for that library and the central hits come back as usual.
+own container and does not read the central library. When a gate gives no sign of life for about a
+minute, or no answer within `LIBRARY_GATE_TIMEOUT` (whole seconds) where that is set, `near` says so for that library and
+the central hits come back as usual.
 The central library's container must reach the address: put both on one network (step 3), or publish the gate's port on
 a host address that only the central library's host can reach.
 

@@ -156,3 +156,29 @@ fn a_central_library_saves_in_a_gate_library_with_its_pass() {
     let kept = run(&far, &["recall", "--query", "ferry"]);
     assert!(kept.to_string().contains("At dawn."), "{kept}");
 }
+
+/// A save is kept once: as the record of the library behind the gate, and its own `activity` shows it. The library that
+/// sent it keeps no copy, so a program that adds up every library counts one save as one.
+#[test]
+fn a_save_through_a_gate_is_kept_only_behind_the_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let far = temp.path().join("harbor");
+    let near = temp.path().join("central");
+    fs::create_dir_all(&near).unwrap();
+    let (_room, _gate, address) = harbor(&far, "");
+    let token = run(&far, &["gate", "pass", "add", "central", "--save"])["token"].as_str().unwrap().to_owned();
+    run(&near, &["init", "--key", "main", "--name", "Main library"]);
+    let path = near.join("library.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    reg["libraries"]["harbor"] = json!({"name":"Harbor library","gate":address,"token":token});
+    fs::write(&path, reg.to_string()).unwrap();
+    let _central = common::Room::start(|| cmd(&near, ""));
+    let send = |args: &[&str]| cmd(&near, "").env("LIBRARY_AGENT", "mira").args(args).output().unwrap();
+    let out = send(&["save", "--library", "harbor", "--refs", "entities/ferry.md", "When does the ferry leave?", "At dawn."]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(run(&near, &["activity"])["rows"], json!([]));
+    let kept = run(&far, &["activity"]);
+    let saves: Vec<&Value> = kept["rows"].as_array().unwrap().iter().filter(|r| r["did"] == "save").collect();
+    assert_eq!(saves.len(), 1, "{kept}");
+    assert_eq!(saves[0]["sources"], json!(["entities/ferry.md"]), "{kept}");
+}

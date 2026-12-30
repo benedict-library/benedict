@@ -98,7 +98,8 @@ pub(crate) fn covered(paths: &[String], with_vector: &BTreeSet<u32>) -> bool {
         return true;
     }
     let split = originals(paths.iter().map(String::as_str));
-    (0u32..).zip(paths).all(|(doc, path)| with_vector.contains(&doc) || split.contains(path.as_str()))
+    // An empty path is the number of a document that is gone.
+    (0u32..).zip(paths).all(|(doc, path)| path.is_empty() || with_vector.contains(&doc) || split.contains(path.as_str()))
 }
 
 /// A passage's text: a heading that names the original and the lines, then the lines.

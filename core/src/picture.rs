@@ -2,7 +2,6 @@
 //! JPEG, PNG, GIF, BMP or WebP goes as it is, and any other format, or a file over 20 MB, through the operator's command
 //! (`LIBRARY_PICTURE_CMD`), which makes a picture the server opens.
 use std::path::Path;
-use std::time::Duration;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -43,8 +42,7 @@ pub(crate) fn prepared(bytes: Vec<u8>, name: &str) -> Result<Vec<u8>> {
     std::fs::write(&from, bytes).map_err(|e| e.to_string())?;
     let (mut command, _) = crate::command_line(&line)?;
     command.arg(&from).arg(&to);
-    let wait = Duration::from_secs(crate::local::seconds("LIBRARY_PICTURE_TIMEOUT", 120)?);
-    let (status, _) = crate::shelf::run_reader(&mut command, Some(wait))?;
+    let (status, _) = crate::shelf::run_reader(&mut command, crate::waits::set("LIBRARY_PICTURE_TIMEOUT")?)?;
     let made = std::fs::read(&to).unwrap_or_default();
     if !status.success() || made.is_empty() {
         return Err("LIBRARY_PICTURE_CMD made no picture".into());

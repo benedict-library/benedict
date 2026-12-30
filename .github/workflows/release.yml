@@ -28,15 +28,19 @@ jobs:
       - name: Check the tag against the crate versions
         run: |
           version=${GITHUB_REF_NAME#v}
+          # Published versions end in a multiple of ten (CONTRIBUTING.md).
+          [[ $version =~ ^[0-9]+\.[0-9]+\.([1-9][0-9]*)?0$ ]] || { echo "$version is not published: the last number is a multiple of ten" >&2; exit 1; }
           for crate in core courier verification/handoff; do
             grep -qx "version = \"$version\"" "$crate/Cargo.toml" || { echo "$crate/Cargo.toml is not $version" >&2; exit 1; }
           done
+      # The notes are every section since the last published version: 0.7.10 tells what 0.7.1 to 0.7.10 changed.
       - name: Create the release from the changelog
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=${GITHUB_REF_NAME#v}
-          awk -v v="[$version]" 'index($0, "## " v) == 1 {on=1; next} on && /^## \[/ {exit} on {print}' CHANGELOG.md > notes.md
+          last=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
+          bash .github/release-notes.sh "$version" "${last#v}" < CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no section for $version" >&2; exit 1; }
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Benedict $version" --notes-file notes.md
@@ -152,8 +156,9 @@ jobs:
           mkdir assets && cd assets
           # GitHub keeps each uploaded asset's SHA-256 (digest): reading it adds no download to the release's count,
           # so the count shows the users' downloads only.
-          gh api "repos/$GH_REPO/releases/tags/$GITHUB_REF_NAME" \
-            --jq '.assets[] | select(.name | test("^benedict-.*\\.(tar\\.gz|zip)$")) | "\(.digest) \(.name)"' > digests
+          # The release is still a draft here, and the tags address answers for published releases only: the list has it.
+          gh api "repos/$GH_REPO/releases?per_page=20" \
+            --jq '.[] | select(.tag_name == env.GITHUB_REF_NAME) | .assets[] | select(.name | test("^benedict-.*\\.(tar\\.gz|zip)$")) | "\(.digest) \(.name)"' > digests
           [ "$(wc -l < digests)" -eq 5 ] || { echo "expected 5 program archives, found $(wc -l < digests)" >&2; exit 1; }
           ! grep -v '^sha256:[0-9a-f]\{64\} ' digests || { echo "an archive has no SHA-256 digest" >&2; exit 1; }
           { grep '\.tar\.gz$' digests | sort -k2; grep '\.zip$' digests | sort -k2; } | sed 's/^sha256:\([0-9a-f]*\) /\1  /' > SHA256SUMS

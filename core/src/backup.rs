@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     fs::File,
-    io,
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -33,8 +33,14 @@ fn checked(program: &mut Command) -> Result<Output> {
 }
 
 fn git(root: &Path) -> Command {
+    git_for(root, 0)
+}
+
+/// Git for a list of `names` documents: one run does the work of as many runs, so its time limit grows with them.
+fn git_for(root: &Path, names: usize) -> Command {
     let mut git = Command::new("timeout");
-    git.args(["30", "git", "-C"])
+    git.arg((30 + names / 10).to_string())
+        .args(["git", "-C"])
         .arg(root)
         .args([
             // A wiki mounted from the host is often owned by another account than the one in the container.
@@ -74,6 +80,14 @@ fn git(root: &Path) -> Command {
 
 fn text(cmd: &mut Command) -> Result<String> {
     String::from_utf8(checked(cmd)?.stdout).map_err(error)
+}
+
+/// A list for a command's standard input. A file cannot fill up while the command's answer waits to be read.
+fn list(bytes: &[u8]) -> Result<Stdio> {
+    let mut file = tempfile::tempfile().map_err(error)?;
+    file.write_all(bytes).map_err(error)?;
+    file.rewind().map_err(error)?;
+    Ok(file.into())
 }
 
 fn hash(path: &Path) -> Result<String> {
@@ -144,7 +158,8 @@ fn output_path(path: &Path, wiki: Option<&Path>) -> Result<PathBuf> {
 
 // Check tree modes and names before any checkout, and bind every source hash to that exact Git commit.
 fn verify_tree(root: &Path, commit: &str, expected: &Value) -> Result<()> {
-    let mut actual = BTreeMap::new();
+    let mut names = Vec::new();
+    let mut ids = String::new();
     for entry in text(git(root).args(["ls-tree", "-rz", commit]))?.split_terminator('\0') {
         let (meta, name) = entry.split_once('\t').ok_or("invalid Git tree")?;
         if !(meta.starts_with("100644 blob ") || meta.starts_with("100755 blob "))
@@ -156,13 +171,50 @@ fn verify_tree(root: &Path, commit: &str, expected: &Value) -> Result<()> {
             .split_ascii_whitespace()
             .last()
             .ok_or("missing Git blob ID")?;
-        let blob = checked(git(root).args(["cat-file", "blob", id]))?.stdout;
-        actual.insert(name.to_string(), format!("{:x}", Sha256::digest(blob)));
+        names.push(name.to_string());
+        ids += id;
+        ids.push('\n');
     }
+    let mut child = git_for(root, names.len())
+        .args(["cat-file", "--batch"])
+        .stdin(list(ids.as_bytes())?)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    let read = blob_hashes(&mut BufReader::new(child.stdout.take().unwrap()), &ids);
+    if read.is_err() {
+        let _ = child.kill();
+    }
+    if !child.wait().map_err(error)?.success() && read.is_ok() {
+        return Err("could not read the Git blobs".into());
+    }
+    let actual: BTreeMap<String, String> = names.into_iter().zip(read?).collect();
     if actual.is_empty() || json!(actual) != *expected {
         return Err("snapshot documents differ from Git commit".into());
     }
     Ok(())
+}
+
+/// The SHA-256 of each blob in the answer of `git cat-file --batch`: `<id> blob <size>`, the bytes and a newline.
+fn blob_hashes(answer: &mut impl BufRead, ids: &str) -> Result<Vec<String>> {
+    ids.lines()
+        .map(|id| {
+            let mut head = String::new();
+            answer.read_line(&mut head).map_err(error)?;
+            let size = head
+                .trim_end()
+                .strip_prefix(&format!("{id} blob "))
+                .and_then(|size| size.parse::<u64>().ok())
+                .ok_or("missing Git blob")?;
+            let mut digest = Sha256::new();
+            let mut end = [0];
+            if io::copy(&mut answer.take(size), &mut digest).map_err(error)? != size {
+                return Err("short Git blob".into());
+            }
+            answer.read_exact(&mut end).map_err(error)?;
+            Ok(format!("{:x}", digest.finalize()))
+        })
+        .collect()
 }
 
 pub(crate) fn snapshot(config: &Path, key: Option<&str>, archive: &Path) -> Result<Value> {
@@ -196,44 +248,46 @@ pub(crate) fn snapshot(config: &Path, key: Option<&str>, archive: &Path) -> Resu
             "repository includes non-Markdown or removed tracked files; resolve explicitly".into(),
         );
     }
-    for name in files.keys() {
-        match git(&root)
-            .env_remove("GIT_LITERAL_PATHSPECS")
-            .args(["check-ignore", "-q", "--"])
-            .arg(format!("./{name}"))
-            .status()
-            .map_err(error)?
-            .code()
-        {
-            Some(0) => {
-                return Err(format!(
-                    "ignored Markdown document needs an explicit decision: {name}"
-                ));
-            }
-            Some(1) => (),
-            _ => return Err("could not check Git ignore rules".into()),
+    let ignored = git_for(&root, files.len())
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(list(files.keys().map(|name| format!("./{name}\0")).collect::<String>().as_bytes())?)
+        .output()
+        .map_err(error)?;
+    match ignored.status.code() {
+        Some(0) => {
+            let names = String::from_utf8_lossy(&ignored.stdout);
+            let name = names.split('\0').next().unwrap_or_default().trim_start_matches("./");
+            return Err(format!("ignored Markdown document needs an explicit decision: {name}"));
         }
-        // Store the exact source bytes, including CRLF; avoid local clean filters transforming a backup.
-        let file = root.join(name);
-        let blob = text(
-            git(&root)
-                .args(["hash-object", "-w", "--no-filters", "--"])
-                .arg(&file),
-        )?;
-        let mode = if executable(&fs::metadata(&file).map_err(error)?) {
-            "100755"
-        } else {
-            "100644"
-        };
-        checked(git(&root).args([
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            mode,
-            blob.trim(),
-            name,
-        ]))?;
+        Some(1) => (),
+        _ => return Err("could not check Git ignore rules".into()),
     }
+    // Store the exact source bytes, including CRLF; avoid local clean filters transforming a backup. The list Git
+    // reads has one path on a line, so a name that holds a newline is given on its own.
+    let base = root.to_str().ok_or("non-UTF-8 wiki path")?;
+    let (alone, listed): (Vec<&String>, Vec<&String>) =
+        files.keys().partition(|name| base.contains('\n') || name.contains('\n'));
+    let store = |paths: usize| {
+        let mut git = git_for(&root, paths);
+        git.args(["hash-object", "-w", "--no-filters"]);
+        git
+    };
+    let paths: String = listed.iter().map(|name| format!("{base}/{name}\n")).collect();
+    let stored = text(store(listed.len()).arg("--stdin-paths").stdin(list(paths.as_bytes())?))?;
+    let mut blobs: Vec<(&String, String)> = listed.iter().copied().zip(stored.lines().map(str::to_owned)).collect();
+    for name in alone {
+        blobs.push((name, text(store(1).arg("--").arg(root.join(name)))?.trim().to_owned()));
+    }
+    if blobs.len() != files.len() {
+        return Err("Git did not store every document".into());
+    }
+    let mut entries = String::new();
+    for (name, blob) in blobs {
+        let mode = if executable(&fs::metadata(root.join(name)).map_err(error)?) { "100755" } else { "100644" };
+        entries += &format!("{mode} {blob}\t{name}\0");
+    }
+    checked(git_for(&root, files.len()).args(["update-index", "-z", "--index-info"]).stdin(list(entries.as_bytes())?))?;
     let diff = git(&root)
         .args(["diff", "--cached", "--quiet"])
         .status()

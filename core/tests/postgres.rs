@@ -295,3 +295,61 @@ fn an_index_written_while_the_shelf_is_read_does_not_wait_for_itself() {
     assert_eq!((&row["documents"], &row["changed"]), (&json!(2103), &json!(2100)), "{row}");
     assert_eq!(index()["changed"], 0);
 }
+
+#[test]
+fn reading_records_does_not_wait_for_another_reader() {
+    let Some(url) = database() else { return };
+    // Its own database: the reader below holds the table all records share.
+    let url = own_database(&url, "records_beside_a_reader");
+    let library = Library::new("beside");
+    let _room = common::Room::start(|| library.cmd(Some(&url)));
+    library.run(Some(&url), &["save", "How long do refunds take?", "Five days.", "--refs", "refunds.md"]);
+    // A search that reads the records for a while, as one over a long history does.
+    let mut reader = Command::new("psql")
+        .args([url.as_str(), "-qAt", "-c", "SELECT count(*), pg_sleep(3) FROM benedict_room_records"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let began = std::time::Instant::now();
+    let found = library.run(Some(&url), &["recall", "--question", "How long do refunds take?"]);
+    let took = began.elapsed();
+    assert_eq!(found["records"][0]["answer"], "Five days.", "{found}");
+    let reading = reader.try_wait().unwrap().is_none();
+    reader.wait().unwrap();
+    assert!(took < std::time::Duration::from_millis(1500), "waited {took:?} for the other reader");
+    assert!(reading, "the reader ended too soon to tell");
+    // A table an earlier release made still gains the columns it lacks.
+    let old = ["-qc", "ALTER TABLE benedict_room_records DROP COLUMN agent, DROP COLUMN filed_at"];
+    assert!(Command::new("psql").arg(&url).args(old).status().unwrap().success());
+    let found = library.run(Some(&url), &["recall", "--question", "How long do refunds take?"]);
+    let kept = &found["records"][0];
+    assert_eq!((&kept["answer"], &kept["agent"]), (&json!("Five days."), &json!("")), "{found}");
+}
+
+#[test]
+fn a_search_on_postgresql_shows_unfiled_notes_and_answers_newest_first() {
+    let Some(url) = database() else { return };
+    let (url, library) = (Some(url.as_str()), Library::new("notes"));
+    library.librarian(url);
+    let _room = common::Room::start(|| library.cmd(url));
+    let work = library.run(url, &["work", "open", "Refund days", "How many days do refunds take?"]);
+    let id = work["initial"]["id"].to_string();
+    for note in ["Refunds take five days, says the page.", "Refunds take seven days, says the shop."] {
+        library.run(url, &["work", "note", &id, note, "refunds.md"]);
+    }
+    library.run(url, &["save", "How many days do refunds take?", "Five days.", "--refs", "refunds.md"]);
+    let found = library.run(url, &["search", "--json", "refunds take days"]);
+    let notes: Vec<&str> = found["worked"].as_array().unwrap_or_else(|| panic!("{found}")).iter().map(|r| r["answer"].as_str().unwrap()).collect();
+    assert_eq!(notes, ["Refunds take seven days, says the shop.", "Refunds take five days, says the page."], "{found}");
+    assert_eq!((&found["worked"][0]["question"], found["asked"].as_array().unwrap().len()), (&json!("Refund days"), 1), "{found}");
+    // A judgment stays findable when more notes than a search looks at came after it.
+    let later = format!("INSERT INTO benedict_room_records (project, library, room, question, query, answer, source, at, kind)
+        SELECT project, library, room, question, query, 'read refunds.md', source, at, kind FROM benedict_room_records, generate_series(1, 3001)
+        WHERE query='work/{id}' AND answer LIKE 'Refunds take five%'");
+    assert!(Command::new("psql").args([url.unwrap(), "-qAtc", &later]).status().unwrap().success());
+    let found = library.run(url, &["search", "--json", "refunds take days"]);
+    assert_eq!(found["worked"].as_array().map(Vec::len), Some(2), "{found}");
+    let psql = Command::new("psql").args([url.unwrap(), "-qAtc", "SELECT count(*) FROM pg_indexes WHERE indexname IN ('benedict_room_unfiled','benedict_room_tasks','benedict_room_findings')"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&psql.stdout).trim(), "3");
+}

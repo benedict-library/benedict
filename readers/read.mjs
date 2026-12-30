@@ -6,10 +6,13 @@
 // standard error as one JSON line and the exit status is 2.
 // An archive (ZIP) is read file by file: page N is the N-th readable file in it (documents and
 // pictures, each from its first pages), and page 1 also lists every file the archive holds.
+// A mail (EML) is read the same way: page 1 is the mail itself with the list of its files, and page N + 1 is the N-th
+// readable file in it.
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { parse } from 'kordoc';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
+import { readMail } from './mail.mjs';
 
 const MIN_BYTES = Number(process.env.BENEDICT_PICTURE_MIN_BYTES ?? 30000);
 const MAX_PICTURES = Number(process.env.BENEDICT_PICTURE_MAX ?? 24);
@@ -54,6 +57,27 @@ function needsOcr(result, pages) {
     warnings.filter((w) => asked.includes(w.page)).map((w) => w.page),
   );
   return empty.size * 2 > Math.max(asked.length, 1);
+}
+
+// An office document (HWPX, DOCX, XLSX, PPTX) is an archive, and kordoc refuses one that unzips to more than its limit. Of
+// 43 documents refused on one shelf the pictures were the size, not the text. Such a document is read once more from its
+// text parts alone, packed again without the pictures; the limit holds for those parts as well.
+const TEXT_PART = /(^mimetype|\.(xml|rels|hpf|vml))$/i;
+const TEXT_MAX = 256 * 1048576;
+
+function textParts(bytes) {
+  const kept = new AdmZip(bytes).getEntries().filter((e) => !e.isDirectory && TEXT_PART.test(e.entryName));
+  if (!kept.length || kept.reduce((sum, e) => sum + e.header.size, 0) > TEXT_MAX) return null;
+  const out = new AdmZip();
+  for (const e of kept) out.addFile(e.entryName, e.getData());
+  return out.toBuffer();
+}
+
+async function parseDocument(bytes, options) {
+  const first = await parse(bytes, options);
+  if (first.success || first.code !== 'ZIP_BOMB') return first;
+  const parts = textParts(bytes);
+  return parts ? parse(parts, options) : first;
 }
 
 async function parsePdf(bytes, pages) {
@@ -112,6 +136,49 @@ function entryName(e) {
   }
 }
 
+// Personal papers are kept by name only, also when an archive or a mail carries them.
+// The library's own program reads the pattern too, and knows more forms: its leading (?i) is a flag here. With one that
+// means nothing here every file inside is kept by name only, and nothing is excepted.
+function pattern(setting, unknown) {
+  const text = process.env[setting];
+  if (!text?.trim()) return null;
+  const [, flags = '', rest] = /^(?:\(\?([imsu]+)\))?([\s\S]*)$/.exec(text);
+  try {
+    return new RegExp(rest, [...new Set(flags.replace('u', ''))].join(''));
+  } catch {
+    return unknown;
+  }
+}
+const PRIVATE = pattern('LIBRARY_SHELF_PRIVATE', { test: () => true });
+const PRIVATE_EXCEPT = pattern('LIBRARY_SHELF_PRIVATE_EXCEPT', null);
+
+/** The text of one file held in an archive or a mail, or the reason it was not read. */
+async function inner(name, size, data) {
+  const known = name.normalize('NFC');
+  if (PRIVATE?.test(known) && !PRIVATE_EXCEPT?.test(known.split('/').pop())) return '(not read: kept by name only)';
+  const ext = name.split('.').pop().toLowerCase();
+  if (size > INNER_MAX) return `(not read: ${Math.round(size / 1048576)} MB is over the ${INNER_MAX / 1048576} MB limit)`;
+  if (['txt', 'md', 'csv'].includes(ext)) return data().toString('utf8');
+  const picture = PICTURE.test(name);
+  let r = { success: true, markdown: '' };
+  if (picture) {
+    if (size >= MIN_BYTES) {
+      try {
+        r = await parse(await shrink(data()), { ocr: true });
+      } catch {
+        r = { success: false, code: 'PICTURE' };
+      }
+    }
+  } else {
+    r = ext === 'pdf'
+      ? await parsePdf(data(), INNER_PAGES)
+      : await parseDocument(data(), { ocr: true, pages: INNER_PAGES, ...(ext === 'pptx' ? { images: false } : {}) });
+  }
+  if (!r.success && r.code === 'MISSING_DEPENDENCY') fail(r.code, r.error);
+  if (!r.success) return `(not read: ${r.code || 'FAILED'})`;
+  return (r.markdown || '').trim() || (picture ? '(no text in this picture)' : '');
+}
+
 async function archive(path, pages) {
   // The whole archive is held in memory while it is read.
   if (statSync(path).size > ARCHIVE_MAX) fail('ARCHIVE_TOO_LARGE', `over ${ARCHIVE_MAX / 1048576} MB`);
@@ -127,41 +194,36 @@ async function archive(path, pages) {
   for (const n of wanted) {
     const i = readable[n - 1];
     if (i === undefined) continue;
-    const entry = entries[i];
-    const ext = names[i].split('.').pop().toLowerCase();
-    let text;
-    if (entry.header.size > INNER_MAX) {
-      text = `(not read: ${Math.round(entry.header.size / 1048576)} MB is over the ${INNER_MAX / 1048576} MB limit)`;
-    } else if (PICTURE.test(names[i])) {
-      let r = { success: true, markdown: '' };
-      if (entry.header.size >= MIN_BYTES) {
-        try {
-          r = await parse(await shrink(entry.getData()), { ocr: true });
-        } catch {
-          r = { success: false, code: 'PICTURE' };
-        }
-      }
-      if (!r.success && r.code === 'MISSING_DEPENDENCY') fail(r.code, r.error);
-      text = r.success ? (r.markdown || '').trim() || '(no text in this picture)' : `(not read: ${r.code || 'FAILED'})`;
-    } else if (['txt', 'md', 'csv'].includes(ext)) {
-      text = entry.getData().toString('utf8');
-    } else {
-      const r = ext === 'pdf'
-        ? await parsePdf(entry.getData(), INNER_PAGES)
-        : await parse(entry.getData(), { ocr: true, pages: INNER_PAGES, ...(ext === 'pptx' ? { images: false } : {}) });
-      if (!r.success && r.code === 'MISSING_DEPENDENCY') fail(r.code, r.error);
-      text = r.success ? (r.markdown || '').trim() : `(not read: ${r.code || 'FAILED'})`;
-    }
+    const text = await inner(names[i], entries[i].header.size, () => entries[i].getData());
     parts.push(`## File ${n} in this archive: ${names[i]}\n\n${text}`);
+  }
+  return parts.join('\n\n') + '\n';
+}
+
+async function mail(path, pages) {
+  if (statSync(path).size > ARCHIVE_MAX) fail('ARCHIVE_TOO_LARGE', `over ${ARCHIVE_MAX / 1048576} MB`);
+  const m = readMail(readFileSync(path));
+  const readable = m.files.filter((f) => INNER.test(f.name));
+  const parts = [];
+  for (const n of pageList(pages)) {
+    if (n === 1) {
+      const head = [['From', m.from], ['To', m.to], ['Cc', m.cc], ['Date', m.date]].filter(([, v]) => v).map(([k, v]) => `- ${k}: ${v}`);
+      const files = m.files.map((f) => `- ${f.name}`).join('\n');
+      parts.push([`# ${m.subject || '(no subject)'}`, head.join('\n'), m.text, files && `## Files in this mail (${m.files.length})\n\n${files}`].filter(Boolean).join('\n\n'));
+      continue;
+    }
+    const f = readable[n - 2];
+    if (f) parts.push(`## File ${n - 1} in this mail: ${f.name}\n\n${await inner(f.name, f.bytes.length, () => f.bytes)}`);
   }
   return parts.join('\n\n') + '\n';
 }
 
 const [input, pages, output] = process.argv.slice(2);
 if (!input || !pages || !output) fail('USAGE', 'node read.mjs <original> <pages> <output.md>');
-if (input.toLowerCase().endsWith('.zip')) {
+const holder = { zip: archive, eml: mail }[input.toLowerCase().split('.').pop()];
+if (holder) {
   try {
-    writeFileSync(output, await archive(input, pages));
+    writeFileSync(output, await holder(input, pages));
   } catch (e) {
     fail('THROW', e);
   }
@@ -174,7 +236,7 @@ try {
   // Slide pictures are read below; leaving them out of kordoc keeps large decks under its unzip limit.
   result = input.toLowerCase().endsWith('.pdf')
     ? await parsePdf(bytes, pages)
-    : await parse(bytes, { ocr: true, pages, ...(slides ? { images: false } : {}) });
+    : await parseDocument(bytes, { ocr: true, pages, ...(slides ? { images: false } : {}) });
 } catch (e) {
   fail('THROW', e);
 }
