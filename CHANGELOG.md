@@ -5,6 +5,10 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `LIBRARY_SHELF_CLOSED`: originals whose path matches, such as identity papers, are kept by name only and `read --pages` does not open them for an agent. Originals kept by `LIBRARY_SHELF_PRIVATE` could be read by naming their pages, and still can ([docs/agent-usage.md](docs/agent-usage.md)).
+
 ## [0.7.0] - 2026-12-30
 
 A library can be shared through a private git repository, many can search at once without waiting for each other, a document just written is found by the next search, and mail on the shelf is read with its attachments. The [README](README.md#what-the-library-changes) has a new example of what a library is for: an agent checks in the decision records who chose an existing approach.

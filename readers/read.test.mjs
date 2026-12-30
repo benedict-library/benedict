@@ -125,6 +125,11 @@ test('a personal paper inside an archive or a mail is kept by name only', () => 
     assert.match(got.text, /읽는 내용/);
     assert.doesNotMatch(got.text, /비밀 내용/, name);
   }
+  // A closed original is not read inside one either, and no exception opens it.
+  const got = read('original.zip', zip.toBuffer(), { LIBRARY_SHELF_CLOSED: '통장', LIBRARY_SHELF_PRIVATE_EXCEPT: '통장' });
+  assert.equal(got.status, 0, got.stderr);
+  assert.match(got.text, /읽는 내용/);
+  assert.doesNotMatch(got.text, /비밀 내용/);
   // The pattern is written for the library's own program: (?i) is not known here, and nothing may break or be shown for it.
   for (const [setting, shown] of [['(?i)통장|ID CARD', true], ['(?i:통장)|(?P<x>신분증)', false]]) {
     const got = read('original.zip', zip.toBuffer(), { LIBRARY_SHELF_PRIVATE: setting });

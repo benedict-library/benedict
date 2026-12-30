@@ -162,6 +162,7 @@ of extensions without the dot; none is set by default.
 | `LIBRARY_SHELF_NAMES` | keeps their name, folders, size and time (`mp4,mov,m4a,mp3,msg`) |
 | `LIBRARY_SHELF_PRIVATE` | a pattern: an original whose path matches is kept by name only, whatever its extension, and is neither read nor embedded as a picture; a file inside an archive or a mail whose name matches is not read either |
 | `LIBRARY_SHELF_PRIVATE_EXCEPT` | a pattern: an original whose own file name matches is read although its path matches `LIBRARY_SHELF_PRIVATE`. What `read` and a search show of it is masked as everything else is |
+| `LIBRARY_SHELF_CLOSED` | a pattern: an original whose path matches (an identity paper) is kept by name only like `LIBRARY_SHELF_PRIVATE`, no exception applies, and `read --pages` gives its name, size and hash and no text. A person opens it from the shelf. The `.md` and `.txt` originals are read as before |
 
 A picture is found by what it shows when the embedding server's model reads pictures: see
 [pictures](embedding.md#pictures). Otherwise it is found by its name and folders.

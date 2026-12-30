@@ -4,7 +4,8 @@
 //! text original, and vectors are made from it, so a search finds what is inside these originals.
 //! `LIBRARY_SHELF_READ` names the extensions to read (none by default);
 //! `LIBRARY_SHELF_PRIVATE` is a pattern of paths kept by name only (personal papers), and `LIBRARY_SHELF_PRIVATE_EXCEPT` one
-//! of file names that are read all the same.
+//! of file names that are read all the same. `LIBRARY_SHELF_CLOSED` is a pattern of paths no reader opens for an agent
+//! (identity papers): `read --pages` gives their name too.
 //! Originals without text to read are kept by their name, folders, size and time: `LIBRARY_SHELF_PICTURES` names the
 //! extensions of pictures, whose vector is also made from what they show (`vectors`), and `LIBRARY_SHELF_NAMES` those of
 //! other media (video, audio, mail, fonts, design files).
@@ -222,20 +223,28 @@ fn way_of(ways: &[(String, Way)], path: &str) -> Option<Way> {
 }
 
 /// The originals kept by name only: those whose path `LIBRARY_SHELF_PRIVATE` matches (personal papers), but for those
-/// whose own file name `LIBRARY_SHELF_PRIVATE_EXCEPT` matches (a contract filed among them).
+/// whose own file name `LIBRARY_SHELF_PRIVATE_EXCEPT` matches (a contract filed among them); and those whose path
+/// `LIBRARY_SHELF_CLOSED` matches (identity papers), which `read --pages` does not open either.
 pub(crate) struct Private {
-    pattern: Regex,
+    pattern: Option<Regex>,
     except: Option<Regex>,
+    closed: Option<Regex>,
 }
 
 impl Private {
-    pub(crate) fn pattern(&self) -> &str {
-        self.pattern.as_str()
+    pub(crate) fn pattern(&self) -> String {
+        [&self.pattern, &self.closed].into_iter().flatten().map(Regex::as_str).collect::<Vec<_>>().join("|")
     }
 
     pub(crate) fn hides(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
-        self.pattern.is_match(path) && !self.except.as_ref().is_some_and(|e| e.is_match(name))
+        self.closes(path)
+            || self.pattern.as_ref().is_some_and(|p| p.is_match(path)) && !self.except.as_ref().is_some_and(|e| e.is_match(name))
+    }
+
+    /// Whether no reader opens the original for an agent.
+    pub(crate) fn closes(&self, path: &str) -> bool {
+        self.closed.as_ref().is_some_and(|c| c.is_match(path))
     }
 }
 
@@ -285,8 +294,9 @@ fn private_by(setting: &dyn Fn(&str) -> Result<Option<String>>) -> Result<Option
         Some(p) if !p.trim().is_empty() => Regex::new(&p).map(Some).map_err(|e| format!("{name}: {e}")),
         _ => Ok(None),
     };
+    let (pattern, closed) = (read("LIBRARY_SHELF_PRIVATE")?, read("LIBRARY_SHELF_CLOSED")?);
     let except = read("LIBRARY_SHELF_PRIVATE_EXCEPT")?;
-    Ok(read("LIBRARY_SHELF_PRIVATE")?.map(|pattern| Private { pattern, except }))
+    Ok((pattern.is_some() || closed.is_some()).then_some(Private { pattern, except, closed }))
 }
 
 /// Read one original the way its extension says and keep what was read. Gives the status it is kept with.

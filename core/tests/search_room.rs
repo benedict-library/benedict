@@ -778,6 +778,63 @@ fn originals_follow_the_private_pattern_when_it_changes() {
     assert_eq!(left, 0, "and its text is gone");
 }
 
+/// Identity papers stay on the shelf for people: an agent that names their pages gets no word of them, by any reader and
+/// whether or not its shell read the library's settings. Other originals kept by name only are read as before.
+#[test]
+fn a_closed_original_is_read_by_its_name_only() {
+    let library = Library::fixture();
+    let reader = library.path().join("reader.sh");
+    fs::write(&reader, "#!/bin/sh\nprintf 'the text of an original' > \"$3\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reader, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::create_dir_all(library.path().join("shelf/passport")).unwrap();
+    for name in ["id-card.pdf", "id-card.jpg", "passport/scan1.png", "bankbook.pdf"] {
+        fs::write(library.path().join("shelf").join(name), b"\x89binary\0").unwrap();
+    }
+    fs::write(library.path().join("shelf/id-card-rules.md"), "# Rules\n\nhow an id-card is kept\n").unwrap();
+    let read = |path: &str, by_env: bool| -> Value {
+        let mut command = library.cmd();
+        command.args(["read", "--json", "--pages", "1-1", path]).env("BENEDICT_READER", &reader);
+        command.env_remove("LIBRARY_SHELF_PRIVATE").env_remove("LIBRARY_SHELF_CLOSED");
+        if by_env {
+            command.env("LIBRARY_SHELF_PRIVATE", "bankbook").env("LIBRARY_SHELF_CLOSED", "id-card|passport");
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{path}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(read("shelf:id-card.pdf", false)["text"], "the text of an original", "nothing is closed unless set");
+    let closed = |by_env: bool| {
+        for path in ["shelf:id-card.pdf", "shelf:id-card.jpg", "shelf:passport/scan1.png"] {
+            let row = read(path, by_env);
+            assert_eq!((&row["path"], &row["closed"]), (&json!(path), &json!(true)), "{row}");
+            assert!(row.get("text").is_none() && !row.to_string().contains("the text of an original"), "{row}");
+            assert!(row["note"].as_str().unwrap().contains("name only"), "{row}");
+        }
+        assert_eq!(read("shelf:bankbook.pdf", by_env)["text"], "the text of an original");
+        assert!(read("shelf:id-card-rules.md", by_env)["text"].as_str().unwrap().contains("how an id-card is kept"));
+    };
+    closed(true);
+    fs::write(library.path().join("settings.env"), "LIBRARY_SHELF_CLOSED='id-card|passport'\n").unwrap();
+    closed(false);
+
+    // The librarian keeps them by name only too, and no exception opens them.
+    let out = library
+        .cmd()
+        .args(["librarian", "--iterations", "1", "--interval", "1"])
+        .env("BENEDICT_READER", &reader)
+        .env("LIBRARY_SHELF_READ", "pdf")
+        .env("LIBRARY_SHELF_PRIVATE_EXCEPT", "id-card")
+        .env("LIBRARY_SHELF_CLOSED", "id-card|passport")
+        .output()
+        .unwrap();
+    let row: Value = serde_json::from_slice(out.stdout.split(|b| *b == b'\n').find(|l: &&[u8]| !l.is_empty()).expect("a cycle row")).unwrap();
+    let step = &row["steps"]["shelf_text"];
+    assert_eq!((&step["read"], &step["private"]), (&json!(1), &json!(1)), "{row}");
+}
+
 /// An original just written is found without a walk over the shelf, under the path the librarian's cycle gives it.
 #[test]
 fn one_original_is_indexed_alone_and_the_next_cycle_does_not_list_it_twice() {

@@ -1430,6 +1430,13 @@ pub(crate) fn read(reg: &Registry, key: &str, path: &str, pages: Option<&str>) -
             crate::shelf::Original::Text(text, sha256) => {
                 json!({"library":key, "path":path, "text":text, "sha256":sha256})
             }
+            // An identity paper is a person's to open: whatever pages are asked for, an agent gets its name.
+            crate::shelf::Original::Binary(bytes, sha256)
+                if crate::shelf_text::private_of(&reg.path)?.is_some_and(|p| p.closes(&crate::shelf::compose_hangul(name))) =>
+            {
+                json!({"library":key, "path":path, "binary":true, "closed":true, "bytes":bytes.len(), "sha256":sha256,
+                    "note":"Kept by name only: no pages of this original are read (LIBRARY_SHELF_CLOSED). A person opens it from the shelf."})
+            }
             crate::shelf::Original::Binary(bytes, sha256) => {
                 let converted = match pages {
                     Some(p) => crate::shelf::convert(&bytes, name, p)?.map(|text| (p, text)),

@@ -348,7 +348,7 @@ pub fn run(config: &Path, key: Option<&str>, args: &[String]) -> Result<(Value, 
     if scope == "wiki+shelf" {
         let private = crate::shelf_text::private_of(config)?;
         others = shelf(&registry, key, private.as_ref(), &mut documents)?;
-        kept_by_name = Some(private.map(|p| p.pattern().to_owned()));
+        kept_by_name = Some(private.map(|p| p.pattern()));
     }
     for name in &allow {
         let document = documents.get(name).filter(|d| d.why != ["a link"]).ok_or(format!("--allow names no document to share: {name}"))?;

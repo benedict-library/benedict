@@ -151,11 +151,12 @@ function pattern(setting, unknown) {
 }
 const PRIVATE = pattern('LIBRARY_SHELF_PRIVATE', { test: () => true });
 const PRIVATE_EXCEPT = pattern('LIBRARY_SHELF_PRIVATE_EXCEPT', null);
+const CLOSED = pattern('LIBRARY_SHELF_CLOSED', { test: () => true });
 
 /** The text of one file held in an archive or a mail, or the reason it was not read. */
 async function inner(name, size, data) {
   const known = name.normalize('NFC');
-  if (PRIVATE?.test(known) && !PRIVATE_EXCEPT?.test(known.split('/').pop())) return '(not read: kept by name only)';
+  if (CLOSED?.test(known) || (PRIVATE?.test(known) && !PRIVATE_EXCEPT?.test(known.split('/').pop()))) return '(not read: kept by name only)';
   const ext = name.split('.').pop().toLowerCase();
   if (size > INNER_MAX) return `(not read: ${Math.round(size / 1048576)} MB is over the ${INNER_MAX / 1048576} MB limit)`;
   if (['txt', 'md', 'csv'].includes(ext)) return data().toString('utf8');
